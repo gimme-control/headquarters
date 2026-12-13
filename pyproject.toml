@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "headquarters"
+version = "0.1.0"
+description = "A thin terminal control room for OpenCode workers"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.11"
+dependencies = ["textual>=1.0,<2"]
+
+[project.scripts]
+hq = "hq.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hq*"]
+
+[tool.setuptools.package-data]
+hq = ["*.tcss"]

@@ -1,0 +1,62 @@
+Screen {
+    background: #101010;
+    color: #e6e6e6;
+    scrollbar-size: 1 1;
+    scrollbar-background: #171717;
+    scrollbar-color: #424242;
+}
+TabbedContent, ContentSwitcher, TabPane { height: 1fr; }
+Tabs { dock: bottom; height: 1; background: #101010; margin: 1 0; }
+Tabs #tabs-list { align-horizontal: center; }
+Tabs Underline { display: none; }
+Tab { color: #858585; padding: 0 1; }
+Tab.-active, Tabs:focus Tab.-active { color: #e6b27a; text-style: bold; background: #101010; }
+TabPane { padding: 1 3 0 3; align-horizontal: center; }
+TabPane > * { width: 100%; max-width: 104; }
+
+#welcome { height: 1fr; align: center middle; }
+#conversation { height: 1fr; max-width: 76; }
+#notifications { height: 60vh; }
+#logo { width: 71; height: 5; margin-bottom: 1; }
+#composer { width: 76; max-width: 100%; height: 5; padding: 1 2; background: #1b1b1b; border-left: thick #bb9065; }
+#composer:focus-within { border-left: thick #f0ba80; background: #202020; }
+#prompt, #prompt:focus { padding: 0; background: transparent; }
+#prompt > .input--placeholder { color: #919191; }
+#role { margin-top: 1; height: 1; }
+#hints { width: 76; max-width: 100%; height: 1; margin-top: 1; text-align: right; color: #8c8c8c; }
+#welcome.compact { height: 7; }
+#welcome.compact #logo { display: none; }
+#attention-title, #recent { margin: 1 0; text-style: bold; color: #d7d7d7; }
+#attention-title { margin-bottom: 0; }
+#recent { margin-bottom: 0; }
+#feed { height: auto; max-height: 4; overflow-y: auto; color: #888888; }
+#statusline { height: 1; padding: 0 2; color: #888888; }
+#mode { width: auto; max-width: 17; height: 1; color: #e5ae74; margin-right: 2; }
+#directory-label { width: 1fr; height: 1; }
+#stats { width: auto; max-width: 85%; height: 1; }
+
+.heading { height: 1; color: #eeeeee; text-style: bold; margin-bottom: 1; }
+.empty { height: 1fr; content-align: center middle; color: #999999; }
+DataTable { height: 1fr; background: transparent; }
+DataTable > .datatable--header { background: #101010; color: #898989; text-style: none; }
+DataTable > .datatable--cursor, DataTable:focus > .datatable--cursor {
+    background: #292621; color: #f6d2aa; text-style: none;
+}
+DataTable > .datatable--hover { background: #212121; }
+TabPane > Horizontal, .panel > Horizontal { height: 1; margin-top: 1; }
+Button, Button:focus, Button:hover { height: 1; border: none; margin-right: 1; min-width: 8; padding: 0 1; background: #272727; color: #cccccc; }
+Button.-primary { background: #e5ae74; color: #121212; }
+Button:focus, Button:hover { background: #e4e4e4; color: #101010; }
+
+ModalScreen { align: center middle; background: #000000b0; }
+.panel { width: 74; max-width: 96%; height: auto; max-height: 94%; background: #191919; padding: 1 2; }
+.panel > VerticalScroll { height: auto; max-height: 65vh; }
+#detail { width: 100; height: 90%; }
+#summary { max-height: 35%; overflow-y: auto; margin-bottom: 1; }
+Label { color: #a5a5a5; }
+Input, Input:focus, SelectCurrent, Select:focus SelectCurrent { border: none; height: 1; padding: 0 1; background: #252525; }
+Select { height: 1; margin: 0; }
+TextArea, TextArea:focus { height: 3; border: none; padding: 0 1; background: #252525; }
+Input:focus, TextArea:focus, Select:focus SelectCurrent { background: #33302c; }
+#log { height: 1fr; background: #121212; padding: 1 2; }
+#error { color: #ff8585; }
