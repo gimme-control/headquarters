@@ -1,0 +1,202 @@
+"""Shared context, its revision log and the decision ledger."""
+
+import json
+
+from . import store
+
+CATEGORIES = ("Company", "Objective", "Instruction", "Preference", "Decision")
+LEVELS = ("Default", "Handle it", "Keep me informed", "Involve me")
+KINDS = ("Required", "Proposed", "Made")
+
+POLICY = """Handle routine, reversible work within the user's scope independently.
+Use current Context over stale session memories. Archived or absent rules are not standing
+instructions. Apply involvement only to the subject specified. Handle it = proceed and
+record meaningful choices. Keep me informed = proceed and surface relevant findings.
+Involve me = ask before acting on meaningful choices. When unspecified, use judgment:
+escalate consequential, hard-to-reverse or genuinely ambiguous choices, not every tradeoff.
+Never treat a one-off decision as blanket authorization. Report decisions as single lines:
+HQ_DECISION {"kind":"Made","question":"Which option?","reason":"Tradeoffs and rationale","answer":"Choice made"}
+Use Required before taking a step that needs human judgment; stop that work and recommend
+an option in reason. Proposed is nonblocking advice. Omit answer for both. No duplicates,
+no trivial choices. Never invent a decision or claim an action you did not take."""
+
+
+def text(data, key):
+    if not isinstance(data, dict):
+        raise TypeError("Expected a JSON object.")
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Missing {key}.")
+    return value.strip()
+
+
+def active(task_id=None):
+    return store.rows(
+        """SELECT c.*,o.metric,o.progress FROM context c LEFT JOIN objectives o ON o.id=c.objective_id
+           WHERE archived=0 AND (task_id IS NULL OR task_id=?) ORDER BY c.id""",
+        (task_id,),
+    )
+
+
+def prompt(task_id=None):
+    entries = active(task_id)
+    for entry in entries:
+        del entry["source"]
+    return POLICY + "\nCurrent Context:\n" + json.dumps(entries, ensure_ascii=False)
+
+
+def remember(db, data, source, *, task_id=None, objective_id=None, decision_id=None):
+    entry = data.get("id")
+    old = None
+    if entry is not None:
+        if type(entry) is not int:
+            raise ValueError("Invalid context ID.")
+        old = db.execute("SELECT * FROM context WHERE id=?", (entry,)).fetchone()
+        if not old or old["version"] != data.get("version"):
+            raise ValueError("Context changed. Reopen the entry.")
+        task_id, objective_id = old["task_id"], old["objective_id"]
+    category = text(data, "category")
+    body = text(data, "body")
+    level = data.get("involvement", "Default")
+    archived = data.get("archived", False)
+    if category not in CATEGORIES or level not in LEVELS or archived not in (0, 1):
+        raise ValueError("Invalid context category, involvement or visibility.")
+    if old and (category == "Objective") != bool(objective_id):
+        raise ValueError("Create a separate objective instead.")
+    snapshot = f"{category} · {level}\n{body}"
+    if category == "Objective":
+        metric = data.get("metric") or "Not specified"
+        progress = data.get("progress") or "Not measured"
+        cursor = db.execute(
+            """INSERT INTO objectives(id,title,metric,progress) VALUES(?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET title=excluded.title,metric=excluded.metric,
+               progress=excluded.progress""",
+            (objective_id, body, metric, progress),
+        )
+        objective_id = objective_id or cursor.lastrowid
+        snapshot += f"\nTarget: {metric}\nProgress: {progress}"
+    if archived:
+        snapshot = "Archived · " + snapshot
+    cursor = db.execute(
+        """INSERT INTO context(id,category,body,involvement,source,task_id,objective_id,archived,decision_id)
+           VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET category=excluded.category,
+           body=excluded.body,involvement=excluded.involvement,source=excluded.source,
+           archived=excluded.archived,version=context.version+1""",
+        (entry, category, body, level, source, task_id, objective_id, archived, decision_id),
+    )
+    entry = entry or cursor.lastrowid
+    db.execute(
+        "INSERT INTO revisions(entry,snapshot,source) VALUES(?,?,?)", (entry, snapshot, source)
+    )
+    return f"Context #{entry} · {snapshot}"
+
+
+def from_chat(db, turn, data):
+    quote = text(data, "quote")
+    if quote not in turn["question"]:
+        raise ValueError("Context must cite the current user message.")
+    if "id" in data:
+        if type(data["id"]) is not int:
+            raise ValueError("Invalid context reference.")
+        row = db.execute(
+            """SELECT c.*,o.metric,o.progress FROM context c LEFT JOIN objectives o
+               ON o.id=c.objective_id WHERE c.id=? AND task_id IS NULL AND archived=0""",
+            (data["id"],),
+        ).fetchone()
+        if not row or data.get("version") != row["version"]:
+            raise ValueError("Stale context reference.")
+        data = {**dict(row), **data}
+    return remember(db, data, f"Chat #{turn['id']} · {quote}")
+
+
+def record_decision(db, data, source, task_id=None):
+    kind = text(data, "kind")
+    question, reason = text(data, "question"), text(data, "reason")
+    answer = text(data, "answer") if kind == "Made" else ""
+    if kind not in KINDS:
+        raise ValueError("Invalid decision kind.")
+    did = db.execute(
+        """INSERT INTO decisions(kind,question,options,answer,source,task_id)
+           VALUES(?,?,?,?,?,?)""",
+        (kind, question, reason, answer, source, task_id),
+    ).lastrowid
+    message = f"{kind} · decision #{did} · {question}"
+    db.execute("INSERT INTO events(message) VALUES(?)", (message,))
+    if kind != "Made":
+        db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, task_id))
+    elif source == "You":
+        remember(
+            db,
+            {"category": "Decision", "body": f"{question} → {answer}"},
+            f"Decision #{did}",
+            task_id=task_id,
+            decision_id=did,
+        )
+    return message
+
+
+def answer_decision(row, answer, share=False, resume=False):
+    if not answer.strip():
+        raise ValueError("Enter your decision.")
+    tid = row["task_id"]
+    with store.connect() as db:
+        if not db.execute(
+            """UPDATE decisions SET answer=?,kind='Made',source='You'
+               WHERE id=? AND answer=?""",
+            (answer, row["id"], row["answer"]),
+        ).rowcount:
+            raise ValueError("Decision changed. Reopen it.")
+        source = f"Decision #{row['id']}"
+        if row["answer"]:
+            source += f" · replaces {row['source']}: {row['answer']}"
+        previous = db.execute(
+            "SELECT id FROM context WHERE decision_id=? AND archived=0",
+            (row["id"],),
+        ).fetchone()
+        if previous:
+            db.execute(
+                "UPDATE context SET archived=1,version=version+1 WHERE id=?", (previous["id"],)
+            )
+            db.execute(
+                "INSERT INTO revisions(entry,snapshot,source) VALUES(?,?,?)",
+                (previous["id"], "Superseded", source),
+            )
+        remember(
+            db,
+            {"category": "Decision", "body": f"{row['question']} → {answer}"},
+            source,
+            task_id=None if share else tid,
+            decision_id=row["id"],
+        )
+        db.execute("INSERT INTO events(message) VALUES(?)", (f"Answered: {row['question']}",))
+        if resume and tid:
+            db.execute(
+                """UPDATE tasks SET status='queued',note='',updated=CURRENT_TIMESTAMP
+                          WHERE id=? AND status='blocked' AND note='Awaiting decision'
+                          AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=?
+                          AND kind='Required' AND answer='')""",
+                (tid, tid),
+            )
+
+
+def record_report(db, tid, lines):
+    status, note = "review", "No verified completion reported. Check the evidence."
+    required = finished = False
+    for line in dict.fromkeys(lines):
+        prefix, payload = line.split(" ", 1)
+        data = json.loads(payload)
+        if prefix == "HQ_DECISION":
+            record_decision(db, data, f"Task #{tid}", tid)
+            required |= data["kind"].strip() == "Required"
+        elif prefix == "HQ_UPDATE":
+            message = text(data, "message")
+            db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
+            db.execute("INSERT INTO events(message) VALUES(?)", (message,))
+        elif prefix == "HQ_RESULT":
+            if finished:
+                raise ValueError("Conflicting worker results. Inspect the log.")
+            finished = True
+            status, note = text(data, "status"), text(data, "summary")
+            if status not in ("done", "blocked"):
+                raise ValueError("Unknown result status.")
+    return ("blocked", "Awaiting decision") if required else (status, note)

@@ -1,7 +1,21 @@
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+
+HQ_INSTRUCTIONS = (
+    "Act independently within agreed limits. Ground recommendations in evidence "
+    "and distinguish facts from assumptions."
+)
+
+
+def model_id(value):
+    if not isinstance(value, str) or (
+        value and not re.fullmatch(r"[\w][\w.-]*/[^\s/#]+(?:/[^\s/#]+)*(?:#[^\s/#]+)?", value)
+    ):
+        raise ValueError("Use provider/model or provider/model#variant.")
+    return value
 
 
 def home():
@@ -51,7 +65,48 @@ def initialize(db):
     CREATE TABLE IF NOT EXISTS notices (
         id INTEGER PRIMARY KEY, message TEXT NOT NULL, task_id INTEGER REFERENCES tasks(id),
         created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS context (
+        id INTEGER PRIMARY KEY, category TEXT NOT NULL, body TEXT NOT NULL,
+        involvement TEXT NOT NULL DEFAULT 'Default', source TEXT NOT NULL,
+        task_id INTEGER REFERENCES tasks(id), objective_id INTEGER UNIQUE REFERENCES objectives(id),
+        decision_id INTEGER REFERENCES decisions(id),
+        archived INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS revisions (
+        id INTEGER PRIMARY KEY, entry INTEGER NOT NULL REFERENCES context(id),
+        snapshot TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     """)
+    db.execute("BEGIN IMMEDIATE")
+    for table in ("tasks", "turns"):
+        if not any(
+            row["name"] == "chosen_model" for row in db.execute(f"PRAGMA table_info({table})")
+        ):
+            db.execute(f"ALTER TABLE {table} ADD COLUMN chosen_model TEXT")
+    if not any(r["name"] == "kind" for r in db.execute("PRAGMA table_info(decisions)")):
+        db.execute("ALTER TABLE decisions ADD COLUMN kind TEXT NOT NULL DEFAULT 'Required'")
+        db.execute("ALTER TABLE decisions ADD COLUMN source TEXT NOT NULL DEFAULT 'You'")
+        db.execute("UPDATE decisions SET kind='Made' WHERE answer!=''")
+        db.execute(
+            """UPDATE agents SET instructions=?
+            WHERE name='Chief of Staff' AND instructions='Identify the highest-impact bottleneck. Ground recommendations in evidence and distinguish facts from assumptions.'""",
+            (HQ_INSTRUCTIONS,),
+        )
+    from .memory import remember
+
+    for goal in db.execute(
+        "SELECT * FROM objectives WHERE id NOT IN (SELECT objective_id FROM context WHERE objective_id IS NOT NULL)"
+    ):
+        remember(
+            db,
+            {
+                "category": "Objective",
+                "body": goal["title"],
+                "metric": goal["metric"],
+                "progress": goal["progress"],
+            },
+            "Existing objective",
+            objective_id=goal["id"],
+        )
+    db.commit()
 
 
 def rows(sql, args=()):
@@ -77,10 +132,7 @@ def seed():
         db.executemany(
             "INSERT INTO agents(name,instructions) VALUES (?,?)",
             [
-                (
-                    "Chief of Staff",
-                    "Identify the highest-impact bottleneck. Ground recommendations in evidence and distinguish facts from assumptions.",
-                ),
+                ("Chief of Staff", HQ_INSTRUCTIONS),
                 (
                     "CTO",
                     "Implement focused engineering changes. Verify acceptance criteria and report test results and remaining blockers.",
@@ -93,19 +145,38 @@ def seed():
         )
 
 
-def transition(task_id, status, note=""):
+def transition(task_id, status, note="", *, report=None, share=False):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         task = db.execute("SELECT title,status FROM tasks WHERE id=?", (task_id,)).fetchone()
         current = task["status"]
+        if report is not None:
+            from .memory import record_report
+
+            if current == "running":
+                status, note = record_report(db, task_id, report)
+            elif current != "stopping":
+                raise ValueError("Task is no longer running.")
         if status == "queued":
             if current not in ("blocked", "review", "done"):
                 raise ValueError("Task is already active.")
             if db.execute(
-                "SELECT 1 FROM decisions WHERE task_id=? AND answer=''", (task_id,)
+                "SELECT 1 FROM decisions WHERE task_id=? AND kind='Required' AND answer=''",
+                (task_id,),
             ).fetchone():
                 raise ValueError("Answer the linked decisions first.")
-        if status == "done" and current != "review":
+            if note.strip():
+                from .memory import remember
+
+                remember(
+                    db,
+                    {"category": "Instruction", "body": note},
+                    f"Guidance · task #{task_id}",
+                    task_id=None if share else task_id,
+                )
+                # Context is editable until dispatch; don't send a stale copy in the task note.
+                note = ""
+        if status == "done" and current != "review" and report is None:
             raise ValueError("Only tasks in review can be accepted.")
         if status == "stop":
             if current not in ("queued", "running"):
@@ -118,8 +189,8 @@ def transition(task_id, status, note=""):
             (status, note, task_id),
         )
         db.execute("INSERT INTO events(message) VALUES (?)", (f"{task['title']} → {status}",))
-        if status in ("review", "blocked", "done"):
-            label = {"review": "Ready for review", "blocked": "Blocked", "done": "Accepted"}[status]
+        if status in ("review", "blocked") and note != "Awaiting decision":
+            label = {"review": "Ready for review", "blocked": "Blocked"}[status]
             db.execute(
                 "INSERT INTO notices(message,task_id) VALUES (?,?)",
                 (f"{label} · #{task_id} {task['title']}", task_id),
@@ -129,7 +200,7 @@ def transition(task_id, status, note=""):
 def claim_turn():
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        turn = db.execute("""SELECT t.*,a.name,a.instructions,a.model FROM turns t
+        turn = db.execute("""SELECT t.*,a.name,a.instructions,coalesce(t.chosen_model,a.model) AS model FROM turns t
             JOIN agents a ON a.id=t.agent_id WHERE t.status='queued'
             AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.status='running'
                 AND r.agent_id=t.agent_id AND r.directory=t.directory)
@@ -145,15 +216,19 @@ def claim_turn():
         if previous:
             result["session"] = previous["session"]
         db.execute(
-            "UPDATE turns SET status='running',session=? WHERE id=?", (result["session"], turn["id"])
+            "UPDATE turns SET status='running',session=? WHERE id=?",
+            (result["session"], turn["id"]),
         )
         return result
 
 
-def request_decision(question, options, task_id):
+def request_decision(question, options, task_id, kind="Required", answer=""):
+    from .memory import record_decision
+
     with connect() as db:
         if (
             task_id
+            and kind == "Required"
             and not db.execute(
                 """UPDATE tasks SET status='blocked',note='Awaiting decision'
                 WHERE id=? AND status IN ('queued','blocked','review')""",
@@ -161,27 +236,31 @@ def request_decision(question, options, task_id):
             ).rowcount
         ):
             raise ValueError("Task already started. Stop it before linking.")
-        db.execute(
-            "INSERT INTO decisions(question,options,task_id) VALUES (?,?,?)",
-            (question, options, task_id),
+        record_decision(
+            db,
+            {"kind": kind, "question": question, "reason": options, "answer": answer},
+            "You",
+            task_id,
         )
-    event(f"Decision requested: {question}")
 
 
 def claim():
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        task = db.execute("""SELECT t.*, a.name, a.instructions, a.model,
+        task = db.execute("""SELECT t.*, a.name, a.instructions, coalesce(t.chosen_model,a.model) AS model,
             coalesce(o.title || ': ' || o.metric || ' (current: ' || o.progress || ')','') AS objective,
             coalesce((SELECT group_concat(question || ' ' || answer, char(10))
-                      FROM decisions WHERE task_id=t.id),'') AS decisions
+                      FROM decisions WHERE task_id=t.id AND answer!=''),'') AS decisions
             FROM tasks t JOIN agents a ON a.id=t.agent_id
-            LEFT JOIN objectives o ON o.id=t.objective_id WHERE t.status='queued'
-            AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=t.id AND answer='')
+            LEFT JOIN objectives o ON o.id=t.objective_id AND NOT EXISTS
+                (SELECT 1 FROM context WHERE objective_id=o.id AND archived=1)
+            WHERE t.status='queued'
+            AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=t.id AND kind='Required' AND answer='')
             AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.status IN ('running','stopping') AND r.directory=t.directory)
             ORDER BY t.priority, t.id LIMIT 1""").fetchone()
         if task:
             db.execute(
-                "UPDATE tasks SET status='running',updated=CURRENT_TIMESTAMP WHERE id=?", (task["id"],)
+                "UPDATE tasks SET status='running',updated=CURRENT_TIMESTAMP WHERE id=?",
+                (task["id"],),
             )
         return dict(task) if task else None

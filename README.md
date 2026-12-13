@@ -5,11 +5,8 @@ OpenCode agents from my terminal.** I’m sharing it under the [MIT license](LIC
 so you can fork it, change it, and use the parts that fit your workflow.
 
 I wanted to talk through an idea without turning every thought into a ticket.
-In `hq`, I can ask my Chief of Staff a question, hand a specific job to the CTO,
-then close the terminal and come back to the result. The roles are just names
-and instructions. You can replace them with your own.
-
-![Headquarters chat with an example task delegation](previews/chat.png)
+In `hq`, I can discuss a problem, delegate jobs, then close the terminal and
+come back to the results and the decisions that need me.
 
 This is an early, single-user tool with rough edges. OpenCode handles model access
 and tool execution. Headquarters adds a Textual UI, a SQLite queue, and a Python
@@ -45,36 +42,56 @@ can leave unattended runs waiting until the task timeout (default one hour).
 ## Talk first, delegate when useful
 
 Run `hq` in your project. Press **i**, type a message and press **Enter**.
-The default conversation is with your Chief of Staff. **Tab** in the prompt switches
-agents; each agent has a separate OpenCode session per working directory. If offline,
+The composer wraps long lines and grows to six rows, then scrolls vertically.
+Use **Ctrl+J** or **Shift+Enter** (if supported by your terminal) for a new line.
+There's one HQ conversation per working directory. It uses your first preset
+and its existing chat session. If offline,
 sending starts the worker with default permissions, including any previously queued work.
+
+Click the model under the prompt or press **Ctrl+T** to change HQ's
+default across projects. Search the OpenCode list, choose with ↑/↓ and Enter, or
+type a full `provider/model#variant` (variant optional). The same shortcut works
+in worker and task forms. A task choice applies only to that task and its retries.
+New messages and tasks remember the model setting they were queued with.
+
+You can stay in one chat and say “Use `provider/model` for the test run and
+use your usual model to review the results.” Substitute an ID from the picker.
+Check the model on the assignment receipt or in task details. Tasks sharing a
+working directory run one at a time; different directories can run in parallel.
 
 Try “Let's think through the unit economics. Just discuss for now.” Then “Have the
 CTO model GPU usage at 20 and 40 hours per month and report the break-even rate.”
 The conversation runs through OpenCode's plan agent. It can respond normally or include
 structured assignments. Headquarters validates and queues them after a successful reply;
 look for **↳ #number** as the actual receipt. Execution uses the current directory, the
-assigned agent's model and a separate session. Chat receives recent task results and
+selected task model and a separate session. Chat receives recent task results and
 objectives on the next turn. Task runs cannot recursively enqueue work through chat.
 
-Task updates trigger a toast and terminal bell in the UI. Press **m** for the persistent
-inbox and Enter on an update to inspect evidence. When disconnected, read updates on
-return or run `hq inbox`. There is no external push service. **Ready for review** means
-the agent finished its run. Accept the result to mark it done.
+## The four views
 
-## The five views
+1. **Chat:** press **b** for decisions awaiting input, blocked work and recent
+   activity. Enter opens the selected item. Press **m** for the persistent inbox
+   or run `hq inbox` after disconnecting.
+2. **Work:** inspect live logs, stop, guide or retry a task, open its OpenCode session
+   or launch `$EDITOR`. Press **a** to edit worker presets and their model defaults.
+3. **Decisions:** **Required** holds linked work until answered. **Proposed** asks for
+   input without holding work. **Made** records the choice and reasoning. Open any
+   row to answer or override it. An override changes future guidance, not past actions.
+4. **Context:** company facts, objectives, instructions, preferences and your decisions.
+   Press **o** to add an entry, Enter to edit it, see its source and history or
+   archive it. Archived entries can be restored. **Ctrl+S** saves a form.
 
-![Briefing with example tasks and recent activity](previews/briefing.png)
+Try “Keep me informed about customer objections, but involve me before changing
+pricing.” Look for a **Context #** receipt to see what the model saved. Chat updates
+must cite your message. Edit any interpretation in Context. **Handle it** delegates
+routine choices, **Keep me informed** asks for updates and **Involve me** asks the
+worker to consult you before significant choices. These are model instructions;
+HQ enforces a pause when a worker reports a Required decision.
 
-- **Chat:** conversations and delegation. Press **b** for the briefing with priority-ranked work awaiting review or blocked, worker heartbeat,
-  pending decision count and recent activity. Press Enter on a row to inspect it.
-- **Decisions:** record questions, competing recommendations, and your answer.
-  Linking a task holds it; answer all its questions, then use **Guide / retry**.
-- **Bottlenecks:** priority-ranked tasks, live logs, stop, retry with guidance,
-  acceptance review, OpenCode session entry, and `$EDITOR` (default `nvim`).
-- **Agents:** add/edit any role and its instructions; optionally choose a
-  `provider/model#variant`. Chief of Staff, CTO, and Researcher are prefilled.
-- **Objectives:** outcomes, measurable success criteria, and manually recorded evidence.
+Shared context applies across directories in the same `HQ_HOME` on the next chat
+turn or worker run. Linked answers and retry guidance default to that task only;
+choose the shared option to make them apply more broadly. Archiving removes an
+entry from active context, not historical conversations, logs or the decision ledger.
 
 ### Keyboard
 
@@ -82,15 +99,17 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 
 | Keys | Action |
 | --- | --- |
-| `h` / `l`, `1`–`5` | Previous / next view, or jump directly |
+| `h` / `l`, `1`–`4` | Previous / next view, or jump directly |
 | `j` / `k`, `gg` / `G` | Down / up, first / last row or log line |
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
-| `i`, `Tab`, `Enter` | Compose chat from any view, cycle agents, send |
+| `i`, `Enter` | Compose chat from any view, send |
+| `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
+| `Ctrl-T` | Choose model in chat, agent editor or new task form |
 | `b`, `m` | Toggle briefing, open inbox |
 | `Ctrl-Z`, `fg` | Suspend UI, then resume from a job-control shell |
-| `o`, `a`, `n` | Create in current view, add agent, new task when not searching |
+| `o`, `a`, `n` | Create in current view, worker settings, new task when not searching |
 | `Ctrl-J` / `Ctrl-K`, `Ctrl-S` | Next / previous form field, save |
 | `Esc` | Leave the prompt, cancel a form, or return from details |
 
@@ -98,11 +117,12 @@ On an empty briefing `/` also starts a chat. Assign an existing local directory 
 each task. The worker uses that directory's OpenCode configuration and your account's
 connections. Role instructions are prompt context; roles do not create separate accounts.
 
-Flow: `queued → running → review → done`. Errors/timeouts/interruption become `blocked`.
-Exit code zero means **review**, not proven completion. Inspect logs before accepting.
+Flow: `queued → running → done` when the worker reports completion with an evidence
+summary. This is the worker's assessment. A successful exit without a structured
+result falls back to `review`. Errors, timeouts and interruptions become `blocked`.
 Use **Stop**, wait for `blocked`, then **OpenCode** to intervene in the saved session,
 or **Guide / retry** to continue with a new instruction. The linked goal, measurement and
-decision answers go into the prompt. Use **Running task** on Agents to inspect live work.
+decision answers go into the prompt.
 The detail panel shows readable output from the latest attempt, refreshed every two seconds.
 Sessions are captured from OpenCode JSON events. Full raw logs stay on disk.
 
@@ -177,6 +197,30 @@ Agent also needs its Claude Code executable on the service PATH. The supplied se
 runs two task slots and respects your OpenCode permission settings. Do not additionally
 run `hq start` for this same installation.
 
+### Optional automatic updates
+
+For an editable Git clone in `~/bottleneck-hq` with `origin` pointing to GitHub,
+install the user timer on the VPS:
+
+```bash
+cd ~/bottleneck-hq
+cp deploy/hq-update.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hq-update.timer
+```
+
+Every five minutes the timer checks `origin/main`. It only fast-forwards a clean
+`main`, checks startup in a temporary directory, and defers updates while chat
+or work is running. It refreshes the editable install if `pyproject.toml` changed,
+then restarts the worker if active. Reopen an existing `hq-cloud` UI to see UI
+updates. This only updates the HQ checkout, not your working repositories.
+
+```bash
+systemctl --user start hq-update.service       # check now
+journalctl --user -u hq-update.service -n 30  # inspect last updates
+systemctl --user disable --now hq-update.timer
+```
+
 For a one-command SSH launcher, copy `deploy/hq-cloud` into `~/.local/bin/` on your
 laptop, make it executable and set `HQ_HOST` to the SSH destination. Create
 `~/projects/workspace` on the VPS. Run `hq-cloud` to open HQ there, `hq-cloud login`
@@ -210,13 +254,13 @@ hq worker --concurrency 2 --timeout 1800 --auto  # foreground alternative
 ```
 
 Data: `~/.local/share/bottleneck-hq/` (override `HQ_HOME`). SQLite stores roles, tasks,
-objectives, decisions, and activity. `logs/task-N.log` holds per-task output, and
+objectives, decisions, context, revisions and activity. `logs/task-N.log` holds per-task output, and
 `worker.log` holds detached-worker diagnostics. Set `HQ_OPENCODE` for a different
 OpenCode executable. `hq stop` gracefully stops the worker for this `HQ_HOME`.
 Active runs become blocked for review; queued work stays queued. Check with `hq doctor`.
 Back up the data directory with the worker stopped. OpenCode owns its own session data.
 
-Code map: `store.py` persistence; `worker.py` execution; `chat.py` delegation; `ui.py` views/forms;
+Code map: `store.py` persistence; `memory.py` context and decisions; `worker.py` execution; `chat.py` delegation; `ui.py` views/forms;
 `cli.py` startup; `deploy/hq.service` hosting.
 
 ## Verify

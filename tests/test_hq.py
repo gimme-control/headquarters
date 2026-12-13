@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hq import store
+from hq import chat, memory, store
 from hq.ui import HQ, Form
 from hq.worker import run_task
 
@@ -83,7 +83,7 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(len(store.rows("SELECT * FROM tasks")), 1)
             tabs = app.query_one(TabbedContent)
-            for name in ("decisions", "tasks", "agents", "objectives", "briefing"):
+            for name in ("tasks", "decisions", "context", "briefing"):
                 tabs.active = name
                 await pilot.pause()
 
@@ -110,23 +110,84 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_prompt_queues_chat_without_creating_task(self):
-        from textual.widgets import Input, TabbedContent
+        from textual.widgets import TabbedContent, TextArea
 
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             with patch("hq.ui.ensure_worker"):
-                await pilot.press("slash", "tab", "a", "2", "q", "enter")
+                await pilot.press("slash", "a", "2", "q", "enter")
             self.assertEqual(
-                store.rows("SELECT agent_id,question FROM turns"), [{"agent_id": 2, "question": "a2q"}]
+                store.rows("SELECT agent_id,question FROM turns"), [{"agent_id": 1, "question": "a2q"}]
             )
-            self.assertEqual(app.query_one("#prompt", Input).value, "")
+            self.assertEqual(app.query_one("#prompt", TextArea).text, "")
             self.assertIn("a2q", "\n".join(s.text for s in app.screen._compositor.render_strips()))
             with patch.object(app, "action_suspend_process") as suspend:
                 await pilot.press("ctrl+z")
                 suspend.assert_called_once()
             await pilot.press("escape", "4")
-            self.assertEqual(app.query_one(TabbedContent).active, "agents")
+            self.assertEqual(app.query_one(TabbedContent).active, "context")
             self.assertFalse(store.rows("SELECT * FROM tasks"))
+
+    async def test_long_prompt_wraps_and_grows_composer(self):
+        app = HQ()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("slash")
+            prompt = app.query_one("#prompt")
+            composer = app.query_one("#composer")
+            before = composer.region.height
+            prompt.insert("x" * 180)
+            await pilot.pause()
+            self.assertEqual(prompt.max_scroll_x, 0)
+            self.assertGreater(prompt.content_size.height, 1)
+            self.assertGreater(composer.region.height, before)
+            prompt.insert("y" * 600)
+            await pilot.pause()
+            self.assertEqual(prompt.size.height, 6)
+            self.assertGreater(prompt.max_scroll_y, 0)
+            prompt.load_text("")
+            await pilot.pause()
+            self.assertEqual(composer.region.height, before)
+
+    async def test_multiline_send(self):
+        app = HQ()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("i", "a", "ctrl+j", "b", "shift+enter", "c")
+            self.assertFalse(store.rows("SELECT * FROM turns"))
+            with patch("hq.ui.ensure_worker"):
+                await pilot.press("enter")
+            self.assertEqual(store.rows("SELECT question FROM turns"), [{"question": "a\nb\nc"}])
+            self.assertEqual(app.query_one("#prompt").text, "")
+
+    async def test_chat_column_centered_at_80x24_and_140x45(self):
+        chat.send(1, os.getcwd(), "Center the column")
+        store.execute("UPDATE turns SET status='sent', answer='Centered'")
+        app = HQ()
+        async with app.run_test(size=(80, 24)) as pilot:
+            for width, height in ((80, 24), (140, 45)):
+                await pilot.resize_terminal(width, height)
+                await pilot.pause()
+                conversation = app.query_one("#conversation")
+                composer = app.query_one("#composer")
+                self.assertTrue(conversation.display)
+                for widget in (conversation, composer):
+                    region = widget.region
+                    self.assertAlmostEqual(region.x + region.width / 2, width / 2, delta=0.5)
+                self.assertEqual(conversation.region.width, composer.region.width)
+
+    async def test_model_picker_and_queued_chat(self):
+        from hq.chat import send
+
+        app = HQ()
+        with patch("hq.ui.available_models", return_value=["test/fast", "test/deep"]):
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.press("i", "ctrl+t", "d", "e", "enter")
+                self.assertEqual(app.roles[1]["model"], "test/deep")
+                send(1, self.temp.name, "First")
+                await pilot.press("ctrl+t", "enter")
+                self.assertEqual(app.roles[1]["model"], "")
+                self.assertEqual(store.claim_turn()["model"], "test/deep")
+                await pilot.press("escape", "n", "ctrl+t", "f", "enter")
+                self.assertEqual(app.screen.query_one("#model").value, "test/fast")
 
     async def test_chat_delegation_and_notification(self):
         from hq.chat import run_turn, send
@@ -134,7 +195,7 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
         exe = Path(self.temp.name) / "fake"
         exe.write_text("""#!/usr/bin/env python3
 import sys, json
-text = "Let's discuss." if "--session" not in sys.argv else 'HQ_TASK {"agent":"CTO","title":"Profile latency","criteria":"Report p95"}'
+text = "Let's discuss." if "--session" not in sys.argv else 'HQ_TASK {"agent":"CTO","title":"Profile latency","criteria":"Report p95","model":"test/fast#low"}'
 print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
 """)
         exe.chmod(0o755)
@@ -142,10 +203,12 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
             send(1, self.temp.name, "Let's think")
             await run_turn(store.claim_turn(), 5)
             self.assertFalse(store.rows("SELECT * FROM tasks"))
-            send(1, self.temp.name, "Have the CTO do that")
+            send(1, self.temp.name, "Have the CTO do that with test/fast#low")
             await run_turn(store.claim_turn(), 5)
         task = store.claim()
         self.assertEqual(task["agent_id"], 2)
+        self.assertEqual(task["model"], "test/fast#low")
+        self.assertEqual(store.rows("SELECT model FROM agents WHERE id=2")[0]["model"], "")
         self.assertEqual(task["directory"], self.temp.name)
         self.assertEqual(task["criteria"], "Report p95")
         self.assertFalse(task["session"])
@@ -202,7 +265,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
             )
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("l", "l", "j", "j", "k")
+            await pilot.press("l", "j", "j", "k")
             table = app.query_one("#task-table", DataTable)
             self.assertEqual(table.cursor_row, 1)
             await pilot.press("G")
@@ -215,7 +278,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
             self.assertEqual(table.cursor_row, 17)
             await pilot.press("N", "enter")
             self.assertEqual(app.screen.tid, 4)
-            await pilot.press("q", "h")
+            await pilot.press("q", "l")
             self.assertEqual(app.query_one(TabbedContent).active, "decisions")
 
     async def test_agent_markdown_in_chat_and_evidence(self):
@@ -291,7 +354,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
             self.assertEqual(log.scroll_y, position)
 
     async def test_vim_insert_and_logs(self):
-        from textual.widgets import Input
+        from textual.widgets import TextArea
 
         from hq.worker import log_path
 
@@ -301,7 +364,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("4", "i", *"hjklqi", "escape")
-            self.assertEqual(app.query_one("#prompt", Input).value, "hjklqi")
+            self.assertEqual(app.query_one("#prompt", TextArea).text, "hjklqi")
             await pilot.press("enter", "g", "g", "j")
             log = app.screen.query_one("#log")
             self.assertEqual(log.scroll_y, 1)
@@ -386,6 +449,97 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         )
         self.assertIsNone(store.claim())
 
+    async def test_context_from_chat_can_be_edited_and_archived(self):
+        from textual.widgets import Select, TextArea
+
+        async def reply(*args, on_text, **kwargs):
+            on_text(
+                'HQ_CONTEXT {"category":"Instruction","body":"Surface feedback",'
+                '"involvement":"Keep me informed","quote":"Show me feedback"}'
+            )
+
+        chat.send(1, os.getcwd(), "Show me feedback")
+        with patch("hq.chat.invoke", reply):
+            await chat.run_turn(store.claim_turn(), 5)
+        self.assertIn("Surface feedback", memory.prompt())
+        app = HQ()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("4", "enter")
+            app.screen.query_one("#body", TextArea).load_text("Surface enterprise feedback")
+            await pilot.press("ctrl+s", "enter")
+            self.assertIn("Surface enterprise feedback", memory.prompt())
+            app.screen.query_one("#archived", Select).value = 1
+            await pilot.press("ctrl+s")
+            self.assertNotIn("enterprise feedback", memory.prompt())
+            history = store.rows("SELECT * FROM revisions ORDER BY id")
+            self.assertEqual(len(history), 3)
+            self.assertIn("Show me feedback", history[0]["source"])
+
+    async def test_intervention_and_delegation_rollback_together(self):
+        async def reply(*args, on_text, **kwargs):
+            on_text('HQ_TASK {"agent":"CTO","title":"Check","criteria":"Verify"}')
+            on_text('HQ_CONTEXT {"category":"Instruction","body":"Ship now","quote":"invented"}')
+
+        chat.send(1, self.temp.name, "Check this")
+        with patch("hq.chat.invoke", reply):
+            await chat.run_turn(store.claim_turn(), 5)
+        self.assertFalse(memory.active())
+        self.assertFalse(store.rows("SELECT * FROM tasks"))
+        self.assertEqual(store.rows("SELECT status FROM turns")[0]["status"], "failed")
+
+    async def test_worker_escalation_resume_and_autonomous_completion(self):
+        tid = self.task()
+        exe = Path(self.temp.name) / "fake"
+        exe.write_text("""#!/usr/bin/env python3
+import sys, json
+def emit(prefix, **data):
+    print(json.dumps({"type":"text","part":{"text":prefix+" "+json.dumps(data)}}))
+if "EU only" not in sys.argv[-1]:
+    emit("HQ_DECISION",kind="Required",question="Region?",reason="EU or US")
+    emit("HQ_DECISION",kind="Proposed",question="Cache?",reason="Faster but costs more")
+else:
+    emit("HQ_DECISION",kind="Made",question="Database?",answer="Postgres",reason="Already available")
+    emit("HQ_UPDATE",message="Latency improved")
+emit("HQ_RESULT",status="done",summary="p95 measured at 10ms")
+""")
+        exe.chmod(0o755)
+        with patch.dict(os.environ, {"HQ_OPENCODE": str(exe)}):
+            await run_task(store.claim(), False, 5)
+            self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "blocked")
+            app = HQ()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.press("enter")
+                app.screen.query_one("#answer").load_text("EU only")
+                await pilot.press("ctrl+s")
+            self.assertIn("EU only", memory.prompt(tid))
+            self.assertNotIn("EU only", memory.prompt())
+            await run_task(store.claim(), False, 5)
+        self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "done")
+        self.assertEqual(
+            [d["kind"] for d in store.rows("SELECT * FROM decisions ORDER BY id")],
+            ["Made", "Proposed", "Made"],
+        )
+        self.assertTrue(store.rows("SELECT * FROM notices WHERE message='Latency improved'"))
+        row = store.rows("SELECT * FROM decisions WHERE question='Database?'")[0]
+        memory.answer_decision(row, "SQLite", share=True)
+        self.assertIn("SQLite", memory.prompt())
+        self.assertIn(
+            "Postgres", store.rows("SELECT source FROM revisions ORDER BY id DESC")[0]["source"]
+        )
+
+    async def test_preset_settings_and_task_guidance_scope(self):
+        tid = self.task()
+        store.transition(tid, "blocked")
+        store.transition(tid, "queued", "Use the test dataset")
+        self.assertIn("test dataset", memory.prompt(tid))
+        self.assertNotIn("test dataset", memory.prompt())
+        app = HQ()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("a", "ctrl+s")
+            app.screen.query_one("#model").value = "test/other"
+            await pilot.press("ctrl+s")
+            self.assertEqual(app.roles[1]["model"], "test/other")
+
     def test_decision_gate_and_stale_retry(self):
         tid = self.task()
         store.request_decision("Region?", "A or B", tid)
@@ -398,15 +552,12 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
             store.transition(tid, "queued")
         self.assertIsNone(store.claim())
 
-    async def test_agent_view_opens_running_work(self):
+    async def test_work_view_opens_running_work(self):
         self.task()
         store.claim()
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("4")
-            await pilot.pause()
-            self.assertTrue(app.query_one("#work-agents").display)
-            await pilot.click("#work-agents")
+            await pilot.press("2", "enter")
             await pilot.pause()
             self.assertEqual(app.screen.tid, 1)
             await pilot.click("#stop")

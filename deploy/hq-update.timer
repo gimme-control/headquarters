@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for Headquarters updates every five minutes
+
+[Timer]
+OnStartupSec=1min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
