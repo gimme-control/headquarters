@@ -3,7 +3,7 @@
 import json
 import re
 
-from . import memory, routing, store
+from . import learning, memory, routing, store
 from .worker import evidence, invoke
 
 
@@ -23,15 +23,21 @@ def context(turn):
            ORDER BY d.answer!='',d.id DESC LIMIT 30""",
         (turn["directory"],),
     )
+    for decision in decisions:
+        if not decision["answer"]:
+            decision["question"] = memory.decision_question(decision)
+            decision["facts"] = decision["options"] = learning.decision_facts(decision)
     tasks = store.rows(
         """SELECT t.id,t.title,t.status,t.note,t.route_reason,t.activity,t.assigned,
                   t.chosen_model,t.launch_model,t.reported_model FROM tasks t WHERE directory=?
                           ORDER BY t.updated DESC,t.id DESC LIMIT 15""",
         (turn["directory"],),
     )
-    for task in tasks[:5]:
-        if task["status"] in ("review", "done"):
-            task["result"] = evidence(task["id"])[-1500:]
+    for index, task in enumerate(tasks):
+        for key in ("title", "note", "activity"):
+            task[key] = memory.neutral_lines(task[key])
+        if index < 5 and task["status"] in ("review", "done"):
+            task["result"] = memory.neutral_lines(evidence(task["id"]))[-1500:]
     return f"""You are HQ, the user's single point of contact. {turn["instructions"]}
 {memory.prompt()}
 For each meaningful correction, company fact, objective, ongoing preference or change
@@ -81,7 +87,9 @@ def delegate(db, turn, line, keys=None):
                 raise ValueError("Unknown decision assignment key")
         return memory.record_decision(db, data, f"Chat #{turn['id']}", tid)
     data = json.loads(line.removeprefix("HQ_TASK "))
-    if not isinstance(data, dict) or not all(
+    if not isinstance(data, dict):
+        raise TypeError("Expected an assignment object.")
+    if not all(
         isinstance(data.get(k), str) and data[k].strip() for k in ("title", "criteria")
     ):
         raise ValueError("Missing title or criteria")
@@ -91,7 +99,7 @@ def delegate(db, turn, line, keys=None):
         raise ValueError("Invalid or duplicate assignment key")
     refs = data.get("depends_on", [])
     if not isinstance(refs, list):
-        raise ValueError("Invalid dependency list")
+        raise TypeError("Invalid dependency list")
     parents = set()
     for ref in refs:
         parent = keys.get(ref) if isinstance(ref, str) else ref
@@ -158,6 +166,8 @@ def delegate(db, turn, line, keys=None):
 
 
 async def run_turn(turn, timeout):
+    if turn.get("topic"):
+        return await learning.run(turn, timeout)
     parts = []
     assignments = []
 
@@ -166,7 +176,7 @@ async def run_turn(turn, timeout):
             if line.strip().startswith(("HQ_TASK ", "HQ_CONTEXT ", "HQ_DECISION ")):
                 assignments.append(line.strip())
             else:
-                parts.append(line)
+                parts.append(memory.neutral(line, "Open Attention to compare the tradeoffs."))
         store.execute("UPDATE turns SET answer=? WHERE id=?", ("\n".join(parts), turn["id"]))
 
     failure = "Worker stopped. Please resend."

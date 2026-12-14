@@ -5,8 +5,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 HQ_INSTRUCTIONS = (
-    "Act independently within agreed limits. Ground recommendations in evidence "
-    "and distinguish facts from assumptions."
+    "Act independently within agreed limits. Explain tradeoffs without recommending "
+    "a choice. Distinguish facts from assumptions."
 )
 
 
@@ -77,6 +77,9 @@ def initialize(db):
     CREATE TABLE IF NOT EXISTS revisions (
         id INTEGER PRIMARY KEY, entry INTEGER NOT NULL REFERENCES context(id),
         snapshot TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS findings (
+        id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+        message TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, created TEXT DEFAULT CURRENT_TIMESTAMP);
     """)
     db.execute("BEGIN IMMEDIATE")
     columns = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
@@ -109,6 +112,18 @@ def initialize(db):
     if not any(r["name"] == "origin_kind" for r in db.execute("PRAGMA table_info(decisions)")):
         db.execute("ALTER TABLE decisions ADD COLUMN origin_kind TEXT")
         db.execute("UPDATE decisions SET origin_kind=kind")
+    if not any(r["name"] == "facts" for r in db.execute("PRAGMA table_info(decisions)")):
+        db.execute("ALTER TABLE decisions ADD COLUMN facts TEXT NOT NULL DEFAULT ''")
+        db.execute("UPDATE decisions SET facts=options WHERE source='You' AND answer=''")
+        db.execute(
+            """UPDATE agents SET instructions=? WHERE id=(SELECT min(id) FROM agents)
+               AND instructions='Act independently within agreed limits. Ground recommendations in evidence and distinguish facts from assumptions.'""",
+            (HQ_INSTRUCTIONS,),
+        )
+    if not any(r["name"] == "topic" for r in db.execute("PRAGMA table_info(turns)")):
+        db.execute("ALTER TABLE turns ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+        db.execute("ALTER TABLE turns ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_thread ON turns(topic,id)")
     from .memory import remember
 
     for goal in db.execute(
@@ -209,17 +224,17 @@ def claim_turn():
         turn = db.execute("""SELECT t.*,a.name,a.instructions,coalesce(t.chosen_model,a.model) AS model FROM turns t
             JOIN agents a ON a.id=t.agent_id WHERE t.status='queued'
             AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.status='running'
-                AND r.agent_id=t.agent_id AND r.directory=t.directory)
+                AND r.agent_id=t.agent_id AND r.directory=t.directory AND r.topic=t.topic)
             ORDER BY t.id LIMIT 1""").fetchone()
         if not turn:
             return None
         result = dict(turn)
         previous = db.execute(
             """SELECT session FROM turns WHERE agent_id=? AND directory=?
-            AND session!='' ORDER BY id DESC LIMIT 1""",
+            AND topic='' AND session!='' ORDER BY id DESC LIMIT 1""",
             (turn["agent_id"], turn["directory"]),
         ).fetchone()
-        if previous:
+        if previous and not turn["topic"]:
             result["session"] = previous["session"]
         db.execute(
             "UPDATE turns SET status='running',session=? WHERE id=?",

@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import chat, memory, routing, store, worker
+from . import chat, learning, memory, routing, store, worker
 
 # Only these records are needed for navigation. Logs are requested on demand.
 VIEWS = {
@@ -17,7 +17,10 @@ VIEWS = {
     "objectives": "",
     "context": "",
     "revisions": "",
-    "turns": "WHERE directory=? AND agent_id=(SELECT min(id) FROM agents) ORDER BY id DESC LIMIT 100",
+    "turns": """WHERE id IN (SELECT id FROM turns WHERE directory=? AND topic=''
+                AND agent_id=(SELECT min(id) FROM agents) ORDER BY id DESC LIMIT 100)
+                OR id IN (SELECT id FROM turns WHERE topic=? AND topic!='' ORDER BY id DESC LIMIT 50)""",
+    "findings": "",
     "events": "ORDER BY id DESC LIMIT 4",
     "notices": "ORDER BY id DESC LIMIT 100",
     "meta": "WHERE key='heartbeat'",
@@ -28,6 +31,10 @@ def perform(action, v):
     """Use the same validated mutations for local and remote UIs."""
     if action == "chat":
         return chat.send(v["agent"], os.getcwd(), v["question"])
+    if action == "learn":
+        return learning.send(v["subject"], v["mode"], v.get("question", ""), v.get("finding"))
+    if action == "seen":
+        return store.execute("UPDATE findings SET seen=1 WHERE id=?", (v["id"],))
     if action == "settings":
         model = store.model_id(v["model"])
         if "instructions" in v:
@@ -81,13 +88,13 @@ def perform(action, v):
         raise ValueError("Unknown HQ action.")
 
 
-def snapshot(previous, tid):
+def snapshot(previous, tid, topic=""):
     """Send only changed collections, from one consistent SQLite read."""
     current = {}
     with store.connect() as db:
         db.execute("BEGIN")
         for table, clause in VIEWS.items():
-            args = (os.getcwd(),) if table == "turns" else ()
+            args = (os.getcwd(), topic) if table == "turns" else ()
             current[table] = [dict(r) for r in db.execute(f"SELECT * FROM {table} {clause}", args)]
     result = {"directory": os.getcwd(), "home": str(store.home()), "tables": {}}
     for table, rows in current.items():
@@ -116,7 +123,7 @@ def main():
                 value = None
             else:
                 value = perform(action, data)
-            response = snapshot(previous, request.get("tid"))
+            response = snapshot(previous, request.get("tid"), request.get("topic", ""))
             response["value"] = value
         except (ValueError, OSError, sqlite3.Error) as exc:
             response = {"error": str(exc)}

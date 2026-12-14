@@ -114,8 +114,10 @@ def main():
     if args.command == "init":
         print(f"Initialized {store.home()}. Run hq start, then hq.")
     elif args.command == "inbox":
+        from .memory import neutral
+
         for row in store.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 30"):
-            print(row["created"], row["message"])
+            print(row["created"], neutral(row["message"], "Update · inspect work"))
     elif args.command == "doctor":
         print(
             f"Data: {store.home()}\nOpenCode: {shutil.which(os.environ.get('HQ_OPENCODE', 'opencode')) or 'NOT FOUND'}"

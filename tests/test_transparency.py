@@ -110,7 +110,8 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("2", "enter", "d")
-            self.assertIn("EU for latency", visible(app))
+            self.assertIn("Region?", visible(app))
+            self.assertNotIn("EU for latency", visible(app))
             await pilot.press("E", "U", "ctrl+s")
         self.assertIn("EU", worker.task_prompt(store.claim()))
         self.assertNotIn("EU", memory.prompt())

@@ -30,9 +30,10 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import bridge, memory, store
+from . import bridge, learning, memory, store
 from .cli import ensure_worker
 from .routing import available_models
+from .study import Study
 from .worker import evidence, log_path
 
 PRIORITY = {1: "Critical", 2: "High", 3: "Normal"}
@@ -45,14 +46,15 @@ COLORS = {
     "done": "#8294aa",
     "Required": "#ff8585",
     "Proposed": "#f4c477",
+    "Finding": "#8dcaba",
     "Made": "#67d9be",
     "Involve me": "#f4c477",
     "Keep me informed": "#67d9be",
 }
 PAGES = {
     "briefing": ("Chat", "attention"),
-    "tasks": ("Work", "task-table"),
-    "decisions": ("Decisions", "decision-table"),
+    "tasks": ("Operations", "task-table"),
+    "decisions": ("Attention", "decision-table"),
     "context": ("Context", "context-table"),
 }
 
@@ -106,7 +108,7 @@ class Shortcuts(ModalScreen):
     BINDINGS: ClassVar = [("escape,q,question_mark", "dismiss", "Back")]
 
     def compose(self):
-        with Vertical(classes="panel"):
+        with VerticalScroll(classes="panel"):
             yield Static("Keyboard shortcuts", classes="heading")
             yield Static(
                 "h  l          Previous / next view     1–4  Jump to view\n"
@@ -121,7 +123,10 @@ class Shortcuts(ModalScreen):
                 "b             Briefing / chat           m    Inbox\n"
                 "Ctrl-Z        Suspend UI                fg   Resume in shell\n"
                 "o             Create in current view    n    New task\n"
-                "Work detail   s stop · r retry · d decide · f summary/log\n"
+                "e             Learn about selected work or question\n"
+                "Operations    v work / decision history · s stop · r retry in details\n"
+                "Attention     d decide · x acknowledge finding\n"
+                "Learn         1–3 depth · t tradeoffs · i ask · p my take · d decide\n"
                 "Context       x archive/restore · v switch list\n"
                 "Ctrl-J/K      Next / previous field     Ctrl-S  Save\n"
                 "?             Toggle this help"
@@ -153,7 +158,7 @@ class Inbox(ModalScreen):
         table.add_column("Updates", width=max(20, int(self.app.size.width * .9) - 7))
         self.items = self.app.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 100")
         for row in self.items:
-            table.add_row(Text(f"{row['created'][5:16]}  {row['message']}"))
+            table.add_row(Text(f"{row['created'][5:16]}  {memory.neutral(row['message'], 'Update · inspect work')}"))
         if not self.items:
             table.add_row("No updates yet")
 
@@ -352,7 +357,7 @@ class Form(ModalScreen):
         except (ValueError, sqlite3.Error, OSError) as exc:
             self.query_one("#error", Static).update(str(exc))
             return
-        self.dismiss()
+        self.dismiss(True)
 
 
 class Detail(ModalScreen):
@@ -366,7 +371,7 @@ class Detail(ModalScreen):
         if event.key == "f":
             (log if overview.has_focus else overview).focus()
             return
-        action = {"s": "stop", "r": "retry", "d": "decide"}.get(event.key)
+        action = {"s": "stop", "r": "retry", "d": "decide", "e": "learn"}.get(event.key)
         if action:
             button = self.query_one("#" + action, Button)
             if button.display:
@@ -392,6 +397,7 @@ class Detail(ModalScreen):
                 yield Static(id="evidence", markup=False)
             with Horizontal():
                 for key, label in [
+                    ("learn", "Learn e"),
                     ("accept", "Accept"),
                     ("stop", "Stop s"),
                     ("retry", "Retry r"),
@@ -415,19 +421,24 @@ class Detail(ModalScreen):
         )[0]
         self.record = t
         state = t["status"]
-        pending = self.app.rows("""SELECT id,question FROM decisions WHERE task_id=?
-                                AND kind='Required' AND answer='' ORDER BY id""", (self.tid,))
-        self.pending = pending[0] if pending else None
+        decisions = self.app.rows(
+            """SELECT * FROM decisions WHERE task_id=?
+               ORDER BY answer!='',kind='Proposed',id DESC""", (self.tid,)
+        )
+        questions = [d for d in decisions if not d["answer"]]
+        self.pending = questions[0] if questions else None
+        paused = self.pending and self.pending["kind"] == "Required"
         agent = t["assigned"] or (f"Agent #{self.tid}" if t["complexity"] else t["name"])
         summary = Text(f"#{self.tid} · {state} · ", COLORS.get(state, "#aaaaaa"))
         summary.append(f"{agent} · {work_model(t)}\n", "bold #eeeeee")
-        if pending:
-            summary.append(f"Required #{self.pending['id']} · {self.pending['question']}\n", "#ff8585")
+        if paused:
+            question = memory.decision_question(self.pending)
+            summary.append(f"Required #{self.pending['id']} · {question}\n", "#ff8585")
         elif t["note"]:
-            summary.append(f"Result · {t['note']}\n", "#d8b58b")
+            summary.append(f"Result · {memory.neutral_lines(t['note'])}\n", "#d8b58b")
         elif t["activity"]:
-            summary.append(f"Activity · {t['activity']}\n", "#67d9be")
-        summary.append(t["title"] + "\n", "bold #eeeeee")
+            summary.append(f"Activity · {memory.neutral_lines(t['activity'])}\n", "#67d9be")
+        summary.append(memory.neutral(t["title"], "Work") + "\n", "bold #eeeeee")
         parents = self.app.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
                                 WHERE d.task_id=? ORDER BY p.id""", (self.tid,))
         mode = "read only" if t["read_only"] else "exclusive"
@@ -443,11 +454,22 @@ class Detail(ModalScreen):
         cloud = self.app.cloud
         path = f"{cloud.home}/logs/task-{self.tid}.log" if cloud else log_path(self.tid)
         summary.append(f"Session: {t['session'] or '—'}\nLog: {path}\n", "#999999")
-        summary.append("Criteria · " + t["criteria"], "#dddddd")
+        summary.append("Criteria · " + memory.neutral_lines(t["criteria"]), "#dddddd")
+        for row in decisions:
+            if paused and row == self.pending:
+                continue
+            question = memory.decision_question(row)
+            label = f"\n{row['kind']} #{row['id']} · {question}"
+            if row["answer"]:
+                label += f" → {row['answer']} · {row['source']}"
+            summary.append(label, COLORS.get(row["kind"], "#bbbbbb"))
+        for item in self.app.rows("SELECT * FROM findings WHERE task_id=? ORDER BY id DESC", (self.tid,)):
+            summary.append(f"\nFinding #{item['id']} · {memory.neutral(item['message'])}", "#8dcaba")
         self.query_one("#summary", Static).update(summary)
         self.query_one("#summary").tooltip = str(path)
         area = self.query_one("#log", VerticalScroll)
         output = cloud.logs.get(self.tid, "Loading output…") if cloud else evidence(self.tid)
+        output = memory.neutral_lines(output) or "No neutral excerpt available. See raw log."
         if output == "Waiting for output…" and state not in ("running", "queued", "stopping"):
             output = "No additional output."
         if self.output != output:
@@ -458,8 +480,8 @@ class Detail(ModalScreen):
                 self.call_after_refresh(area.scroll_end, animate=False)
         self.query_one("#accept").display = state == "review"
         self.query_one("#stop").display = state in ("queued", "running")
-        self.query_one("#retry").display = not pending and state in ("review", "blocked", "done")
-        self.query_one("#decide").display = bool(pending)
+        self.query_one("#retry").display = not paused and state in ("review", "blocked", "done")
+        self.query_one("#decide").display = bool(self.pending)
         self.query_one("#open").display = bool(t["session"]) and state not in (
             "running",
             "stopping",
@@ -471,6 +493,10 @@ class Detail(ModalScreen):
         action = event.button.id
         t = self.record
         try:
+            if action == "learn":
+                topic = f"decision:{self.pending['id']}" if self.pending else f"task:{self.tid}"
+                self.dismiss(("learn", topic))
+                return
             if action == "decide":
                 self.dismiss(-self.pending["id"])
                 return
@@ -522,6 +548,7 @@ class HQ(App):
         self.rows = cloud.rows if cloud else store.rows
         self.directory = cloud.directory if cloud else os.getcwd()
         self.feedback = ""
+        self.drafts = {}
 
     def action_safe_copy(self):
         if isinstance(self.focused, (Input, TextArea)) and self.focused.selected_text:
@@ -551,6 +578,14 @@ class HQ(App):
         self.feedback = message
         self.query_one("#directory-label", Static).update(Text(message, "#e5ae74"))
 
+    def start_chat_worker(self, error=None):
+        if not self.cloud:
+            try:
+                ensure_worker()
+            except OSError as exc:
+                message = f"Message queued. Start worker: {exc}"
+                (error or self.status_message)(message)
+
     def compose(self):
         with TabbedContent():
             for i, (page, (title, table)) in enumerate(PAGES.items(), 1):
@@ -565,7 +600,7 @@ class HQ(App):
                                     yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
                                     yield Static(id="role")
                                 yield Static(id="hints")
-                        yield Static("Needs attention  [#888888]↵ inspect[/]", id="attention-title")
+                        yield Static("Needs attention  [#888888]↵ open   e learn   3 all[/]", id="attention-title")
                     else:
                         yield Static(title, classes="heading")
                     yield DataTable(id=table, cursor_type="row", show_header=page != "briefing")
@@ -578,20 +613,25 @@ class HQ(App):
                             yield Button(
                                 {
                                     "tasks": "New task",
-                                    "decisions": "New decision",
+                                    "decisions": "New",
                                     "context": "Add context",
                                 }[page],
                                 id=f"new-{page}",
                                 variant="primary",
                             )
-                            yield Button(
-                                {"tasks": "Inspect", "decisions": "Review"}.get(page, "Edit") + "  ↵",
-                                id=f"edit-{page}",
-                            )
+                            if page != "decisions":
+                                label = "Inspect" if page == "tasks" else "Edit"
+                                yield Button(label + " ↵", id=f"edit-{page}")
+                            if page in ("tasks", "decisions"):
+                                yield Button("Learn e", id=f"learn-{page}")
                             if page == "context":
                                 yield Button("Archived", id="toggle-context")
                             if page == "tasks":
-                                yield Button("HQ settings  a", id="settings-tasks")
+                                yield Button("History v", id="history-tasks")
+                                yield Button("HQ a", id="settings-tasks")
+                            if page == "decisions":
+                                yield Button("Decide d", id="decide-decisions")
+                                yield Button("Seen x", id="seen-decisions")
         with Horizontal(id="statusline"):
             yield Static("NORMAL", id="mode", markup=False)
             yield Static(id="directory-label", markup=False)
@@ -603,6 +643,7 @@ class HQ(App):
         self.thread = None
         self.briefing = False
         self.archived = False
+        self.history = False
         self.board = self.screen
         self.action_refresh_data()
         self.focus_page("briefing")
@@ -652,6 +693,12 @@ class HQ(App):
             self.push_screen(Shortcuts())
         elif key == "o":
             self.forms.get(page, self.action_new_task)()
+        elif page == "tasks" and key == "v":
+            self.toggle_history()
+        elif key in ("e", "d") and page != "context" and table.display:
+            self.inspect_row(page, "learn" if key == "e" else "decide")
+        elif key == "x" and page in ("briefing", "decisions") and table.display:
+            await self.mark_seen(page)
         elif page == "context" and key == "v":
             self.toggle_context()
         elif page == "context" and key == "x" and table.row_count:
@@ -759,11 +806,7 @@ class HQ(App):
         prompt.load_text("")
         self.briefing = False
         self.refresh_chat()
-        if not self.cloud:
-            try:
-                ensure_worker()
-            except OSError as exc:
-                self.status_message(f"Message queued. Start worker: {exc}")
+        self.start_chat_worker()
 
     def open_notice(self, tid):
         if tid:
@@ -773,7 +816,7 @@ class HQ(App):
         if self.screen is not self.board or not self.board.query("#transcript"):
             return
         turns = self.rows(
-            """SELECT question,answer,status FROM turns WHERE directory=? AND agent_id=?
+            """SELECT question,answer,status FROM turns WHERE directory=? AND agent_id=? AND topic=''
                               ORDER BY id DESC LIMIT 100""",
             (self.directory, self.role_id),
         )
@@ -855,6 +898,9 @@ class HQ(App):
                            ORDER BY t.status='done',t.priority,t.id""")
         decisions = self.rows("""SELECT * FROM decisions
             ORDER BY answer!='',kind='Proposed',id DESC""")
+        self.findings = {f"u{r['id']}": r for r in self.rows(
+            "SELECT * FROM findings WHERE seen=0 ORDER BY id DESC"
+        )}
         counts = Counter(t["status"] for t in tasks)
         pending = sum(not d["answer"] for d in decisions)
         heartbeat = self.rows("SELECT value FROM meta WHERE key='heartbeat'")
@@ -867,7 +913,8 @@ class HQ(App):
         summary = "   ".join(
             f"{n} {label}"
             for n, label in [
-                (pending, "decisions"),
+                (pending, "decision" if pending == 1 else "decisions"),
+                (len(self.findings), "new"),
                 (counts["running"], "running"),
                 (counts["queued"], "queued"),
                 (counts["review"], "review"),
@@ -889,37 +936,49 @@ class HQ(App):
         headers = [("Priority", 0.13), ("Task", 0.23), ("Agent / model", 0.28),
                    ("State", 0.15), ("Activity / result", 0.21)]
         rows = [
-            (t["id"], PRIORITY[t["priority"]], t["title"],
+            (t["id"], PRIORITY[t["priority"]], memory.neutral(t["title"], f"Work #{t['id']}"),
              f"{t['assigned'] or ('#'+str(t['id']) if t['complexity'] else t['name'])} · {work_model(t)}",
              f"wait #{t['waiting']}" if t['waiting'] and t['status'] == 'queued' else t['status'],
-             t["activity"] if t["status"] in ("running", "stopping") else t["note"])
+             memory.neutral_lines(t["activity"] if t["status"] in ("running", "stopping") else t["note"]))
             for t in tasks
         ]
-        waiting = {d["task_id"] for d in decisions if d["kind"] == "Required" and not d["answer"]}
+        self.open_questions = {}
+        for d in decisions:
+            if not d["answer"] and d["task_id"]:
+                self.open_questions.setdefault(d["task_id"], d)
+        waiting = {tid for tid, d in self.open_questions.items() if d["kind"] == "Required"}
         attention = [
-            (-d["id"], d["kind"], d["question"], d["options"]) for d in decisions if not d["answer"]
+            (-d["id"], d["kind"], memory.decision_question(d),
+             learning.decision_facts(d) or ("Work paused" if d["task_id"] and d["kind"] == "Required" else "Open for discussion"))
+            for d in decisions if not d["answer"]
         ] + [
-            (t["id"], t["status"], t["title"], t["note"])
-            for t in tasks
-            if t["status"] in ("blocked", "review") and t["id"] not in waiting
+            (t["id"], t["status"], memory.neutral(t["title"], f"Work #{t['id']}"), memory.neutral(t["note"]))
+            for t in tasks if t["status"] in ("blocked", "review") and t["id"] not in waiting
+        ] + [
+            (key, "Finding", memory.neutral(item["message"], "New finding"), f"Work #{item['task_id']}")
+            for key, item in self.findings.items()
         ]
-        self.fill("briefing", [("State", 0.18), ("Item", 0.47), ("Why", 0.35)], attention, "")
-        self.fill("tasks", headers, rows, "No tasks yet.  Press N to assign one.")
-        self.fill(
-            "decisions",
-            [("Status", 0.16), ("Source", 0.17), ("Question", 0.32), ("Choice / why", 0.35)],
-            [
-                (
-                    d["id"],
-                    "Made" if d["answer"] else d["kind"],
-                    d["source"],
-                    d["question"],
-                    (d["answer"] + " · " if d["answer"] else "") + d["options"],
-                )
-                for d in decisions
-            ],
-            "No decisions yet.  Add a question and compare options.",
+        columns = [("State", .16), ("Question / work", .47), ("Evidence / status", .37)]
+        self.fill("briefing", columns, attention, "")
+        self.fill("decisions", columns, attention, "Nothing needs you right now. Press 2 to explore ongoing and completed work.")
+        self.query_one("#decisions .heading", Static).update(
+            f"Attention · {len(attention)}    [#999999]↵ open   e learn   d decide   x seen[/]"
         )
+        self.query_one("#learn-decisions").display = bool(attention)
+        self.query_one("#seen-decisions").display = bool(self.findings)
+        self.query_one("#decide-decisions").display = bool(pending)
+        self.query_one("#history-tasks", Button).label = "Work v" if self.history else "History v"
+        self.query_one("#tasks .heading", Static).update(
+            "Decision history    [#999999]↵ inspect or override   e learn   v work[/]" if self.history
+            else "Operations    [#999999]↵ inspect   e learn   v decision history[/]"
+        )
+        if self.history:
+            self.fill("tasks", [("Source", .17), ("Decision", .4), ("Choice", .43)],
+                      [(-d["id"], d["source"], d["question"], d["answer"])
+                       for d in sorted(decisions, key=lambda d: -d["id"]) if d["answer"]],
+                      "No decisions made yet. Press v to see work.")
+        else:
+            self.fill("tasks", headers, rows, "No tasks yet.  Press N to assign one.")
         agents = self.rows("SELECT * FROM agents ORDER BY id LIMIT 1")
         self.roles = {a["id"]: a for a in agents}
         if self.role_id not in self.roles:
@@ -960,7 +1019,7 @@ class HQ(App):
         )
         events = self.rows("SELECT * FROM events ORDER BY id DESC LIMIT 4")
         self.query_one("#feed", Static).update(
-            "\n".join(f"{e['created'][5:16]}   {e['message']}" for e in events)
+            "\n".join(f"{e['created'][5:16]}   {memory.neutral(e['message'], 'Update · inspect work')}" for e in events)
         )
         self.refresh_chat()
 
@@ -1008,6 +1067,14 @@ class HQ(App):
             save,
         )
 
+    def learning_background(self):
+        async def save(values):
+            await self.write("context", category="Knowledge", **values)
+
+        self.form("Learning background · edit later in Context", [
+            ("body", "What do you know already? What should HQ explain?\nOnly used by Learn.", "", True)
+        ], save)
+
     def edit_context(self, row=None):
         row = row or {}
 
@@ -1030,7 +1097,7 @@ class HQ(App):
                 [(l, l) for l in memory.LEVELS],
             ),
         ]
-        if not row or row["objective_id"]:
+        if not row or row.get("objective_id"):
             goal = self.rows("SELECT * FROM objectives WHERE id=?", (row.get("objective_id"),))
             goal = goal[0] if goal else {}
             fields.extend(
@@ -1051,9 +1118,12 @@ class HQ(App):
             )
             fields.append(("history", "History", history, None))
         scope = f"Only task #{row['task_id']}" if row.get("task_id") else "Shared across HQ"
+        if row.get("category") == "Knowledge":
+            fields = [field for field in fields if field[0] != "involvement"]
+            scope = "Learning background · used only by Learn"
         self.form(f"Context · {scope}", fields, save)
 
-    def decision(self, row=None):
+    def decision(self, row=None, *, on_saved=None):
         if row:
 
             async def answer(v):
@@ -1063,9 +1133,9 @@ class HQ(App):
             fields = [
                 (
                     "answer",
-                    row["question"]
+                    memory.decision_question(row)
                     + "\n\n"
-                    + row["options"]
+                    + (row["options"] if row["origin_kind"] == "Made" else learning.decision_facts(row))
                     + (
                         "\n\nChange the answer to override it. This does not undo completed work."
                         if row["answer"]
@@ -1091,7 +1161,15 @@ class HQ(App):
             origin = row["origin_kind"] or row["kind"]
             kind = row["kind"] if origin == row["kind"] else f"{origin} → {row['kind']}"
             link = f" · Work #{row['task_id']}" if row["task_id"] else ""
-            self.form(f"{kind} · #{row['id']} · {row['source']}{link}", fields, answer)
+            title = f"{kind} · #{row['id']} · {row['source']}{link}"
+            if on_saved:
+                def back(saved):
+                    if saved:
+                        on_saved()
+
+                self.push_screen(Form(title, fields, answer), back)
+            else:
+                self.form(title, fields, answer)
             return
 
         async def save(v):
@@ -1108,29 +1186,78 @@ class HQ(App):
             [
                 ("kind", "Type", "Required", [(k, k) for k in memory.KINDS]),
                 ("question", "Question", "", True),
-                ("options", "Tradeoffs and recommendation", "", True),
+                ("options", "Evidence and tradeoffs", "", True),
                 ("answer", "Choice · Made only", "", True),
                 ("task", "Linked work · only Required pauses work", 0, [("None", 0)] + choices),
             ],
             save,
         )
 
-    def inspect_row(self, page):
+    def selected_key(self, page):
         table = self.query_one("#" + PAGES[page][1], DataTable)
-        if not table.row_count:
+        if table.row_count:
+            return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+
+    async def mark_seen(self, page):
+        item = self.findings.get(self.selected_key(page))
+        if not item:
+            self.status_message("Select a finding to mark it seen.")
             return
-        key = int(table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value)
-        if page == "briefing" and key < 0:
-            self.decision(self.rows("SELECT * FROM decisions WHERE id=?", (-key,))[0])
-        elif page in ("briefing", "tasks"):
-            self.push_screen(Detail(key), self.after_detail)
+        try:
+            await self.write("seen", id=item["id"])
+        except (OSError, ValueError) as exc:
+            self.status_message(str(exc))
+        self.action_refresh_data()
+        self.focus_page(page)
+
+    def toggle_history(self):
+        self.history = not self.history
+        self.clear_search()
+        self.action_refresh_data()
+        self.focus_page("tasks")
+
+    def inspect_row(self, page, action="open"):
+        key = self.selected_key(page)
+        if not key:
+            return
+        if page == "context":
+            self.edit_context(self.rows("SELECT * FROM context WHERE id=?", (int(key),))[0])
+            return
+        finding = self.findings.get(key)
+        item = finding["task_id"] if finding else int(key)
+        if item < 0:
+            row = self.rows("SELECT * FROM decisions WHERE id=?", (-item,))[0]
+            if action == "decide" or (action == "open" and row["answer"]):
+                self.decision(row)
+            else:
+                self.learn(f"decision:{-item}")
+        elif action == "decide":
+            if item in self.open_questions:
+                self.decision(self.open_questions[item])
+            else:
+                self.status_message("No open decision on this work.")
+        elif action == "learn" or finding:
+            self.learn(f"task:{item}", finding)
         else:
-            row = self.rows(f"SELECT * FROM {page} WHERE id=?", (key,))[0]
-            self.forms[page](row)
+            self.open_notice(item)
+
+    def learn(self, topic, finding=None):
+        self.push_screen(Study(topic, finding), self.after_detail)
+
+    def inspect_evidence(self, study):
+        def back(result):
+            if result and not isinstance(result, tuple):
+                study.dismiss(result)
+            else:
+                study.reload()
+
+        self.push_screen(Detail(study.work["id"]), back)
 
     def after_detail(self, tid):
         self.action_refresh_data()
-        if tid and tid < 0:
+        if isinstance(tid, tuple):
+            self.learn(tid[1])
+        elif tid and tid < 0:
             self.decision(self.rows("SELECT * FROM decisions WHERE id=?", (-tid,))[0])
         elif tid:
             self.form(
@@ -1160,9 +1287,15 @@ class HQ(App):
         self.action_refresh_data()
         self.focus_page("context")
 
-    def on_button_pressed(self, event):
+    async def on_button_pressed(self, event):
         action, page = event.button.id.split("-", 1)
-        if action == "settings":
+        if action == "history":
+            self.toggle_history()
+        elif action == "seen":
+            await self.mark_seen(page)
+        elif action in ("learn", "decide"):
+            self.inspect_row(page, action)
+        elif action == "settings":
             self.action_settings()
         elif action == "toggle":
             self.toggle_context()

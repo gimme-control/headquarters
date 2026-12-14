@@ -54,10 +54,11 @@ ModelPicker OptionList { height: 50vh; background: #191919; border: none; }
 #model-help { color: #aaaaaa; }
 .panel { width: 90%; height: auto; max-height: 94%; background: #191919; padding: 1 2; }
 .panel > VerticalScroll { height: auto; max-height: 65vh; }
+Shortcuts VerticalScroll { height: auto; max-height: 80vh; }
 #detail { width: 96%; height: 94%; }
 #overview { height: 42%; margin-bottom: 1; }
 #overview:focus { background: #25221e; }
-#detail Button { min-width: 0; }
+#detail Button, TabPane > Horizontal Button { min-width: 0; margin-right: 0; }
 Label { color: #a5a5a5; }
 .history { color: #999999; height: auto; margin-top: 1; }
 Input, Input:focus, SelectCurrent, Select:focus SelectCurrent { border: none; height: 1; padding: 0 1; background: #252525; }
@@ -66,3 +67,13 @@ TextArea, TextArea:focus { height: 3; border: none; padding: 0 1; background: #2
 Input:focus, TextArea:focus, Select:focus SelectCurrent { background: #33302c; }
 #log { height: 1fr; background: #121212; padding: 1 2; }
 #error { color: #ff8585; }
+#study { width: 96%; height: 94%; }
+#study-title { height: 1; color: #e5ae74; }
+#reading { height: 1fr; max-height: 100%; background: #121212; padding: 1 2; }
+#lesson, #latest { height: auto; }
+#learn-error { height: auto; max-height: 3; color: #ff8585; overflow-y: auto; }
+#study Button { min-width: 0; margin-right: 0; }
+#ask-label { color: #a0a0a0; height: auto; }
+#ask-text { height: 3; padding: 0 1; }
+#learn-actions { margin-top: 0; }
+#study #choose { color: #82d6bc; background: #1d312d; }

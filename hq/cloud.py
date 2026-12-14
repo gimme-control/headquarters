@@ -41,6 +41,7 @@ class Cloud:
         self.process = None
         self.directory = self.home = ""
         self.logs = {}
+        self.topic = ""
         self.connected = False
 
     def rows(self, sql, args=()):
@@ -78,7 +79,7 @@ class Cloud:
                             limit=64 * 1024 * 1024,
                         )
                     proc = self.process
-                    packet = json.dumps({"action": action, "data": data, "tid": tid})
+                    packet = json.dumps({"action": action, "data": data, "tid": tid, "topic": self.topic})
                     proc.stdin.write(packet.encode() + b"\n")
                     await proc.stdin.drain()
                     line = await proc.stdout.readline()

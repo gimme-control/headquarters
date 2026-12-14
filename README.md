@@ -62,7 +62,7 @@ queries `opencode models --standalone` in the task directory. It uses name hints
 listed models, falling back to another tier or the OpenCode default if discovery fails.
 These are heuristics, not benchmarks. Explicit requests are never substituted:
 a missing base ID blocks the task; if discovery fails, OpenCode checks the exact ID.
-Listing does not validate variant support, credentials or quota. Work shows the
+Listing does not validate variant support, credentials or quota. Operations shows the
 selected model, reason, dependency state and live evidence. Retries reuse the selection.
 
 Try “Let's think through the unit economics. Just discuss for now.” Then “Analyze
@@ -78,17 +78,17 @@ objectives on the next turn. Task runs cannot recursively enqueue work through c
 1. **Chat:** press **b** for decisions awaiting input, blocked work and recent
    activity. Enter opens the selected item. Updates are silent. Press **m** for the persistent inbox
    or run `hq inbox` after disconnecting.
-2. **Work:** see each assignment, state and latest activity or result. Enter opens
+2. **Operations:** see every assignment, state and latest activity or result. Enter opens
    the summary and live log. The summary distinguishes the model sent to the CLI
    from model metadata reported by OpenCode. When no metadata is emitted, the
    reported model is unknown. Changing HQ settings does not relabel a run.
-   Press **a** to edit HQ instructions and the chat model.
-3. **Decisions:** **Required** holds linked work until answered. **Proposed** asks for
-   input without holding work. **Made** records the choice and reasoning. Open any
-   row to inspect the rationale, answer or override it. A task or chat source
-   identifies autonomous choices; **You** identifies a human answer. An override
-   changes future guidance, not past actions.
-4. **Context:** company facts, objectives, instructions, preferences and your decisions.
+   Press **v** for decision history. Enter inspects or overrides a recorded choice;
+   an override changes future guidance, not past actions. **a** edits HQ settings.
+3. **Attention:** open questions, blocked work, reviews and new findings. **Required**
+   holds linked work until answered. **Proposed** asks for input without stopping work.
+   Press **x** on a finding to clear it from Attention. It stays in the work summary.
+4. **Context:** company facts, objectives, instructions, preferences, your decisions
+   and optional **Knowledge** entries for Learn.
    Press **o** to add an entry, Enter to edit it, see its source and history or
    archive it. Archived entries can be restored. **Ctrl+S** saves a form.
 
@@ -106,6 +106,34 @@ turn or worker run. Linked answers and retry guidance default to that task only;
 choose the shared option to make them apply more broadly. Archiving removes an
 entry from active context, not historical conversations, logs or the decision ledger.
 
+### Learn before deciding
+
+From **Attention**, press Enter on a question. Or press **e** on any item in
+Attention or Operations, including completed work. Opening Learn shows the available
+evidence immediately. It only calls the model when you ask.
+
+1. Choose **1** Brief, **2** Understand (worked example) or **3** Deep dive.
+2. Use **t** to compare the alternatives on the same criteria. Press **i** to
+   ask a follow-up, or **w** to inspect the linked work and its log. **q** returns.
+3. Press **p** My take and describe your tentative view. HQ tests it against
+   counterexamples. Discussion never answers a question or authorizes work.
+4. To commit a choice, press **d**, write your answer and save with **Ctrl+S**.
+   Esc cancels the form and returns to your discussion. You can also decide
+   directly from Attention. No lesson is required.
+
+HQ asks for evidence, alternatives and unknowns without a preferred option.
+Open questions use a separate evidence field, excluding older agent rationales
+that could include a preferred choice. Explicit endorsements are filtered; this
+cannot detect every form of bias. The original raw execution log remains on disk.
+
+Each task and decision has a separate discussion. Learn uses the HQ chat model,
+recent evidence, linked work, active objectives and up to ten previous replies
+on that item. Each turn starts a fresh OpenCode plan session with a tool policy
+limited to reading and searching project files. Learn replies cannot assign work,
+record decisions or edit Context. Press **b** inside Learn to add your background
+or preferred explanation level. Edit or archive these **Knowledge** notes in
+Context; HQ doesn't infer mastery from a conversation.
+
 ### Keyboard
 
 Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the current search.
@@ -117,8 +145,14 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
-| `f` in Work details | Switch scrolling between the summary and live log |
-| `s`, `r`, `d` in Work details | Stop, guide / retry, answer a linked Required decision |
+| `e` | Learn about selected work, a finding or a decision |
+| `v` in Operations | Toggle work / decision history |
+| `d`, `x` in Attention | Decide, mark selected finding seen |
+| `1`–`3`, `t` in Learn | Brief, understand, deep dive, compare tradeoffs |
+| `i`, `p`, `b` in Learn | Ask, challenge my take, add learning background |
+| `w`, `d` in Learn | Inspect linked work, open the decision form |
+| `f` in work details | Switch scrolling between the summary and live log |
+| `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |
 | `x`, `v` in Context | Archive / restore the selection, switch active / archived list |
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
@@ -288,13 +322,14 @@ hq worker --concurrency 2 --timeout 1800 --auto  # foreground alternative
 ```
 
 Data: `~/.local/share/bottleneck-hq/` (override `HQ_HOME`). SQLite stores roles, tasks,
-objectives, decisions, context, revisions and activity. `logs/task-N.log` holds per-task output, and
+objectives, decisions, findings, context, revisions, conversations and activity. `logs/task-N.log` holds per-task output, and
 `worker.log` holds detached-worker diagnostics. Set `HQ_OPENCODE` for a different
 OpenCode executable. `hq stop` gracefully stops the worker for this `HQ_HOME`.
 Active runs become blocked for review; queued work stays queued. Check with `hq doctor`.
 Back up the data directory with the worker stopped. OpenCode owns its own session data.
 
 Code map: `store.py` persistence; `memory.py` context and decisions; `worker.py` execution; `chat.py` delegation; `ui.py` views/forms;
+`learning.py` and `study.py` tutor and discussion UI; `cloud.py` and `bridge.py` SSH transport;
 `cli.py` startup; `deploy/hq.service` hosting.
 
 ## Verify

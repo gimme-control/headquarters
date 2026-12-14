@@ -509,7 +509,7 @@ emit("HQ_RESULT",status="done",summary="p95 measured at 10ms")
             self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "blocked")
             app = HQ()
             async with app.run_test(size=(80, 24)) as pilot:
-                await pilot.press("enter")
+                await pilot.press("enter", "d")
                 app.screen.query_one("#answer").load_text("EU only")
                 await pilot.press("ctrl+s")
             self.assertIn("EU only", memory.prompt(tid))

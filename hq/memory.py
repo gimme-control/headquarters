@@ -1,10 +1,11 @@
 """Shared context, its revision log and the decision ledger."""
 
 import json
+import re
 
 from . import store
 
-CATEGORIES = ("Company", "Objective", "Instruction", "Preference", "Decision")
+CATEGORIES = ("Company", "Objective", "Instruction", "Preference", "Decision", "Knowledge")
 LEVELS = ("Default", "Handle it", "Keep me informed", "Involve me")
 KINDS = ("Required", "Proposed", "Made")
 
@@ -18,9 +19,41 @@ Check applicable active preferences before each meaningful action. Ignore unrela
 Never treat a one-off decision as blanket authorization. Record every meaningful core product
 choice, including autonomous choices, with its rationale and alternatives as single lines:
 HQ_DECISION {"kind":"Made","question":"Which option?","reason":"Tradeoffs and rationale","answer":"Choice made"}
-Use Required before taking a step that needs human judgment; stop that work and recommend
-an option in reason. Proposed is nonblocking advice. Omit answer for both. No duplicates,
-no trivial choices. Never invent a decision or claim an action you did not take."""
+Use Required before taking a step that needs human judgment; stop that work. Proposed
+is a nonblocking question. For either, omit answer and include neutral facts, e.g.:
+HQ_DECISION {"kind":"Required","question":"Which storage layout?","facts":"A: 20ms, 2GB. B: 32ms, 1GB. Test: local run.","reason":"Latency versus memory"}
+Let the user form their own view. Do not recommend, rank, endorse or imply a preferred
+option in open questions, messages, findings, titles, or summaries. Give comparable
+alternatives, evidence with sources and unknowns. Never invent measurements or decisions.
+No duplicates, no trivial choices. Only describe actual choices as Made."""
+
+
+# Backstop for explicit endorsements, including those in pre-upgrade output.
+# Keeping original rationales out of open questions is independent of this filter.
+ADVICE = re.compile(
+    r"\b(?:recommend(?:s|ed|ing)?|recommendations?(?! (?:system|engine|model|algorithm)s?\b)|"
+    r"(?:you|we) should|(?:i|we)(?:'d|’d| would)? (?:pick|choose|go with|prefer|select|"
+    r"suggest|favor|favour|lean (?:to|toward|towards))|(?:i|we)(?:'d|’d| would) use|"
+    r"(?:best|better|preferred|suggested|obvious|clear) (?:option|choice|approach|pick|bet|winner)|"
+    r"(?:my|our) (?:pick|vote|choice|advice)|(?:the )?winner is|is (?:the )?best(?!\?))\b"
+    r"|(?:^|[.!:]\s+)(?:go with|pick|choose|opt for)\s+(?:option\s+)?\S+",
+    re.IGNORECASE,
+)
+
+
+def neutral(value, fallback=""):
+    plain = " ".join(value.replace("*", "").replace("_", "").split())
+    return fallback if ADVICE.search(plain) else value
+
+
+def neutral_lines(value):
+    return "\n".join(line for line in value.splitlines() if not line or neutral(line))
+
+
+def decision_question(row):
+    if row["source"] == "You":
+        return row["question"]
+    return neutral(row["question"], "Decision needed · inspect the linked work")
 
 
 def text(data, key):
@@ -41,7 +74,7 @@ def active(task_id=None):
 
 
 def prompt(task_id=None):
-    entries = active(task_id)
+    entries = [entry for entry in active(task_id) if entry["category"] != "Knowledge"]
     for entry in entries:
         del entry["source"]
     return POLICY + "\nCurrent Context:\n" + json.dumps(entries, ensure_ascii=False)
@@ -105,28 +138,37 @@ def from_chat(db, turn, data):
                ON o.id=c.objective_id WHERE c.id=? AND task_id IS NULL AND archived=0""",
             (data["id"],),
         ).fetchone()
-        if not row or data.get("version") != row["version"]:
+        if not row or row["category"] == "Knowledge" or data.get("version") != row["version"]:
             raise ValueError("Stale context reference.")
         data = {**dict(row), **data}
+    if data.get("category") == "Knowledge":
+        raise ValueError("Edit your learning background in Learn or Context.")
     return remember(db, data, f"Chat #{turn['id']} · {quote}")
 
 
 def record_decision(db, data, source, task_id=None, *, worker_report=False):
     kind = text(data, "kind")
-    question, reason = text(data, "question"), text(data, "reason")
+    question = text(data, "question")
+    facts = text(data, "facts") if data.get("facts") else ""
+    reason = text(data, "reason") if kind == "Made" or data.get("reason") or not facts else facts
+    if kind != "Made":
+        if source == "You":
+            facts = reason
+        else:
+            question = neutral(question, "Decision needed · inspect the linked work")
+            facts = neutral(facts)
     answer = text(data, "answer") if kind == "Made" else ""
     if kind not in KINDS:
         raise ValueError("Invalid decision kind.")
-    if task_id and kind == "Required" and not worker_report:
-        if not db.execute(
+    if task_id and kind == "Required" and not worker_report and not db.execute(
             """UPDATE tasks SET status='blocked',note='Awaiting decision',updated=CURRENT_TIMESTAMP
                WHERE id=? AND status IN ('queued','blocked','review')""", (task_id,)
-        ).rowcount:
-            raise ValueError("Task already started. Stop it before linking.")
+    ).rowcount:
+        raise ValueError("Task already started. Stop it before linking.")
     did = db.execute(
-        """INSERT INTO decisions(kind,origin_kind,question,options,answer,source,task_id)
-           VALUES(?,?,?,?,?,?,?)""",
-        (kind, kind, question, reason, answer, source, task_id),
+        """INSERT INTO decisions(kind,origin_kind,question,options,answer,source,task_id,facts)
+           VALUES(?,?,?,?,?,?,?,?)""",
+        (kind, kind, question, reason, answer, source, task_id, facts),
     ).lastrowid
     message = f"{kind} · decision #{did} · {question}"
     if answer:
@@ -202,7 +244,8 @@ def record_report(db, tid, lines, *, failure=None):
                 record_decision(db, data, f"Task #{tid}", tid, worker_report=True)
                 required |= data["kind"].strip() == "Required"
             elif prefix == "HQ_UPDATE":
-                message = text(data, "message")
+                message = neutral(text(data, "message"), f"New findings · Work #{tid}")
+                db.execute("INSERT INTO findings(message,task_id) VALUES(?,?)", (message, tid))
                 db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
                 db.execute("INSERT INTO events(message) VALUES(?)", (message,))
             elif prefix == "HQ_RESULT":

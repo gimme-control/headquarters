@@ -106,7 +106,7 @@ def evidence(task_id):
     return "\n".join(filter(None, output)) or "Waiting for output…"
 
 
-async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=None, report=None):
+async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=None, report=None, env=None):
     command = [
         os.environ.get("HQ_OPENCODE", "opencode"),
         "run",
@@ -124,6 +124,8 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
         command += ["--auto"]
     if on_text or task.get("read_only"):
         command += ["--agent", "plan"]
+    if task.get("topic"):
+        command += ["--archived"]
     command += [prompt]
     process = None
     try:
@@ -131,6 +133,7 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
             process = await asyncio.create_subprocess_exec(
                 *command,
                 cwd=task["directory"],
+                env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 stdin=asyncio.subprocess.DEVNULL,
