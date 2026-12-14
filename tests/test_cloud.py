@@ -68,6 +68,32 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(cloud.process.pid, pid)
         self.assertEqual(cloud.rows("SELECT question FROM turns"), [{"question": "first\nsecond"}])
 
+    async def test_remote_inbox_and_trash_survive_reconnection(self):
+        cloud = self.cloud
+        await cloud.request(
+            "task",
+            agent=1,
+            title="Benchmark",
+            criteria="Measure",
+            priority=2,
+            objective=0,
+            model="",
+            directory=str(self.root),
+        )
+        await cloud.request("inbox", key="1", add=True)
+        self.assertEqual(cloud.rows("SELECT inbox FROM tasks"), [{"inbox": 1}])
+        await cloud.request("transition", id=1, status="stop", note="Paused")
+        await cloud.request("inbox", key="1", add=False)
+        await cloud.disconnect()
+        await cloud.request()
+        self.assertEqual(cloud.rows("SELECT inbox FROM tasks"), [{"inbox": -1}])
+        await cloud.request("trash", id=1)
+        self.assertEqual(cloud.rows("SELECT deleted FROM tasks"), [{"deleted": 1}])
+        await cloud.request("restore", id=1)
+        self.assertEqual(
+            cloud.rows("SELECT status FROM tasks WHERE deleted=0"), [{"status": "blocked"}]
+        )
+
     async def test_typing_navigation_and_ctrl_c_during_slow_sync(self):
         app = HQ(cloud=self.cloud)
         with (
@@ -103,7 +129,7 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
         app = HQ(cloud=cloud)
         with patch("hq.store.connect", side_effect=AssertionError("local DB accessed")):
             async with app.run_test(size=(90, 30)) as pilot:
-                await pilot.press("3", "enter", "i", *"why", "enter")
+                await pilot.press("2", "enter", "i", *"why", "enter")
                 self.assertEqual(cloud.topic, "decision:1")
                 self.assertEqual(
                     cloud.rows("SELECT question FROM turns WHERE topic!=''"), [{"question": "why"}]
@@ -114,7 +140,7 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cloud.rows("SELECT question FROM turns"), [{"question": "Main thread"}]
                 )
-                await pilot.press("3", "enter")
+                await pilot.press("2", "enter")
                 await cloud.request()
                 app.screen.reload()
                 await pilot.pause()

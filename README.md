@@ -75,18 +75,21 @@ objectives on the next turn. Task runs cannot recursively enqueue work through c
 
 ## The four views
 
-1. **Chat:** press **b** for decisions awaiting input, blocked work and recent
-   activity. Enter opens the selected item. Updates are silent. Press **m** for the persistent inbox
-   or run `hq inbox` after disconnecting.
-2. **Operations:** see every assignment, state and latest activity or result. Enter opens
+Use the top bar or press **1–4** to switch views.
+
+1. **Chat:** press **b** for the active inbox and recent activity. Updates are
+   silent. Press **u** to see recent notifications.
+2. **Inbox:** open questions, blocked work, reviews, findings and items you
+   added. Press **x** to dismiss an item without acting on it. **v** shows
+   dismissed items; **x** restores one. A **Required** question still pauses
+   linked work after dismissal. A **Proposed** question never pauses work.
+   Press **m** to open the active inbox or run `hq inbox` from the shell.
+3. **Operations:** see every assignment, state and latest activity or result. Enter opens
    the summary and live log. The summary distinguishes the model sent to the CLI
    from model metadata reported by OpenCode. When no metadata is emitted, the
    reported model is unknown. Changing HQ settings does not relabel a run.
    Press **v** for decision history. Enter inspects or overrides a recorded choice;
    an override changes future guidance, not past actions. **a** edits HQ settings.
-3. **Attention:** open questions, blocked work, reviews and new findings. **Required**
-   holds linked work until answered. **Proposed** asks for input without stopping work.
-   Press **x** on a finding to clear it from Attention. It stays in the work summary.
 4. **Context:** company facts, objectives, instructions, preferences, your decisions
    and optional **Knowledge** entries for Learn.
    Press **o** to add an entry, Enter to edit it, see its source and history or
@@ -106,10 +109,24 @@ turn or worker run. Linked answers and retry guidance default to that task only;
 choose the shared option to make them apply more broadly. Archiving removes an
 entry from active context, not historical conversations, logs or the decision ledger.
 
+### Manage work and your inbox
+
+In Operations, press **p** on a task or historical decision to add it to Inbox.
+It remains in Operations. Adding the same item twice won't duplicate it.
+If a required question is holding up a task, adding the task brings its questions
+back. Dismissals survive reconnects; a new blocker or review can surface again.
+
+Use **s** to stop queued or running work. **Delete** moves an inactive or queued
+task to Trash, including its linked inbox items. For running work, stop it first
+and wait for the worker to finish stopping. If unfinished tasks depend on the
+one you want to delete, remove those dependents first. **z** opens Trash;
+**r** restores a task without restarting it. Deleting a task preserves logs,
+files and saved Context.
+
 ### Learn before deciding
 
-From **Attention**, press Enter on a question. Or press **e** on any item in
-Attention or Operations, including completed work. Opening Learn shows the available
+From **Inbox**, press Enter on a question. Or press **e** on any item in
+Inbox or Operations, including completed work. Opening Learn shows the available
 evidence immediately. It only calls the model when you ask.
 
 1. Choose **1** Brief, **2** Understand (worked example) or **3** Deep dive.
@@ -119,7 +136,7 @@ evidence immediately. It only calls the model when you ask.
    counterexamples. Discussion never answers a question or authorizes work.
 4. To commit a choice, press **d**, write your answer and save with **Ctrl+S**.
    Esc cancels the form and returns to your discussion. You can also decide
-   directly from Attention. No lesson is required.
+   directly from Inbox. No lesson is required.
 
 HQ asks for evidence, alternatives and unknowns without a preferred option.
 Open questions use a separate evidence field, excluding older agent rationales
@@ -147,7 +164,9 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
 | `e` | Learn about selected work, a finding or a decision |
 | `v` in Operations | Toggle work / decision history |
-| `d`, `x` in Attention | Decide, mark selected finding seen |
+| `p`, `s`, `Delete` in Operations | Add to Inbox, stop, move to Trash |
+| `z`, `r` in Operations | Toggle Trash, restore selected trashed task |
+| `d`, `x`, `v` in Inbox | Decide, dismiss / restore, toggle dismissed list |
 | `1`–`3`, `t` in Learn | Brief, understand, deep dive, compare tradeoffs |
 | `i`, `p`, `b` in Learn | Ask, challenge my take, add learning background |
 | `w`, `d` in Learn | Inspect linked work, open the decision form |
@@ -157,7 +176,7 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
 | `Ctrl-T` | Choose model in chat, HQ settings or new task form |
-| `b`, `m` | Toggle briefing, open inbox |
+| `b`, `m`, `u` | Toggle briefing, open Inbox, show notifications |
 | `Ctrl-C` | Copy selected text, or do nothing when nothing is selected. Use Esc then q to quit. |
 | `Ctrl-Z`, `fg` | Suspend UI, then resume from a job-control shell |
 | `o`, `a`, `n` | Create in current view, worker settings, new task when not searching |
@@ -291,7 +310,7 @@ VPS owns database writes, model discovery, logs and execution. If disconnected,
 the interface keeps showing cached data and retries the connection. Writes with
 uncertain delivery are never replayed automatically. Check before resending.
 
-Use `hq-cloud login` for OpenCode setup, `hq-cloud inbox` to see updates, or
+Use `hq-cloud login` for OpenCode setup, `hq-cloud inbox` to list active inbox items, or
 `hq-cloud ssh` for the original remote terminal UI.
 
 ```bash

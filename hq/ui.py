@@ -30,7 +30,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import bridge, learning, memory, store
+from . import bridge, inbox, learning, memory, store
 from .cli import ensure_worker
 from .routing import available_models
 from .study import Study
@@ -53,8 +53,8 @@ COLORS = {
 }
 PAGES = {
     "briefing": ("Chat", "attention"),
+    "decisions": ("Inbox", "decision-table"),
     "tasks": ("Operations", "task-table"),
-    "decisions": ("Attention", "decision-table"),
     "context": ("Context", "context-table"),
 }
 
@@ -120,12 +120,13 @@ class Shortcuts(ModalScreen):
                 "i             Chat with HQ              a    HQ settings\n"
                 "Enter         Send chat                 Ctrl-J / Shift-Enter  New line\n"
                 "Ctrl+T        Choose model (chat, task or HQ settings)\n"
-                "b             Briefing / chat           m    Inbox\n"
+                "b             Briefing / chat           m    Inbox   u  Updates\n"
                 "Ctrl-Z        Suspend UI                fg   Resume in shell\n"
                 "o             Create in current view    n    New task\n"
                 "e             Learn about selected work or question\n"
-                "Operations    v work / decision history · s stop · r retry in details\n"
-                "Attention     d decide · x acknowledge finding\n"
+                "Operations    p add to Inbox · s stop · Delete move to Trash\n"
+                "              z trash / work · r restore in Trash · v history\n"
+                "Inbox         d decide · x dismiss / restore · v dismissed\n"
                 "Learn         1–3 depth · t tradeoffs · i ask · p my take · d decide\n"
                 "Context       x archive/restore · v switch list\n"
                 "Ctrl-J/K      Next / previous field     Ctrl-S  Save\n"
@@ -145,7 +146,7 @@ class Find(ModalScreen):
         self.dismiss(event.value.strip())
 
 
-class Inbox(ModalScreen):
+class Updates(ModalScreen):
     BINDINGS: ClassVar = [("escape,q", "dismiss", "Back")]
 
     def compose(self):
@@ -156,7 +157,8 @@ class Inbox(ModalScreen):
     def on_mount(self):
         table = self.query_one(DataTable)
         table.add_column("Updates", width=max(20, int(self.app.size.width * .9) - 7))
-        self.items = self.app.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 100")
+        self.items = self.app.rows("""SELECT * FROM notices WHERE task_id IS NULL OR task_id IN
+                                   (SELECT id FROM tasks WHERE deleted=0) ORDER BY id DESC LIMIT 100""")
         for row in self.items:
             table.add_row(Text(f"{row['created'][5:16]}  {memory.neutral(row['message'], 'Update · inspect work')}"))
         if not self.items:
@@ -576,6 +578,7 @@ class HQ(App):
 
     def status_message(self, message):
         self.feedback = message
+        self.query_one("#stats").display = False
         self.query_one("#directory-label", Static).update(Text(message, "#e5ae74"))
 
     def start_chat_worker(self, error=None):
@@ -600,7 +603,7 @@ class HQ(App):
                                     yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
                                     yield Static(id="role")
                                 yield Static(id="hints")
-                        yield Static("Needs attention  [#888888]↵ open   e learn   3 all[/]", id="attention-title")
+                        yield Static("Inbox  [#888888]↵ open   e learn   x dismiss   2 all[/]", id="attention-title")
                     else:
                         yield Static(title, classes="heading")
                     yield DataTable(id=table, cursor_type="row", show_header=page != "briefing")
@@ -612,26 +615,31 @@ class HQ(App):
                         with Horizontal():
                             yield Button(
                                 {
-                                    "tasks": "New task",
+                                    "tasks": "New",
                                     "decisions": "New",
                                     "context": "Add context",
                                 }[page],
                                 id=f"new-{page}",
                                 variant="primary",
                             )
-                            if page != "decisions":
-                                label = "Inspect" if page == "tasks" else "Edit"
-                                yield Button(label + " ↵", id=f"edit-{page}")
+                            if page == "context":
+                                yield Button("Edit ↵", id=f"edit-{page}")
                             if page in ("tasks", "decisions"):
                                 yield Button("Learn e", id=f"learn-{page}")
                             if page == "context":
                                 yield Button("Archived", id="toggle-context")
                             if page == "tasks":
+                                yield Button("+ Inbox p", id="pin-tasks")
+                                yield Button("Stop s", id="stop-tasks")
+                                yield Button("Delete", id="trash-tasks")
+                                yield Button("Restore r", id="restore-tasks")
                                 yield Button("History v", id="history-tasks")
+                                yield Button("Trash z", id="bin-tasks")
                                 yield Button("HQ a", id="settings-tasks")
                             if page == "decisions":
                                 yield Button("Decide d", id="decide-decisions")
-                                yield Button("Seen x", id="seen-decisions")
+                                yield Button("Dismiss x", id="seen-decisions")
+                                yield Button("Dismissed v", id="past-decisions")
         with Horizontal(id="statusline"):
             yield Static("NORMAL", id="mode", markup=False)
             yield Static(id="directory-label", markup=False)
@@ -644,7 +652,10 @@ class HQ(App):
         self.briefing = False
         self.archived = False
         self.history = False
+        self.trash = False
+        self.dismissed = False
         self.board = self.screen
+        self.board.query_one("#tasks").set_class(self.size.width < 76, "narrow")
         self.action_refresh_data()
         self.focus_page("briefing")
         if self.cloud:
@@ -653,7 +664,14 @@ class HQ(App):
             self.set_interval(2, lambda: self.is_running and self.action_refresh_data())
             self.set_interval(0.5, lambda: self.is_running and self.refresh_chat())
 
+    def on_resize(self, event):
+        if hasattr(self, "board"):
+            self.board.query_one("#tasks").set_class(event.size.width < 76, "narrow")
+
     async def on_key(self, event):
+        if self.feedback:
+            self.board.query_one("#stats").display = True
+            self.board.query_one("#directory-label", Static).update("")
         self.feedback = ""
         if self.screen is not self.board or isinstance(self.focused, (Input, TextArea)):
             return
@@ -681,7 +699,12 @@ class HQ(App):
             table.focus()
             table.move_cursor(row=row, animate=False)
         elif key == "m":
-            self.push_screen(Inbox(), self.open_notice)
+            self.dismissed = False
+            self.action_refresh_data()
+            tabs.active = "decisions"
+            self.focus_page("decisions")
+        elif key == "u":
+            self.push_screen(Updates(), self.open_notice)
         elif key == "b":
             tabs.active = "briefing"
             self.briefing = page != "briefing" or not self.briefing
@@ -693,12 +716,16 @@ class HQ(App):
             self.push_screen(Shortcuts())
         elif key == "o":
             self.forms.get(page, self.action_new_task)()
-        elif page == "tasks" and key == "v":
-            self.toggle_history()
+        elif page == "tasks" and key in ("v", "z"):
+            self.switch_list(page, "history" if key == "v" else "trash")
+        elif page == "decisions" and key == "v":
+            self.switch_list(page, "dismissed")
+        elif page == "tasks" and key in ("p", "s", "delete", "r"):
+            await self.manage(page, {"p":"pin", "s":"stop", "delete":"trash", "r":"restore"}[key])
         elif key in ("e", "d") and page != "context" and table.display:
             self.inspect_row(page, "learn" if key == "e" else "decide")
         elif key == "x" and page in ("briefing", "decisions") and table.display:
-            await self.mark_seen(page)
+            await self.manage(page, "seen")
         elif page == "context" and key == "v":
             self.toggle_context()
         elif page == "context" and key == "x" and table.row_count:
@@ -854,9 +881,9 @@ class HQ(App):
     def fill(self, page, headers, rows, empty):
         table = self.query_one("#" + PAGES[page][1], DataTable)
         width = max(36, self.size.width - 8 - 2 * len(headers))
-        if self.cache.get(page) == (width, rows):
+        if self.cache.get(page) == (width, rows, headers, empty):
             return
-        self.cache[page] = width, rows
+        self.cache[page] = width, rows, headers, empty
         selected = (
             table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
             if table.row_count
@@ -895,12 +922,11 @@ class HQ(App):
                            (SELECT group_concat(d.parent) FROM dependencies d JOIN tasks p ON p.id=d.parent
                             WHERE d.task_id=t.id AND p.status!='done') AS waiting
                            FROM tasks t JOIN agents a ON a.id=t.agent_id
-                           ORDER BY t.status='done',t.priority,t.id""")
-        decisions = self.rows("""SELECT * FROM decisions
-            ORDER BY answer!='',kind='Proposed',id DESC""")
-        self.findings = {f"u{r['id']}": r for r in self.rows(
-            "SELECT * FROM findings WHERE seen=0 ORDER BY id DESC"
-        )}
+                           WHERE t.deleted=0 ORDER BY t.status='done',t.priority,t.id""")
+        decisions = inbox.ledger(self.rows)
+        active, dismissed, self.open_questions, self.findings = inbox.items(
+            self.rows, tasks=tasks, decisions=decisions
+        )
         counts = Counter(t["status"] for t in tasks)
         pending = sum(not d["answer"] for d in decisions)
         heartbeat = self.rows("SELECT value FROM meta WHERE key='heartbeat'")
@@ -913,8 +939,7 @@ class HQ(App):
         summary = "   ".join(
             f"{n} {label}"
             for n, label in [
-                (pending, "decision" if pending == 1 else "decisions"),
-                (len(self.findings), "new"),
+                (len(active), "inbox"),
                 (counts["running"], "running"),
                 (counts["queued"], "queued"),
                 (counts["review"], "review"),
@@ -942,43 +967,43 @@ class HQ(App):
              memory.neutral_lines(t["activity"] if t["status"] in ("running", "stopping") else t["note"]))
             for t in tasks
         ]
-        self.open_questions = {}
-        for d in decisions:
-            if not d["answer"] and d["task_id"]:
-                self.open_questions.setdefault(d["task_id"], d)
-        waiting = {tid for tid, d in self.open_questions.items() if d["kind"] == "Required"}
-        attention = [
-            (-d["id"], d["kind"], memory.decision_question(d),
-             learning.decision_facts(d) or ("Work paused" if d["task_id"] and d["kind"] == "Required" else "Open for discussion"))
-            for d in decisions if not d["answer"]
-        ] + [
-            (t["id"], t["status"], memory.neutral(t["title"], f"Work #{t['id']}"), memory.neutral(t["note"]))
-            for t in tasks if t["status"] in ("blocked", "review") and t["id"] not in waiting
-        ] + [
-            (key, "Finding", memory.neutral(item["message"], "New finding"), f"Work #{item['task_id']}")
-            for key, item in self.findings.items()
-        ]
         columns = [("State", .16), ("Question / work", .47), ("Evidence / status", .37)]
-        self.fill("briefing", columns, attention, "")
-        self.fill("decisions", columns, attention, "Nothing needs you right now. Press 2 to explore ongoing and completed work.")
+        self.fill("briefing", columns, active, "")
+        shown = dismissed if self.dismissed else active
+        self.fill("decisions", columns, shown, "No dismissed items." if self.dismissed else
+                  "Inbox clear. Press 3 for Operations and p to add work.")
         self.query_one("#decisions .heading", Static).update(
-            f"Attention · {len(attention)}    [#999999]↵ open   e learn   d decide   x seen[/]"
+            f"Dismissed · {len(shown)}    [#999999]x restore   v inbox[/]" if self.dismissed else
+            f"Inbox · {len(shown)}    [#999999]↵ open   x dismiss without acting[/]"
         )
-        self.query_one("#learn-decisions").display = bool(attention)
-        self.query_one("#seen-decisions").display = bool(self.findings)
-        self.query_one("#decide-decisions").display = bool(pending)
+        self.query_one("#learn-decisions").display = bool(shown)
+        self.query_one("#seen-decisions").display = bool(shown)
+        self.query_one("#seen-decisions", Button).label = "Restore x" if self.dismissed else "Dismiss x"
+        self.query_one("#past-decisions", Button).label = "Inbox v" if self.dismissed else "Dismissed v"
+        self.query_one("#decide-decisions").display = bool(shown and pending)
+        for action in ("learn", "pin"):
+            self.query_one(f"#{action}-tasks").display = not self.trash
+        self.query_one("#restore-tasks").display = self.trash
+        self.query_one("#bin-tasks", Button).label = "Work z" if self.trash else "Trash z"
         self.query_one("#history-tasks", Button).label = "Work v" if self.history else "History v"
         self.query_one("#tasks .heading", Static).update(
+            "Trash    [#999999]r restore   z back to work[/]" if self.trash else
             "Decision history    [#999999]↵ inspect or override   e learn   v work[/]" if self.history
-            else "Operations    [#999999]↵ inspect   e learn   v decision history[/]"
+            else "Operations    [#999999]↵ inspect   p add to inbox   v history[/]"
         )
-        if self.history:
+        if self.trash:
+            deleted = self.rows("SELECT * FROM tasks WHERE deleted=1 ORDER BY id DESC")
+            self.fill("tasks", [("Task", .55), ("State", .2), ("Last updated", .25)],
+                      [(t["id"], t["title"], t["status"], t["updated"]) for t in deleted], "Trash is empty.")
+        elif self.history:
             self.fill("tasks", [("Source", .17), ("Decision", .4), ("Choice", .43)],
                       [(-d["id"], d["source"], d["question"], d["answer"])
                        for d in sorted(decisions, key=lambda d: -d["id"]) if d["answer"]],
                       "No decisions made yet. Press v to see work.")
         else:
             self.fill("tasks", headers, rows, "No tasks yet.  Press N to assign one.")
+        self.task_states = {str(t["id"]): t["status"] for t in tasks}
+        self.task_controls()
         agents = self.rows("SELECT * FROM agents ORDER BY id LIMIT 1")
         self.roles = {a["id"]: a for a in agents}
         if self.role_id not in self.roles:
@@ -1179,7 +1204,7 @@ class HQ(App):
 
         choices = [
             (t["title"], t["id"])
-            for t in self.rows("SELECT * FROM tasks WHERE status IN ('queued','blocked','review')")
+            for t in self.rows("SELECT * FROM tasks WHERE deleted=0 AND status IN ('queued','blocked','review')")
         ]
         self.form(
             "New decision",
@@ -1198,27 +1223,50 @@ class HQ(App):
         if table.row_count:
             return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
 
-    async def mark_seen(self, page):
-        item = self.findings.get(self.selected_key(page))
-        if not item:
-            self.status_message("Select a finding to mark it seen.")
+    @on(DataTable.RowHighlighted, "#task-table")
+    def task_controls(self):
+        if self.screen is not self.board:
+            return
+        state = self.task_states.get(self.selected_key("tasks")) if not self.history and not self.trash else None
+        self.query_one("#stop-tasks").display = state in ("running", "queued")
+        self.query_one("#trash-tasks").display = state in ("queued", "blocked", "done", "review")
+
+    async def manage(self, page, action):
+        key = self.selected_key(page)
+        if not key:
+            return
+        if page == "tasks" and (self.trash != (action == "restore") or
+                                (self.history and action != "pin")):
             return
         try:
-            await self.write("seen", id=item["id"])
-        except (OSError, ValueError) as exc:
+            if action in ("pin", "seen"):
+                add = action == "pin" or (page == "decisions" and self.dismissed)
+                await self.write("inbox", key=key, add=add)
+                self.status_message("Added to Inbox." if add else "Dismissed. Work unchanged.")
+            elif action == "stop":
+                await self.write("transition", id=int(key), status="stop", note="Paused by operator.")
+                self.status_message("Stop requested.")
+            else:
+                await self.write(action, id=int(key))
+                self.status_message("Restored." if self.trash else "Moved to Trash · z to view.")
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self.status_message(str(exc))
         self.action_refresh_data()
         self.focus_page(page)
 
-    def toggle_history(self):
-        self.history = not self.history
+    def switch_list(self, page, view):
+        if page == "decisions":
+            self.dismissed = not self.dismissed
+        else:
+            self.history = view == "history" and not self.history
+            self.trash = view == "trash" and not self.trash
         self.clear_search()
         self.action_refresh_data()
-        self.focus_page("tasks")
+        self.focus_page(page)
 
     def inspect_row(self, page, action="open"):
         key = self.selected_key(page)
-        if not key:
+        if not key or (page == "tasks" and self.trash):
             return
         if page == "context":
             self.edit_context(self.rows("SELECT * FROM context WHERE id=?", (int(key),))[0])
@@ -1289,10 +1337,10 @@ class HQ(App):
 
     async def on_button_pressed(self, event):
         action, page = event.button.id.split("-", 1)
-        if action == "history":
-            self.toggle_history()
-        elif action == "seen":
-            await self.mark_seen(page)
+        if action in ("history", "bin", "past"):
+            self.switch_list(page, "trash" if action == "bin" else action)
+        elif action in ("seen", "pin", "stop", "trash", "restore"):
+            await self.manage(page, action)
         elif action in ("learn", "decide"):
             self.inspect_row(page, action)
         elif action == "settings":

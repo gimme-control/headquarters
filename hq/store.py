@@ -84,6 +84,7 @@ def initialize(db):
     db.execute("BEGIN IMMEDIATE")
     columns = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
     for name, definition in {
+        "deleted": "INTEGER NOT NULL DEFAULT 0",
         "complexity": "TEXT NOT NULL DEFAULT ''",
         "read_only": "INTEGER NOT NULL DEFAULT 0",
         "route_reason": "TEXT NOT NULL DEFAULT ''",
@@ -95,6 +96,9 @@ def initialize(db):
     }.items():
         if name not in columns:
             db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+    for table in ("tasks", "decisions"):
+        if not any(r["name"] == "inbox" for r in db.execute(f"PRAGMA table_info({table})")):
+            db.execute(f"ALTER TABLE {table} ADD COLUMN inbox INTEGER NOT NULL DEFAULT 0")
     for table in ("tasks", "turns"):
         if not any(
             row["name"] == "chosen_model" for row in db.execute(f"PRAGMA table_info({table})")
@@ -166,10 +170,43 @@ def seed():
         db.execute("INSERT INTO agents(name,instructions) VALUES ('HQ',?)", (HQ_INSTRUCTIONS,))
 
 
+def trash(task_id, restore=False):
+    """Keep logs and linked records recoverable without releasing dependent work."""
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not task or bool(task["deleted"]) != restore:
+            raise ValueError("Task changed. Refresh Operations.")
+        if task["status"] in ("running", "stopping"):
+            raise ValueError("Stop the task before deleting it.")
+        if restore:
+            conflict = db.execute(
+                """SELECT t.id FROM dependencies d JOIN tasks t ON d.parent=t.id
+                   WHERE d.task_id=? AND t.deleted AND t.status!='done'""", (task_id,)
+            ).fetchone()
+            if conflict:
+                raise ValueError(f"Restore prerequisite #{conflict['id']} first.")
+        elif task["status"] != "done":
+            conflict = db.execute(
+                """SELECT t.id FROM dependencies d JOIN tasks t ON d.task_id=t.id
+                   WHERE d.parent=? AND NOT t.deleted AND t.status!='done'""", (task_id,)
+            ).fetchone()
+            if conflict:
+                raise ValueError(f"Delete dependent task #{conflict['id']} first.")
+        db.execute(
+            """UPDATE tasks SET deleted=?,inbox=0,
+               note=CASE WHEN status='queued' THEN 'Paused by operator.' ELSE note END,
+               status=CASE WHEN status='queued' THEN 'blocked' ELSE status END
+               WHERE id=?""", (not restore, task_id)
+        )
+
+
 def transition(task_id, status, note="", *, report=None, share=False):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        task = db.execute("SELECT title,status FROM tasks WHERE id=?", (task_id,)).fetchone()
+        task = db.execute("SELECT title,status FROM tasks WHERE id=? AND deleted=0", (task_id,)).fetchone()
+        if not task:
+            raise ValueError("Task deleted.")
         current = task["status"]
         if report is not None:
             from .memory import record_report
@@ -206,7 +243,8 @@ def transition(task_id, status, note="", *, report=None, share=False):
         if current == "stopping":
             status, note = "blocked", "Stopped by operator."
         db.execute(
-            "UPDATE tasks SET status=?,note=?,updated=CURRENT_TIMESTAMP WHERE id=?",
+            """UPDATE tasks SET status=?,note=?,updated=CURRENT_TIMESTAMP,
+               inbox=max(inbox,0) WHERE id=?""",
             (status, note, task_id),
         )
         db.execute("INSERT INTO events(message) VALUES (?)", (f"{task['title']} → {status}",))
@@ -274,7 +312,7 @@ def claim():
             FROM tasks t JOIN agents a ON a.id=t.agent_id
             LEFT JOIN objectives o ON o.id=t.objective_id AND NOT EXISTS
                 (SELECT 1 FROM context WHERE objective_id=o.id AND archived=1)
-            WHERE t.status='queued'
+            WHERE t.status='queued' AND t.deleted=0
             AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=t.id AND kind='Required' AND answer='')
             AND NOT EXISTS (SELECT 1 FROM dependencies d JOIN tasks p ON p.id=d.parent
                             WHERE d.task_id=t.id AND p.status!='done')

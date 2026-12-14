@@ -160,6 +160,8 @@ def record_decision(db, data, source, task_id=None, *, worker_report=False):
     answer = text(data, "answer") if kind == "Made" else ""
     if kind not in KINDS:
         raise ValueError("Invalid decision kind.")
+    if task_id and not db.execute("SELECT 1 FROM tasks WHERE id=? AND deleted=0", (task_id,)).fetchone():
+        raise ValueError("Task deleted.")
     if task_id and kind == "Required" and not worker_report and not db.execute(
             """UPDATE tasks SET status='blocked',note='Awaiting decision',updated=CURRENT_TIMESTAMP
                WHERE id=? AND status IN ('queued','blocked','review')""", (task_id,)
@@ -193,8 +195,9 @@ def answer_decision(row, answer, share=False, resume=False):
     tid = row["task_id"]
     with store.connect() as db:
         if not db.execute(
-            """UPDATE decisions SET answer=?,kind='Made',source='You'
-               WHERE id=? AND answer=?""",
+            """UPDATE decisions SET answer=?,kind='Made',source='You',inbox=0
+               WHERE id=? AND answer=? AND NOT EXISTS
+               (SELECT 1 FROM tasks WHERE id=decisions.task_id AND deleted=1)""",
             (answer, row["id"], row["answer"]),
         ).rowcount:
             raise ValueError("Decision changed. Reopen it.")
@@ -223,7 +226,7 @@ def answer_decision(row, answer, share=False, resume=False):
         db.execute("INSERT INTO events(message) VALUES(?)", (f"Answered: {row['question']}",))
         if tid and row["kind"] == "Required":
             db.execute(
-                """UPDATE tasks SET status=?,note=?,updated=CURRENT_TIMESTAMP
+                """UPDATE tasks SET status=?,note=?,updated=CURRENT_TIMESTAMP,inbox=max(inbox,0)
                           WHERE id=? AND status='blocked' AND note='Awaiting decision'
                           AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=?
                           AND kind='Required' AND answer='')""",

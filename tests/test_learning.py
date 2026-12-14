@@ -125,7 +125,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
     async def test_read_discuss_then_explicit_decision_and_history(self):
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("3", "enter")
+            await pilot.press("2", "enter")
             self.assertIsInstance(app.screen, Study)
             self.assertIn("20 ms", visible(app))
             self.assertNotIn("secret option", visible(app))
@@ -158,7 +158,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             await pilot.press("d", *"Index", "ctrl+s")
             self.assertIs(app.screen, app.board)
             self.assertEqual(app.query_one("#decision-table").row_count, 1)
-            await pilot.press("x", "2", "v")
+            await pilot.press("x", "3", "v")
             self.assertIn("Index", visible(app))
             self.assertEqual(app.query_one("#decision-table").row_count, 0)
             await pilot.press("e", "G")
@@ -176,12 +176,12 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         for size in ((64, 20), (140, 42)):
             app = HQ()
             async with app.run_test(size=size) as pilot:
-                await pilot.press("3", "enter")
+                await pilot.press("2", "enter")
                 self.assertIn("Cold starts", visible(app))
                 self.assertEqual(app.screen.topic, "task:1")
                 for label in ("Brief", "Understand", "Deep dive", "Tradeoffs", "My take", "Back"):
                     self.assertIn(label, visible(app))
-                await pilot.press("i", "a", "ctrl+j", "b", "escape", "q", "2", "enter", "e", "i")
+                await pilot.press("i", "a", "ctrl+j", "b", "escape", "q", "3", "enter", "e", "i")
                 self.assertEqual(app.screen.query_one("#ask-text").text, "a\nb")
                 await pilot.press("escape", "q")
                 self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "done")
@@ -190,7 +190,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
     async def test_long_lessons_open_at_the_start_of_the_new_reply(self):
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("3", "enter")
+            await pilot.press("2", "enter")
             for key in ("2", "3"):
                 await pilot.press(key)
                 await pilot.pause()
@@ -220,7 +220,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             db.execute("INSERT INTO findings(task_id,message) VALUES(1,'Memory cost doubled')")
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("3", "G", "enter", "1")
+            await pilot.press("2", "G", "enter", "1")
             turn = store.claim_turn()
             self.assertEqual(turn["topic"], "task:1")
             self.assertIn("Cold starts", turn["question"])

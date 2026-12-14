@@ -48,7 +48,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         try:
             app = HQ()
             async with app.run_test(size=(80, 24)) as pilot:
-                await pilot.press("2")
+                await pilot.press("3")
                 app.action_refresh_data()
                 await pilot.pause()
                 self.assertIn("grep", visible(app))
@@ -64,7 +64,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         store.seed()
         app = HQ()
         async with app.run_test(size=(100, 32)) as pilot:
-            await pilot.press("2", "enter")
+            await pilot.press("3", "enter")
             self.assertIn("Analyst", visible(app))
             self.assertIn("test/actual", visible(app))
             self.assertNotIn("test/other", visible(app))
@@ -77,7 +77,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         for size in ((140, 45), (80, 24), (64, 20)):
             app = HQ()
             async with app.run_test(size=size) as pilot:
-                await pilot.press("2", "enter")
+                await pilot.press("3", "enter")
                 self.assertIn("Verified 42", visible(app))
                 self.assertIn("Back", visible(app))
                 self.assertIn("log line", visible(app))
@@ -109,7 +109,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.rows("SELECT note FROM tasks")[0]["note"], "Awaiting decision")
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("2", "enter", "d")
+            await pilot.press("3", "enter", "d")
             self.assertIn("Region?", visible(app))
             self.assertNotIn("EU for latency", visible(app))
             await pilot.press("E", "U", "ctrl+s")
@@ -194,7 +194,7 @@ print(json.dumps({'type':'text','part':{'text':json.dumps({e['body']:e['involvem
         worker.log_path(1).write_text("line\n" * 80)
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("2", "enter", "g", "g", "f", "G")
+            await pilot.press("3", "enter", "g", "g", "f", "G")
             self.assertIn("end criteria", visible(app))
             self.assertEqual(app.screen.query_one("#log").scroll_y, 0)
             await pilot.press("f", "j")
@@ -207,7 +207,7 @@ print(json.dumps({'type':'text','part':{'text':json.dumps({e['body']:e['involvem
             await worker.run_task(store.claim(), False, 3)
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("2", "enter")
+            await pilot.press("3", "enter")
             self.assertIn("Not launched", visible(app))
             self.assertIn("test/missing", visible(app))
 

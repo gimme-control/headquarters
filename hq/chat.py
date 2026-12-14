@@ -18,7 +18,7 @@ def send(agent_id, directory, question):
 def context(turn):
     decisions = store.rows(
         """SELECT d.* FROM decisions d LEFT JOIN tasks t ON d.task_id=t.id
-           WHERE (t.directory=? OR d.task_id IS NULL)
+           WHERE ((t.directory=? AND t.deleted=0) OR d.task_id IS NULL)
            AND NOT EXISTS (SELECT 1 FROM context c WHERE c.decision_id=d.id)
            ORDER BY d.answer!='',d.id DESC LIMIT 30""",
         (turn["directory"],),
@@ -29,7 +29,7 @@ def context(turn):
             decision["facts"] = decision["options"] = learning.decision_facts(decision)
     tasks = store.rows(
         """SELECT t.id,t.title,t.status,t.note,t.route_reason,t.activity,t.assigned,
-                  t.chosen_model,t.launch_model,t.reported_model FROM tasks t WHERE directory=?
+                  t.chosen_model,t.launch_model,t.reported_model FROM tasks t WHERE directory=? AND deleted=0
                           ORDER BY t.updated DESC,t.id DESC LIMIT 15""",
         (turn["directory"],),
     )
@@ -104,7 +104,7 @@ def delegate(db, turn, line, keys=None):
     for ref in refs:
         parent = keys.get(ref) if isinstance(ref, str) else ref
         if type(parent) is not int or not db.execute(
-            "SELECT 1 FROM tasks WHERE id=? AND directory=?", (parent, turn["directory"])
+            "SELECT 1 FROM tasks WHERE id=? AND directory=? AND deleted=0", (parent, turn["directory"])
         ).fetchone():
             raise ValueError("Unknown dependency; use earlier assignments in this project")
         parents.add(parent)
@@ -140,7 +140,7 @@ def delegate(db, turn, line, keys=None):
     args = (turn["directory"], agent_id, title)
     duplicate = db.execute(
         """SELECT id,chosen_model FROM tasks WHERE directory=? AND agent_id=? AND title=?
-                            AND criteria=? AND read_only=? AND status!='done'""",
+                            AND criteria=? AND read_only=? AND status!='done' AND deleted=0""",
         (*args, data["criteria"], reader),
     ).fetchone()
     if duplicate:
@@ -176,7 +176,7 @@ async def run_turn(turn, timeout):
             if line.strip().startswith(("HQ_TASK ", "HQ_CONTEXT ", "HQ_DECISION ")):
                 assignments.append(line.strip())
             else:
-                parts.append(memory.neutral(line, "Open Attention to compare the tradeoffs."))
+                parts.append(memory.neutral(line, "Open Inbox to compare the tradeoffs."))
         store.execute("UPDATE turns SET answer=? WHERE id=?", ("\n".join(parts), turn["id"]))
 
     failure = "Worker stopped. Please resend."

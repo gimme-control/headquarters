@@ -1,4 +1,4 @@
-"""An independent reading and discussion space shared by Attention and Operations."""
+"""An independent reading and discussion space shared by Inbox and Operations."""
 
 import sqlite3
 from typing import ClassVar

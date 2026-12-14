@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import chat, learning, memory, routing, store, worker
+from . import chat, inbox, learning, memory, routing, store, worker
 
 # Only these records are needed for navigation. Logs are requested on demand.
 VIEWS = {
@@ -33,8 +33,10 @@ def perform(action, v):
         return chat.send(v["agent"], os.getcwd(), v["question"])
     if action == "learn":
         return learning.send(v["subject"], v["mode"], v.get("question", ""), v.get("finding"))
-    if action == "seen":
-        return store.execute("UPDATE findings SET seen=1 WHERE id=?", (v["id"],))
+    if action == "inbox":
+        return inbox.update(v["key"], v["add"])
+    if action in ("trash", "restore"):
+        return store.trash(v["id"], restore=action == "restore")
     if action == "settings":
         model = store.model_id(v["model"])
         if "instructions" in v:
