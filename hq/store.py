@@ -62,6 +62,9 @@ def initialize(db):
         directory TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
         session TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued');
     CREATE INDEX IF NOT EXISTS thread ON turns(agent_id,directory,id);
+    CREATE TABLE IF NOT EXISTS dependencies (
+        task_id INTEGER REFERENCES tasks(id), parent INTEGER REFERENCES tasks(id),
+        PRIMARY KEY(task_id,parent), CHECK(parent < task_id));
     CREATE TABLE IF NOT EXISTS notices (
         id INTEGER PRIMARY KEY, message TEXT NOT NULL, task_id INTEGER REFERENCES tasks(id),
         created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -76,6 +79,19 @@ def initialize(db):
         snapshot TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     """)
     db.execute("BEGIN IMMEDIATE")
+    columns = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
+    for name, definition in {
+        "complexity": "TEXT NOT NULL DEFAULT ''",
+        "read_only": "INTEGER NOT NULL DEFAULT 0",
+        "route_reason": "TEXT NOT NULL DEFAULT ''",
+        "assigned": "TEXT NOT NULL DEFAULT ''",
+        "launch_model": "TEXT",
+        "reported_model": "TEXT NOT NULL DEFAULT ''",
+        "activity": "TEXT NOT NULL DEFAULT ''",
+        "attempt": "INTEGER NOT NULL DEFAULT 0",
+    }.items():
+        if name not in columns:
+            db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
     for table in ("tasks", "turns"):
         if not any(
             row["name"] == "chosen_model" for row in db.execute(f"PRAGMA table_info({table})")
@@ -90,6 +106,9 @@ def initialize(db):
             WHERE name='Chief of Staff' AND instructions='Identify the highest-impact bottleneck. Ground recommendations in evidence and distinguish facts from assumptions.'""",
             (HQ_INSTRUCTIONS,),
         )
+    if not any(r["name"] == "origin_kind" for r in db.execute("PRAGMA table_info(decisions)")):
+        db.execute("ALTER TABLE decisions ADD COLUMN origin_kind TEXT")
+        db.execute("UPDATE decisions SET origin_kind=kind")
     from .memory import remember
 
     for goal in db.execute(
@@ -129,20 +148,7 @@ def seed():
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM agents LIMIT 1").fetchone():
             return
-        db.executemany(
-            "INSERT INTO agents(name,instructions) VALUES (?,?)",
-            [
-                ("Chief of Staff", HQ_INSTRUCTIONS),
-                (
-                    "CTO",
-                    "Implement focused engineering changes. Verify acceptance criteria and report test results and remaining blockers.",
-                ),
-                (
-                    "Researcher",
-                    "Research the assigned question. Cite sources, challenge assumptions, and provide a concrete recommendation.",
-                ),
-            ],
-        )
+        db.execute("INSERT INTO agents(name,instructions) VALUES ('HQ',?)", (HQ_INSTRUCTIONS,))
 
 
 def transition(task_id, status, note="", *, report=None, share=False):
@@ -153,10 +159,10 @@ def transition(task_id, status, note="", *, report=None, share=False):
         if report is not None:
             from .memory import record_report
 
-            if current == "running":
-                status, note = record_report(db, task_id, report)
-            elif current != "stopping":
+            if current not in ("running", "stopping"):
                 raise ValueError("Task is no longer running.")
+            failure = note if status == "blocked" else None
+            status, note = record_report(db, task_id, report, failure=failure)
         if status == "queued":
             if current not in ("blocked", "review", "done"):
                 raise ValueError("Task is already active.")
@@ -226,16 +232,6 @@ def request_decision(question, options, task_id, kind="Required", answer=""):
     from .memory import record_decision
 
     with connect() as db:
-        if (
-            task_id
-            and kind == "Required"
-            and not db.execute(
-                """UPDATE tasks SET status='blocked',note='Awaiting decision'
-                WHERE id=? AND status IN ('queued','blocked','review')""",
-                (task_id,),
-            ).rowcount
-        ):
-            raise ValueError("Task already started. Stop it before linking.")
         record_decision(
             db,
             {"kind": kind, "question": question, "reason": options, "answer": answer},
@@ -244,23 +240,47 @@ def request_decision(question, options, task_id, kind="Required", answer=""):
         )
 
 
+def workspace(directory):
+    path = Path(directory).resolve()
+    return next((p for p in (path, *path.parents) if (p / ".git").exists()), path)
+
+
 def claim():
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        task = db.execute("""SELECT t.*, a.name, a.instructions, coalesce(t.chosen_model,a.model) AS model,
+        active = [(workspace(r["directory"]), r["read_only"]) for r in db.execute(
+            "SELECT directory,read_only FROM tasks WHERE status IN ('running','stopping')"
+        )]
+        candidates = db.execute("""SELECT t.*, a.name, a.instructions, coalesce(t.chosen_model,a.model) AS model,
             coalesce(o.title || ': ' || o.metric || ' (current: ' || o.progress || ')','') AS objective,
-            coalesce((SELECT group_concat(question || ' ' || answer, char(10))
-                      FROM decisions WHERE task_id=t.id AND answer!=''),'') AS decisions
+            coalesce((SELECT group_concat(question || ' ' || answer || ' · ' || options, char(10))
+                      FROM decisions d WHERE d.task_id=t.id AND answer!=''
+                      AND NOT EXISTS (SELECT 1 FROM context c WHERE c.decision_id=d.id)),'') AS decisions
             FROM tasks t JOIN agents a ON a.id=t.agent_id
             LEFT JOIN objectives o ON o.id=t.objective_id AND NOT EXISTS
                 (SELECT 1 FROM context WHERE objective_id=o.id AND archived=1)
             WHERE t.status='queued'
             AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=t.id AND kind='Required' AND answer='')
-            AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.status IN ('running','stopping') AND r.directory=t.directory)
-            ORDER BY t.priority, t.id LIMIT 1""").fetchone()
-        if task:
+            AND NOT EXISTS (SELECT 1 FROM dependencies d JOIN tasks p ON p.id=d.parent
+                            WHERE d.task_id=t.id AND p.status!='done')
+            ORDER BY t.priority, t.id""")
+        for row in candidates:
+            root = workspace(row["directory"])
+            if any(not (reader and row["read_only"]) and
+                   (root.is_relative_to(other) or other.is_relative_to(root))
+                   for other, reader in active):
+                continue
+            task = dict(row)
+            if task["complexity"]:
+                task["name"] = f"Agent #{task['id']}"
+            task["parents"] = [dict(p) for p in db.execute(
+                """SELECT p.id,p.title,p.note FROM dependencies d JOIN tasks p ON p.id=d.parent
+                   WHERE d.task_id=?""", (task["id"],)
+            )]
             db.execute(
-                "UPDATE tasks SET status='running',updated=CURRENT_TIMESTAMP WHERE id=?",
-                (task["id"],),
+                """UPDATE tasks SET status='running',updated=CURRENT_TIMESTAMP,
+                   assigned=?,chosen_model=?,launch_model=NULL,reported_model='',activity='Starting',
+                   attempt=attempt+1 WHERE id=?""",
+                (task["name"], task["model"], task["id"]),
             )
-        return dict(task) if task else None
+            return task

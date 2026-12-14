@@ -88,25 +88,24 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
 
     async def test_small_terminal_assignment_and_validation(self):
-        from textual.widgets import Input, Select, TextArea
+        from textual.widgets import Input, TextArea
 
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("n")
             visible = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
-            self.assertIn("Chief of Staff", visible)
+            self.assertNotIn("Chief of Staff", visible)
             self.assertIn("High", visible)
             self.assertIn("Save", visible)
             app.screen.query_one("#title", Input).value = "Measure latency"
             await pilot.press("ctrl+s")
             self.assertIsInstance(app.screen, Form)
-            app.screen.query_one("#agent", Select).focus()
-            await pilot.press("enter", "down", "enter")
+            self.assertFalse(app.screen.query("#agent"))
             app.screen.query_one("#criteria", TextArea).load_text("Report p95")
             await pilot.press("ctrl+s")
             self.assertEqual(
                 store.rows("SELECT title,agent_id FROM tasks"),
-                [{"title": "Measure latency", "agent_id": 2}],
+                [{"title": "Measure latency", "agent_id": 1}],
             )
 
     async def test_prompt_queues_chat_without_creating_task(self):
@@ -192,6 +191,7 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_delegation_and_notification(self):
         from hq.chat import run_turn, send
 
+        store.execute("INSERT INTO agents(name,instructions) VALUES ('CTO','Legacy')")
         exe = Path(self.temp.name) / "fake"
         exe.write_text("""#!/usr/bin/env python3
 import sys, json
@@ -222,6 +222,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
 
         send(1, self.temp.name, "A")
         send(1, self.temp.name, "B")
+        store.execute("INSERT INTO agents(name,instructions) VALUES ('Legacy','Saved')")
         send(2, self.temp.name, "C")
         self.assertEqual(store.claim_turn()["question"], "A")
         self.assertEqual(store.claim_turn()["question"], "C")
@@ -231,7 +232,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         from hq.chat import run_turn, send
 
         async def malformed(*args, on_text, **kwargs):
-            on_text('HQ_TASK {"agent":"CTO","title":"Check","criteria":"Verify"}')
+            on_text('HQ_TASK {"title":"Check","criteria":"Verify"}')
             on_text('HQ_TASK {"agent":"missing","title":"Check","criteria":"Verify"}')
 
         send(1, self.temp.name, "Delegate two tasks")
@@ -399,9 +400,9 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
             )
 
     def test_renamed_role_stays_renamed(self):
-        store.execute("UPDATE agents SET name='Engineering' WHERE id=2")
+        store.execute("INSERT INTO agents(name,instructions) VALUES ('Engineering','Saved')")
         store.seed()
-        self.assertEqual(len(store.rows("SELECT * FROM agents")), 3)
+        self.assertEqual(store.rows("SELECT name FROM agents WHERE id=2"), [{"name": "Engineering"}])
 
     def test_worker_process_restart_and_duplicate_protection(self):
         interrupted = self.task()
@@ -477,7 +478,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
 
     async def test_intervention_and_delegation_rollback_together(self):
         async def reply(*args, on_text, **kwargs):
-            on_text('HQ_TASK {"agent":"CTO","title":"Check","criteria":"Verify"}')
+            on_text('HQ_TASK {"title":"Check","criteria":"Verify"}')
             on_text('HQ_CONTEXT {"category":"Instruction","body":"Ship now","quote":"invented"}')
 
         chat.send(1, self.temp.name, "Check this")
@@ -527,7 +528,7 @@ emit("HQ_RESULT",status="done",summary="p95 measured at 10ms")
             "Postgres", store.rows("SELECT source FROM revisions ORDER BY id DESC")[0]["source"]
         )
 
-    async def test_preset_settings_and_task_guidance_scope(self):
+    async def test_hq_settings_and_task_guidance_scope(self):
         tid = self.task()
         store.transition(tid, "blocked")
         store.transition(tid, "queued", "Use the test dataset")
@@ -535,7 +536,7 @@ emit("HQ_RESULT",status="done",summary="p95 measured at 10ms")
         self.assertNotIn("test dataset", memory.prompt())
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("a", "ctrl+s")
+            await pilot.press("a")
             app.screen.query_one("#model").value = "test/other"
             await pilot.press("ctrl+s")
             self.assertEqual(app.roles[1]["model"], "test/other")

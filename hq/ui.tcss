@@ -55,7 +55,9 @@ ModelPicker OptionList { height: 50vh; background: #191919; border: none; }
 .panel { width: 74; max-width: 96%; height: auto; max-height: 94%; background: #191919; padding: 1 2; }
 .panel > VerticalScroll { height: auto; max-height: 65vh; }
 #detail { width: 100; height: 90%; }
-#summary { max-height: 35%; overflow-y: auto; margin-bottom: 1; }
+#overview { height: 42%; margin-bottom: 1; }
+#overview:focus { background: #25221e; }
+#detail Button { min-width: 0; }
 Label { color: #a5a5a5; }
 .history { color: #999999; height: auto; margin-top: 1; }
 Input, Input:focus, SelectCurrent, Select:focus SelectCurrent { border: none; height: 1; padding: 0 1; background: #252525; }

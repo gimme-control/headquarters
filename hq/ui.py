@@ -31,6 +31,7 @@ from textual.widgets import (
 )
 
 from . import chat, memory, store
+from .routing import available_models, complexity
 from .cli import ensure_worker
 from .worker import evidence, log_path
 
@@ -85,6 +86,22 @@ def motion(key, previous, position, height, end):
     return None
 
 
+def work_model(task):
+    if task["reported_model"]:
+        return task["reported_model"]
+    if task["launch_model"] is not None:
+        return task["launch_model"] or "OpenCode default · unreported"
+    if task["attempt"] and task["status"] != "queued":
+        return "Starting" if task["status"] == "running" else "Not launched"
+    if task["chosen_model"]:
+        return task["chosen_model"]
+    if task["attempt"] or task["route_reason"]:
+        return "OpenCode default · unreported"
+    if task["status"] != "queued":
+        return "Unknown"
+    return "Auto at dispatch" if task["complexity"] else task["model"] or "OpenCode default"
+
+
 class Shortcuts(ModalScreen):
     BINDINGS: ClassVar = [("escape,q,question_mark", "dismiss", "Back")]
 
@@ -98,12 +115,14 @@ class Shortcuts(ModalScreen):
                 "Enter         Open selected row         q  Back / quit\n"
                 "/             Find in list              n  N  Next / previous\n"
                 "Esc           Clear search / leave prompt / close\n\n"
-                "i             Chat with HQ              a    Worker settings\n"
+                "i             Chat with HQ              a    HQ settings\n"
                 "Enter         Send chat                 Ctrl-J / Shift-Enter  New line\n"
-                "Ctrl+T        Choose model (chat, task or agent form)\n"
+                "Ctrl+T        Choose model (chat, task or HQ settings)\n"
                 "b             Briefing / chat           m    Inbox\n"
                 "Ctrl-Z        Suspend UI                fg   Resume in shell\n"
                 "o             Create in current view    n    New task\n"
+                "Work detail   s stop · r retry · d decide · f summary/log\n"
+                "Context       x archive/restore · v switch list\n"
                 "Ctrl-J/K      Next / previous field     Ctrl-S  Save\n"
                 "?             Toggle this help"
             )
@@ -149,28 +168,6 @@ class Inbox(ModalScreen):
         event.stop()
         if self.items:
             self.dismiss(self.items[event.cursor_row]["task_id"])
-
-
-def available_models(directory):
-    try:
-        result = subprocess.run(
-            [os.environ.get("HQ_OPENCODE", "opencode"), "models", "--standalone"],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            timeout=12,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    models = []
-    for line in result.stdout.splitlines():
-        try:
-            if line.strip():
-                models.append(store.model_id(line.strip()))
-        except ValueError:
-            continue
-    return models
 
 
 class ModelPicker(ModalScreen):
@@ -266,6 +263,7 @@ class Prompt(TextArea):
 
 
 class Form(ModalScreen):
+    AUTO_FOCUS = "Input, TextArea, Select"
     BINDINGS: ClassVar = [
         ("escape", "dismiss", "Cancel"),
         ("ctrl+s", "save", "Save"),
@@ -296,7 +294,7 @@ class Form(ModalScreen):
                 self.heading + " · Model",
                 field.value,
                 directory,
-                "Agent default" if task else "OpenCode default",
+                "Automatic routing" if task else "OpenCode default",
             ),
             apply,
         )
@@ -356,13 +354,24 @@ class Detail(ModalScreen):
     output = None
 
     def on_key(self, event):
+        overview = self.query_one("#overview", VerticalScroll)
         log = self.query_one("#log", VerticalScroll)
-        y = motion(event.key, self.previous, log.scroll_y, log.content_size.height, log.max_scroll_y)
+        if event.key == "f":
+            (log if overview.has_focus else overview).focus()
+            return
+        action = {"s": "stop", "r": "retry", "d": "decide"}.get(event.key)
+        if action:
+            button = self.query_one("#" + action, Button)
+            if button.display:
+                button.press()
+            return
+        area = overview if overview.has_focus else log
+        y = motion(event.key, self.previous, area.scroll_y, area.content_size.height, area.max_scroll_y)
         self.previous = event.key
         if y is not None:
             event.stop()
             event.prevent_default()
-            log.scroll_to(y=y, animate=False, immediate=True)
+            area.scroll_to(y=y, animate=False, immediate=True)
 
     def __init__(self, tid):
         super().__init__()
@@ -370,14 +379,16 @@ class Detail(ModalScreen):
 
     def compose(self):
         with Vertical(classes="panel", id="detail"):
-            yield Static(id="summary", markup=False)
+            with VerticalScroll(id="overview"):
+                yield Static(id="summary", markup=False)
             with VerticalScroll(id="log"):
                 yield Static(id="evidence", markup=False)
             with Horizontal():
                 for key, label in [
                     ("accept", "Accept"),
-                    ("stop", "Stop"),
-                    ("retry", "Guide / retry"),
+                    ("stop", "Stop s"),
+                    ("retry", "Retry r"),
+                    ("decide", "Decide d"),
                     ("open", "OpenCode"),
                     ("editor", "Editor"),
                     ("close", "Back q"),
@@ -386,29 +397,50 @@ class Detail(ModalScreen):
 
     def on_mount(self):
         self.reload_task()
+        self.query_one("#log").focus()
         self.set_interval(2, self.reload_task)
 
     def reload_task(self):
         t = store.rows(
-            """SELECT t.*,coalesce(t.chosen_model,a.model) AS model FROM tasks t
+            """SELECT t.*,a.name,a.model FROM tasks t
                JOIN agents a ON a.id=t.agent_id WHERE t.id=?""",
             (self.tid,),
         )[0]
         self.record = t
         state = t["status"]
-        summary = Text(t["title"], style="bold #eeeeee")
-        summary.append(f"   {state}\n", COLORS.get(state, "#aaaaaa"))
-        summary.append(
-            f"{t['directory']}   ·   #{self.tid}   ·   {t['model'] or 'OpenCode default'}\n\n",
-            "#999999",
-        )
-        summary.append(t["criteria"], "#dddddd")
-        if t["note"]:
-            summary.append("\n" + t["note"], "#d8b58b")
+        pending = store.rows("""SELECT id,question FROM decisions WHERE task_id=?
+                                AND kind='Required' AND answer='' ORDER BY id""", (self.tid,))
+        self.pending = pending[0] if pending else None
+        agent = t["assigned"] or (f"Agent #{self.tid}" if t["complexity"] else t["name"])
+        summary = Text(f"#{self.tid} · {state} · ", COLORS.get(state, "#aaaaaa"))
+        summary.append(f"{agent} · {work_model(t)}\n", "bold #eeeeee")
+        if pending:
+            summary.append(f"Required #{self.pending['id']} · {self.pending['question']}\n", "#ff8585")
+        elif t["note"]:
+            summary.append(f"Result · {t['note']}\n", "#d8b58b")
+        elif t["activity"]:
+            summary.append(f"Activity · {t['activity']}\n", "#67d9be")
+        summary.append(t["title"] + "\n", "bold #eeeeee")
+        parents = store.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
+                                WHERE d.task_id=? ORDER BY p.id""", (self.tid,))
+        mode = "read only" if t["read_only"] else "exclusive"
+        reason = t["route_reason"] or ("explicit request" if t["chosen_model"] else "auto at dispatch")
+        summary.append(f"{mode} · {t['complexity'] or 'legacy'} · "
+                       f"{reason if t['complexity'] else 'saved setting'}\n")
+        if t["launch_model"] is not None:
+            summary.append(f"Attempt {t['attempt']} · CLI: {t['launch_model'] or 'default'}"
+                           f" · Reported: {t['reported_model'] or 'unknown'}\n")
+        summary.append(f"{t['directory']} · {t['updated']} UTC\n", "#999999")
+        if parents:
+            summary.append("Depends on: " + ", ".join(f"#{p['id']} {p['status']}" for p in parents) + "\n")
+        summary.append(f"Session: {t['session'] or '—'}\nLog: {log_path(self.tid)}\n", "#999999")
+        summary.append("Criteria · " + t["criteria"], "#dddddd")
         self.query_one("#summary", Static).update(summary)
         self.query_one("#summary").tooltip = str(log_path(self.tid))
         area = self.query_one("#log", VerticalScroll)
         output = evidence(self.tid)
+        if output == "Waiting for output…" and state not in ("running", "queued", "stopping"):
+            output = "No additional output."
         if self.output != output:
             self.output = output
             follow = area.scroll_y >= area.max_scroll_y
@@ -417,7 +449,8 @@ class Detail(ModalScreen):
                 self.call_after_refresh(area.scroll_end, animate=False)
         self.query_one("#accept").display = state == "review"
         self.query_one("#stop").display = state in ("queued", "running")
-        self.query_one("#retry").display = state in ("review", "blocked", "done")
+        self.query_one("#retry").display = not pending and state in ("review", "blocked", "done")
+        self.query_one("#decide").display = bool(pending)
         self.query_one("#open").display = bool(t["session"]) and state not in (
             "running",
             "stopping",
@@ -429,6 +462,9 @@ class Detail(ModalScreen):
         action = event.button.id
         t = self.record
         try:
+            if action == "decide":
+                self.dismiss(-self.pending["id"])
+                return
             if action == "retry":
                 self.dismiss(self.tid)
                 return
@@ -456,7 +492,7 @@ class HQ(App):
     BINDINGS: ClassVar = [
         ("i", "prompt", "Compose"),
         ("ctrl+t", "model", "Choose model"),
-        ("a", "settings", "Worker settings"),
+        ("a", "settings", "HQ settings"),
         ("q", "quit", "Quit"),
         Binding("ctrl+z", "suspend_process", "Suspend", priority=True),
     ]
@@ -503,7 +539,7 @@ class HQ(App):
                             if page == "context":
                                 yield Button("Archived", id="toggle-context")
                             if page == "tasks":
-                                yield Button("Worker settings  a", id="settings-tasks")
+                                yield Button("HQ settings  a", id="settings-tasks")
         with Horizontal(id="statusline"):
             yield Static("NORMAL", id="mode", markup=False)
             yield Static(id="directory-label", markup=False)
@@ -563,6 +599,19 @@ class HQ(App):
             self.push_screen(Shortcuts())
         elif key == "o":
             self.forms.get(page, self.action_new_task)()
+        elif page == "context" and key == "v":
+            self.toggle_context()
+        elif page == "context" and key == "x" and table.row_count:
+            key_id = int(table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value)
+            row = self.context_rows[key_id]
+            try:
+                with store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    memory.remember(db, dict(row, archived=not row["archived"]), "You")
+            except ValueError as exc:
+                self.notify(str(exc), severity="error")
+            self.action_refresh_data()
+            self.focus_page(page)
         elif key == "slash":
             if page == "briefing" and not table.display:
                 self.action_prompt()
@@ -636,7 +685,7 @@ class HQ(App):
 
         self.push_screen(
             ModelPicker(
-                "HQ · Default model for chat and new tasks",
+                "HQ · Chat model",
                 agent["model"],
                 os.getcwd(),
             ),
@@ -756,7 +805,10 @@ class HQ(App):
     def action_refresh_data(self):
         if self.screen is not self.board or not self.board.query("#stats"):
             return
-        tasks = store.rows("""SELECT t.*,a.name FROM tasks t JOIN agents a ON a.id=t.agent_id
+        tasks = store.rows("""SELECT t.*,a.name,a.model,
+                           (SELECT group_concat(d.parent) FROM dependencies d JOIN tasks p ON p.id=d.parent
+                            WHERE d.task_id=t.id AND p.status!='done') AS waiting
+                           FROM tasks t JOIN agents a ON a.id=t.agent_id
                            ORDER BY t.status='done',t.priority,t.id""")
         decisions = store.rows("""SELECT * FROM decisions
             ORDER BY answer!='',kind='Proposed',id DESC""")
@@ -786,9 +838,14 @@ class HQ(App):
         self.query_one("#hints", Static).update(
             "[#dddddd]i[/] chat   [#dddddd]enter[/] send   [#dddddd]ctrl+j[/] newline   [#dddddd]b[/] briefing   [#dddddd]m[/] inbox   [#dddddd]?[/] keys"
         )
-        headers = [("Priority", 0.15), ("Task", 0.43), ("Worker", 0.24), ("State", 0.18)]
+        headers = [("Priority", 0.13), ("Task", 0.23), ("Agent / model", 0.28),
+                   ("State", 0.15), ("Activity / result", 0.21)]
         rows = [
-            (t["id"], PRIORITY[t["priority"]], t["title"], t["name"], t["status"]) for t in tasks
+            (t["id"], PRIORITY[t["priority"]], t["title"],
+             f"{t['assigned'] or ('#'+str(t['id']) if t['complexity'] else t['name'])} · {work_model(t)}",
+             f"wait #{t['waiting']}" if t['waiting'] and t['status'] == 'queued' else t['status'],
+             t["activity"] if t["status"] in ("running", "stopping") else t["note"])
+            for t in tasks
         ]
         waiting = {d["task_id"] for d in decisions if d["kind"] == "Required" and not d["answer"]}
         attention = [
@@ -802,19 +859,20 @@ class HQ(App):
         self.fill("tasks", headers, rows, "No tasks yet.  Press N to assign one.")
         self.fill(
             "decisions",
-            [("Status", 0.18), ("Question", 0.44), ("Options / answer", 0.38)],
+            [("Status", 0.16), ("Source", 0.17), ("Question", 0.32), ("Choice / why", 0.35)],
             [
                 (
                     d["id"],
                     "Made" if d["answer"] else d["kind"],
+                    d["source"],
                     d["question"],
-                    d["answer"] or d["options"],
+                    (d["answer"] + " · " if d["answer"] else "") + d["options"],
                 )
                 for d in decisions
             ],
             "No decisions yet.  Add a question and compare options.",
         )
-        agents = store.rows("SELECT * FROM agents ORDER BY id")
+        agents = store.rows("SELECT * FROM agents ORDER BY id LIMIT 1")
         self.roles = {a["id"]: a for a in agents}
         if self.role_id not in self.roles:
             self.role_id = agents[0]["id"]
@@ -825,6 +883,7 @@ class HQ(App):
                                 WHERE archived=? ORDER BY category,c.id DESC""",
             (int(self.archived),),
         )
+        self.context_rows = {e["id"]: e for e in entries}
         self.fill(
             "context",
             [("Type", 0.18), ("Context", 0.40), ("Involvement", 0.24), ("Source", 0.18)],
@@ -846,7 +905,7 @@ class HQ(App):
         )
         self.query_one("#toggle-context", Button).label = "Active" if self.archived else "Archived"
         self.query_one("#context .heading", Static).update(
-            "Archived context" if self.archived else "Context"
+            "Archived context · x restore · v active" if self.archived else "Context · x archive · v archived"
         )
         self.query_one("#recent", Static).update(
             f"Recent activity   [#999999]{counts['done']} completed · {len(decisions) - pending} decisions made · {counts['running']} running[/]"
@@ -870,35 +929,26 @@ class HQ(App):
             if not v["directory"] or not directory.is_dir():
                 raise ValueError("Choose an existing directory.")
             store.execute(
-                """INSERT INTO tasks(title,agent_id,directory,criteria,priority,objective_id,chosen_model)
-                   VALUES (?,?,?,?,?,?,coalesce(nullif(?,''),(SELECT model FROM agents WHERE id=?)))""",
-                (
-                    v["title"],
-                    v["agent"],
-                    str(directory),
-                    v["criteria"],
-                    v["priority"],
-                    v["objective"] or None,
-                    store.model_id(v["model"]),
-                    v["agent"],
-                ),
+                """INSERT INTO tasks(title,agent_id,directory,criteria,priority,objective_id,chosen_model,complexity)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (v["title"], self.role_id, str(directory), v["criteria"], v["priority"],
+                 v["objective"] or None, store.model_id(v["model"]),
+                 complexity(v["title"] + " " + v["criteria"])),
             )
             store.event("Queued: " + v["title"])
 
-        agents = [(a["name"], a["id"]) for a in store.rows("SELECT * FROM agents")]
         goals = [(o["body"], o["objective_id"]) for o in memory.active() if o["objective_id"]]
         self.form(
             "Assign task",
             [
                 ("title", "Task", "", False),
-                ("agent", "Worker preset", self.role_id, agents),
                 ("criteria", "Success criteria / evidence", "", True),
                 ("directory", "Working directory", os.getcwd(), False),
                 ("priority", "Priority", 2, [(v, k) for k, v in PRIORITY.items()]),
                 ("objective", "Objective", 0, [("None", 0)] + goals),
                 (
                     "model",
-                    "Task model · Ctrl+T to choose, blank for agent default",
+                    "Task model · Ctrl+T to choose, blank for automatic routing",
                     "",
                     False,
                 ),
@@ -907,47 +957,19 @@ class HQ(App):
         )
 
     def action_settings(self):
-        choices = [
-            (
-                f"{'HQ · ' if a['id'] == self.role_id else ''}{a['name']} · {a['model'] or 'Default'}",
-                a["id"],
-            )
-            for a in self.roles.values()
-        ]
-        self.form(
-            "Worker settings · choose a preset to edit",
-            [("preset", "Preset", self.role_id, choices + [("New preset…", 0)])],
-            lambda v: self.call_later(self.action_new_agent, self.roles.get(v["preset"])),
-        )
-
-    def action_new_agent(self, row=None):
-        row = row or {}
+        row = self.roles[self.role_id]
 
         def save(v):
-            if not v["name"] or not v["instructions"]:
-                raise ValueError("Name and instructions are required.")
-            store.execute(
-                """INSERT INTO agents(id,name,instructions,model) VALUES (?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET name=excluded.name,instructions=excluded.instructions,model=excluded.model""",
-                (
-                    row.get("id"),
-                    v["name"],
-                    v["instructions"],
-                    store.model_id(v["model"]),
-                ),
-            )
+            if not v["instructions"]:
+                raise ValueError("Instructions are required.")
+            store.execute("UPDATE agents SET instructions=?,model=? WHERE id=?",
+                          (v["instructions"], store.model_id(v["model"]), row["id"]))
 
         self.form(
-            "Worker preset",
+            "HQ settings",
             [
-                ("name", "Role", row.get("name", ""), False),
-                ("instructions", "Instructions", row.get("instructions", ""), True),
-                (
-                    "model",
-                    "Model · Ctrl+T to choose, blank for default",
-                    row.get("model", ""),
-                    False,
-                ),
+                ("instructions", "Instructions", row["instructions"], True),
+                ("model", "Chat model · Ctrl+T to choose", row["model"], False),
             ],
             save,
         )
@@ -1034,7 +1056,10 @@ class HQ(App):
                             [("Resume linked task", 1), ("Keep paused", 0)],
                         )
                     )
-            self.form(f"{row['kind']} · #{row['id']} · {row['source']}", fields, answer)
+            origin = row["origin_kind"] or row["kind"]
+            kind = row["kind"] if origin == row["kind"] else f"{origin} → {row['kind']}"
+            link = f" · Work #{row['task_id']}" if row["task_id"] else ""
+            self.form(f"{kind} · #{row['id']} · {row['source']}{link}", fields, answer)
             return
 
         def save(v):
@@ -1075,7 +1100,9 @@ class HQ(App):
 
     def after_detail(self, tid):
         self.action_refresh_data()
-        if tid:
+        if tid and tid < 0:
+            self.decision(store.rows("SELECT * FROM decisions WHERE id=?", (-tid,))[0])
+        elif tid:
             self.form(
                 "Retry task",
                 [
@@ -1098,13 +1125,17 @@ class HQ(App):
             "decisions": self.decision,
         }
 
+    def toggle_context(self):
+        self.archived = not self.archived
+        self.action_refresh_data()
+        self.focus_page("context")
+
     def on_button_pressed(self, event):
         action, page = event.button.id.split("-", 1)
         if action == "settings":
             self.action_settings()
         elif action == "toggle":
-            self.archived = not self.archived
-            self.action_refresh_data()
+            self.toggle_context()
         elif action == "new":
             self.forms[page]()
         else:

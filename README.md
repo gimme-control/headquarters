@@ -44,23 +44,29 @@ can leave unattended runs waiting until the task timeout (default one hour).
 Run `hq` in your project. Press **i**, type a message and press **Enter**.
 The composer wraps long lines and grows to six rows, then scrolls vertically.
 Use **Ctrl+J** or **Shift+Enter** (if supported by your terminal) for a new line.
-There's one HQ conversation per working directory. It uses your first preset
-and its existing chat session. If offline,
+There's one HQ conversation per working directory. Existing installations keep
+the original primary chat session and instructions. If offline,
 sending starts the worker with default permissions, including any previously queued work.
 
 Click the model under the prompt or press **Ctrl+T** to change HQ's
-default across projects. Search the OpenCode list, choose with ↑/↓ and Enter, or
+chat model across projects. Search the OpenCode list, choose with ↑/↓ and Enter, or
 type a full `provider/model#variant` (variant optional). The same shortcut works
-in worker and task forms. A task choice applies only to that task and its retries.
-New messages and tasks remember the model setting they were queued with.
+in HQ settings and task forms. A task choice applies only to that task and its retries.
+Leave the task model blank for automatic routing.
 
 You can stay in one chat and say “Use `provider/model` for the test run and
 use your usual model to review the results.” Substitute an ID from the picker.
-Check the model on the assignment receipt or in task details. Tasks sharing a
-working directory run one at a time; different directories can run in parallel.
+Receipts show explicit requests or the planned complexity. At first dispatch HQ
+queries `opencode models --standalone` in the task directory. It uses name hints
+(e.g. fast/mini for simple, opus/astra for complex, otherwise standard) to rank
+listed models, falling back to another tier or the OpenCode default if discovery fails.
+These are heuristics, not benchmarks. Explicit requests are never substituted:
+a missing base ID blocks the task; if discovery fails, OpenCode checks the exact ID.
+Listing does not validate variant support, credentials or quota. Work shows the
+selected model, reason, dependency state and live evidence. Retries reuse the selection.
 
-Try “Let's think through the unit economics. Just discuss for now.” Then “Have the
-CTO model GPU usage at 20 and 40 hours per month and report the break-even rate.”
+Try “Let's think through the unit economics. Just discuss for now.” Then “Analyze
+GPU usage at 20 and 40 hours independently, then combine both results into a report.”
 The conversation runs through OpenCode's plan agent. It can respond normally or include
 structured assignments. Headquarters validates and queues them after a successful reply;
 look for **↳ #number** as the actual receipt. Execution uses the current directory, the
@@ -72,11 +78,16 @@ objectives on the next turn. Task runs cannot recursively enqueue work through c
 1. **Chat:** press **b** for decisions awaiting input, blocked work and recent
    activity. Enter opens the selected item. Press **m** for the persistent inbox
    or run `hq inbox` after disconnecting.
-2. **Work:** inspect live logs, stop, guide or retry a task, open its OpenCode session
-   or launch `$EDITOR`. Press **a** to edit worker presets and their model defaults.
+2. **Work:** see each assignment, state and latest activity or result. Enter opens
+   the summary and live log. The summary distinguishes the model sent to the CLI
+   from model metadata reported by OpenCode. When no metadata is emitted, the
+   reported model is unknown. Changing HQ settings does not relabel a run.
+   Press **a** to edit HQ instructions and the chat model.
 3. **Decisions:** **Required** holds linked work until answered. **Proposed** asks for
    input without holding work. **Made** records the choice and reasoning. Open any
-   row to answer or override it. An override changes future guidance, not past actions.
+   row to inspect the rationale, answer or override it. A task or chat source
+   identifies autonomous choices; **You** identifies a human answer. An override
+   changes future guidance, not past actions.
 4. **Context:** company facts, objectives, instructions, preferences and your decisions.
    Press **o** to add an entry, Enter to edit it, see its source and history or
    archive it. Archived entries can be restored. **Ctrl+S** saves a form.
@@ -86,7 +97,9 @@ pricing.” Look for a **Context #** receipt to see what the model saved. Chat u
 must cite your message. Edit any interpretation in Context. **Handle it** delegates
 routine choices, **Keep me informed** asks for updates and **Involve me** asks the
 worker to consult you before significant choices. These are model instructions;
-HQ enforces a pause when a worker reports a Required decision.
+HQ stops the worker process group when it reports a Required decision. A linked
+question raised in chat can also hold an assignment before dispatch. Answer the
+last required question to resume with current Context, or choose to keep it paused.
 
 Shared context applies across directories in the same `HQ_HOME` on the next chat
 turn or worker run. Linked answers and retry guidance default to that task only;
@@ -104,9 +117,12 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
+| `f` in Work details | Switch scrolling between the summary and live log |
+| `s`, `r`, `d` in Work details | Stop, guide / retry, answer a linked Required decision |
+| `x`, `v` in Context | Archive / restore the selection, switch active / archived list |
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
-| `Ctrl-T` | Choose model in chat, agent editor or new task form |
+| `Ctrl-T` | Choose model in chat, HQ settings or new task form |
 | `b`, `m` | Toggle briefing, open inbox |
 | `Ctrl-Z`, `fg` | Suspend UI, then resume from a job-control shell |
 | `o`, `a`, `n` | Create in current view, worker settings, new task when not searching |
@@ -115,7 +131,7 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 
 On an empty briefing `/` also starts a chat. Assign an existing local directory to
 each task. The worker uses that directory's OpenCode configuration and your account's
-connections. Role instructions are prompt context; roles do not create separate accounts.
+connections. Each assignment has its own execution session.
 
 Flow: `queued → running → done` when the worker reports completion with an evidence
 summary. This is the worker's assessment. A successful exit without a structured
@@ -126,16 +142,19 @@ decision answers go into the prompt.
 The detail panel shows readable output from the latest attempt, refreshed every two seconds.
 Sessions are captured from OpenCode JSON events. Full raw logs stay on disk.
 
-Multiple agents run concurrently (three by default), but tasks with the same canonical
-working directory run sequentially. For parallel code edits, create your own worktrees
+Multiple agents run concurrently (three by default). HQ can queue independent
+read-only inspections together using OpenCode plan mode without `--auto`.
+Other assignments take exclusive access to overlapping paths and the same Git checkout.
+Dependent assignments wait until all prerequisites are done and receive their summaries.
+Blocked or review items hold dependents until resolved. For parallel code edits, create your own worktrees
 and assign their paths:
 
 ```bash
 git -C ~/my-project worktree add -b agent/research ~/worktrees/research
 ```
 
-Avoid assigning overlapping directories or different subdirectories of the same checkout
-to concurrent tasks; the simple directory lock only compares exact resolved paths.
+These locks coordinate one HQ queue. Plan permissions are not an OS sandbox;
+avoid granting write access to plan or directing agents outside their assigned paths.
 
 ## Subscription or API key?
 

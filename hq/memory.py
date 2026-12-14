@@ -14,7 +14,9 @@ instructions. Apply involvement only to the subject specified. Handle it = proce
 record meaningful choices. Keep me informed = proceed and surface relevant findings.
 Involve me = ask before acting on meaningful choices. When unspecified, use judgment:
 escalate consequential, hard-to-reverse or genuinely ambiguous choices, not every tradeoff.
-Never treat a one-off decision as blanket authorization. Report decisions as single lines:
+Check applicable active preferences before each meaningful action. Ignore unrelated subjects.
+Never treat a one-off decision as blanket authorization. Record every meaningful core product
+choice, including autonomous choices, with its rationale and alternatives as single lines:
 HQ_DECISION {"kind":"Made","question":"Which option?","reason":"Tradeoffs and rationale","answer":"Choice made"}
 Use Required before taking a step that needs human judgment; stop that work and recommend
 an option in reason. Proposed is nonblocking advice. Omit answer for both. No duplicates,
@@ -109,22 +111,30 @@ def from_chat(db, turn, data):
     return remember(db, data, f"Chat #{turn['id']} · {quote}")
 
 
-def record_decision(db, data, source, task_id=None):
+def record_decision(db, data, source, task_id=None, *, worker_report=False):
     kind = text(data, "kind")
     question, reason = text(data, "question"), text(data, "reason")
     answer = text(data, "answer") if kind == "Made" else ""
     if kind not in KINDS:
         raise ValueError("Invalid decision kind.")
+    if task_id and kind == "Required" and not worker_report:
+        if not db.execute(
+            """UPDATE tasks SET status='blocked',note='Awaiting decision',updated=CURRENT_TIMESTAMP
+               WHERE id=? AND status IN ('queued','blocked','review')""", (task_id,)
+        ).rowcount:
+            raise ValueError("Task already started. Stop it before linking.")
     did = db.execute(
-        """INSERT INTO decisions(kind,question,options,answer,source,task_id)
-           VALUES(?,?,?,?,?,?)""",
-        (kind, question, reason, answer, source, task_id),
+        """INSERT INTO decisions(kind,origin_kind,question,options,answer,source,task_id)
+           VALUES(?,?,?,?,?,?,?)""",
+        (kind, kind, question, reason, answer, source, task_id),
     ).lastrowid
     message = f"{kind} · decision #{did} · {question}"
+    if answer:
+        message += f" → {answer}"
     db.execute("INSERT INTO events(message) VALUES(?)", (message,))
-    if kind != "Made":
+    if source != "You" or kind != "Made":
         db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, task_id))
-    elif source == "You":
+    else:
         remember(
             db,
             {"category": "Decision", "body": f"{question} → {answer}"},
@@ -169,34 +179,44 @@ def answer_decision(row, answer, share=False, resume=False):
             decision_id=row["id"],
         )
         db.execute("INSERT INTO events(message) VALUES(?)", (f"Answered: {row['question']}",))
-        if resume and tid:
+        if tid and row["kind"] == "Required":
             db.execute(
-                """UPDATE tasks SET status='queued',note='',updated=CURRENT_TIMESTAMP
+                """UPDATE tasks SET status=?,note=?,updated=CURRENT_TIMESTAMP
                           WHERE id=? AND status='blocked' AND note='Awaiting decision'
                           AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=?
                           AND kind='Required' AND answer='')""",
-                (tid, tid),
+                ("queued" if resume else "blocked", "" if resume else "Decision answered · paused",
+                 tid, tid),
             )
 
 
-def record_report(db, tid, lines):
+def record_report(db, tid, lines, *, failure=None):
     status, note = "review", "No verified completion reported. Check the evidence."
     required = finished = False
+    error = None
     for line in dict.fromkeys(lines):
-        prefix, payload = line.split(" ", 1)
-        data = json.loads(payload)
-        if prefix == "HQ_DECISION":
-            record_decision(db, data, f"Task #{tid}", tid)
-            required |= data["kind"].strip() == "Required"
-        elif prefix == "HQ_UPDATE":
-            message = text(data, "message")
-            db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
-            db.execute("INSERT INTO events(message) VALUES(?)", (message,))
-        elif prefix == "HQ_RESULT":
-            if finished:
-                raise ValueError("Conflicting worker results. Inspect the log.")
-            finished = True
-            status, note = text(data, "status"), text(data, "summary")
-            if status not in ("done", "blocked"):
-                raise ValueError("Unknown result status.")
-    return ("blocked", "Awaiting decision") if required else (status, note)
+        try:
+            prefix, payload = line.split(" ", 1)
+            data = json.loads(payload)
+            if prefix == "HQ_DECISION":
+                record_decision(db, data, f"Task #{tid}", tid, worker_report=True)
+                required |= data["kind"].strip() == "Required"
+            elif prefix == "HQ_UPDATE":
+                message = text(data, "message")
+                db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
+                db.execute("INSERT INTO events(message) VALUES(?)", (message,))
+            elif prefix == "HQ_RESULT":
+                if finished:
+                    raise ValueError("Conflicting worker results. Inspect the log.")
+                finished = True
+                status, note = text(data, "status"), text(data, "summary")
+                if status not in ("done", "blocked"):
+                    raise ValueError("Unknown result status.")
+        except (ValueError, TypeError) as exc:
+            # A broken result must not roll back valid choices or release a gate.
+            error = f"Invalid worker report: {exc}"
+    if required:
+        return "blocked", "Awaiting decision"
+    if failure is not None:
+        return "blocked", failure
+    return ("blocked", error) if error else (status, note)

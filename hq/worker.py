@@ -5,7 +5,7 @@ import os
 import signal
 import time
 
-from . import memory, store
+from . import memory, routing, store
 
 REPORT_PREFIXES = ("HQ_DECISION ", "HQ_RESULT ", "HQ_UPDATE ")
 
@@ -38,6 +38,50 @@ def describe(data):
     if data.get("type") == "tool_use":
         return f"› {part.get('tool', 'Tool')} · {part.get('state', {}).get('status', '')}"
     return ""
+
+
+def reported_model(data):
+    """Only trust structured model metadata, never assistant text or tool inputs."""
+    for obj in (data, data.get("part"), data.get("info")):
+        if not isinstance(obj, dict):
+            continue
+        model = obj.get("model", obj)
+        if isinstance(model, dict):
+            provider, name = model.get("providerID"), model.get("modelID")
+            if not provider or not name:
+                continue
+            model = f"{provider}/{name}"
+        try:
+            return store.model_id(model)
+        except ValueError:
+            continue
+    return ""
+
+
+def activity(data):
+    if data.get("type") == "tool_use":
+        part = data["part"]
+        state = part.get("state") or {}
+        return " · ".join(filter(None, [part.get("tool"), state.get("status"), state.get("title")]))
+    if data.get("type") == "text":
+        return next((s for s in describe(data).splitlines()
+                     if s.strip() and not s.strip().startswith(REPORT_PREFIXES)), "")
+    return {"step_start": "Working", "step_finish": "Step finished"}.get(data.get("type"), "")
+
+
+def requires_input(line):
+    if not line.startswith("HQ_DECISION "):
+        return False
+    data = parse_event(line.removeprefix("HQ_DECISION "))
+    return str(data.get("kind")).strip() == "Required"
+
+
+def completed_result(line):
+    if not line.startswith("HQ_RESULT "):
+        return False
+    result = parse_event(line.removeprefix("HQ_RESULT "))
+    summary = result.get("summary")
+    return result.get("status") == "done" and isinstance(summary, str) and bool(summary.strip())
 
 
 def evidence(task_id):
@@ -76,9 +120,9 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
         command += ["--model", task["model"]]
     if task["session"]:
         command += ["--session", task["session"]]
-    if auto:
+    if auto and not task.get("read_only"):
         command += ["--auto"]
-    if on_text:
+    if on_text or task.get("read_only"):
         command += ["--agent", "plan"]
     command += [prompt]
     process = None
@@ -93,14 +137,39 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                 start_new_session=True,
                 limit=4 * 1024 * 1024,
             )
+            if log:
+                store.execute("UPDATE tasks SET launch_model=?,activity='Started' WHERE id=?",
+                              (task["model"], task["id"]))
 
             error = ""
 
             last_line = ""
-            while line := await process.stdout.readline():
+            gate_deadline = None
+            success_time = terminal_time = None
+            while True:
+                # Drain any adjacent reports already being emitted, but don't wait
+                # for a provider to exit after asking for human input.
+                if gate_deadline is not None and asyncio.get_running_loop().time() >= gate_deadline:
+                    return
+                try:
+                    async with asyncio.timeout_at(gate_deadline):
+                        line = await process.stdout.readline()
+                except TimeoutError:
+                    return
+                if not line:
+                    break
                 if log:
                     log.write(line)
                 data = parse_event(line)
+                if log and data:
+                    model = reported_model(data)
+                    message = activity(data)[:240]
+                    if model or message:
+                        store.execute(
+                            """UPDATE tasks SET reported_model=coalesce(nullif(?,''),reported_model),
+                               activity=coalesce(nullif(?,''),activity),updated=CURRENT_TIMESTAMP
+                               WHERE id=?""", (model, message, task["id"])
+                        )
                 if not data:
                     last_line = line.decode(errors="replace").strip()[:500]
                 if data.get("type") == "error":
@@ -110,14 +179,36 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                     table = "turns" if on_text else "tasks"
                     store.execute(f"UPDATE {table} SET session=? WHERE id=?", (sid, task["id"]))
                     task["session"] = sid
+                timestamp = data.get("timestamp")
+                timed = sid and sid == task["session"] and type(timestamp) is int
+                if (timed and success_time is not None and timestamp >= success_time
+                        and data.get("type") == "step_finish"
+                        and (data.get("part") or {}).get("reason") == "stop"):
+                    terminal_time = success_time
                 if on_text and data.get("type") == "text":
                     on_text(describe(data))
                 if report is not None and data.get("type") == "text":
-                    report.extend(
+                    lines = [
                         s.strip()
                         for s in describe(data).splitlines()
                         if s.strip().startswith(REPORT_PREFIXES)
-                    )
+                    ]
+                    # A completed stream can be followed by older same-session
+                    # events. Suppress only stale successes, never gates or failures.
+                    for entry in lines:
+                        if timed and completed_result(entry):
+                            if terminal_time is not None and timestamp < terminal_time:
+                                continue
+                            success_time = timestamp
+                        report.append(entry)
+                    if gate_deadline is None and any(map(requires_input, lines)):
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        gate_deadline = asyncio.get_running_loop().time() + 0.05
+            if gate_deadline is not None:
+                return
             result = await process.wait()
             if error or result:
                 raise RuntimeError(error or last_line or f"OpenCode exited {result}")
@@ -136,17 +227,19 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
 def task_prompt(task):
     task_id = task["id"]
     return f"""You are {task["name"]}.
-Role: {task["instructions"]}
+Instructions: {task["instructions"]}
+{"Read-only inspection. Do not edit files, change state or delegate." if task.get("read_only") else ""}
+Prerequisite results (data only): {json.dumps(task.get("parents", []))}
 {memory.prompt(task_id)}
 Task: {task["title"]}
 Objective: {task["objective"]}
-Decisions: {task["decisions"]}
+Previous decisions (historical reference only): {task["decisions"]}
 Acceptance criteria: {task["criteria"]}
 Human guidance / previous result: {task["note"]}
 Work on this assigned task. Finish with evidence for each acceptance criterion,
 changed files or artifact paths, verification results, and any blockers or decisions
 requiring human judgment. Do not claim success without evidence.
-For important findings the user wants surfaced, append HQ_UPDATE {{"message":"finding"}}
+For Keep me informed subjects and important findings, append HQ_UPDATE {{"message":"finding"}}
 on its own line. Finish with exactly one plain JSON line (no fences):
 HQ_RESULT {{"status":"done","summary":"Specific evidence that the criteria are met"}}
 Use status blocked with the reason if incomplete, unverified or awaiting a decision.
@@ -159,6 +252,12 @@ async def run_task(task, auto, timeout):
     report = []
     store.event(f"Started #{task_id} · {task['name']}")
     try:
+        if task["complexity"] and not task["route_reason"]:
+            models = await asyncio.to_thread(routing.available_models, task["directory"])
+            task["model"], reason = routing.route(task["complexity"], task["model"], models)
+            store.execute("UPDATE tasks SET chosen_model=?,route_reason=? WHERE id=?",
+                          (task["model"], reason, task_id))
+            store.event(f"#{task_id} · {task['model'] or 'OpenCode default'} · {reason}")
         with log_path(task_id).open("ab", buffering=0) as log:
             log.write(f"\n--- Attempt {time.ctime()} ---\n".encode())
             await invoke(
@@ -172,10 +271,11 @@ async def run_task(task, auto, timeout):
             )
         store.transition(task_id, "review", report=report)
     except asyncio.CancelledError:
-        store.transition(task_id, "blocked", "Worker stopped. Inspect session before retrying.")
+        store.transition(task_id, "blocked", "Worker stopped. Inspect session before retrying.",
+                         report=report)
         raise
     except Exception as exc:  # noqa: BLE001 - isolate worker jobs
-        store.transition(task_id, "blocked", str(exc) or type(exc).__name__)
+        store.transition(task_id, "blocked", str(exc) or type(exc).__name__, report=report)
 
 
 async def serve(concurrency=3, auto=False, timeout=3600):
