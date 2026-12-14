@@ -76,7 +76,7 @@ objectives on the next turn. Task runs cannot recursively enqueue work through c
 ## The four views
 
 1. **Chat:** press **b** for decisions awaiting input, blocked work and recent
-   activity. Enter opens the selected item. Press **m** for the persistent inbox
+   activity. Enter opens the selected item. Updates are silent. Press **m** for the persistent inbox
    or run `hq inbox` after disconnecting.
 2. **Work:** see each assignment, state and latest activity or result. Enter opens
    the summary and live log. The summary distinguishes the model sent to the CLI
@@ -124,6 +124,7 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
 | `Ctrl-T` | Choose model in chat, HQ settings or new task form |
 | `b`, `m` | Toggle briefing, open inbox |
+| `Ctrl-C` | Copy selected text, or do nothing when nothing is selected. Use Esc then q to quit. |
 | `Ctrl-Z`, `fg` | Suspend UI, then resume from a job-control shell |
 | `o`, `a`, `n` | Create in current view, worker settings, new task when not searching |
 | `Ctrl-J` / `Ctrl-K`, `Ctrl-S` | Next / previous form field, save |
@@ -177,10 +178,11 @@ cloud queue from your laptop.
 
 ## VPS: same app, persistent service
 
-The worker uses paths on **its own machine**. SSH only carries terminal input/output.
+The worker uses paths on **its own machine**. `hq-cloud` renders locally, using
+one persistent SSH connection to the VPS for state and commands.
 For example, start HQ from `~/projects/game` on the VPS to delegate work there.
 The service's installation directory is not the target repo. Local and VPS installations
-have independent SQLite queues and OpenCode sign-ins. Run `hq` over SSH for the VPS queue.
+have independent SQLite queues and OpenCode sign-ins. Use `hq-cloud` for the VPS queue.
 
 For a laptop-off workflow, push your project to a private Git remote first. On the VPS,
 after setting up the service below, clone the project and create a working branch:
@@ -231,8 +233,9 @@ systemctl --user enable --now hq-update.timer
 Every five minutes the timer checks `origin/main`. It only fast-forwards a clean
 `main`, checks startup in a temporary directory, and defers updates while chat
 or work is running. It refreshes the editable install if `pyproject.toml` changed,
-then restarts the worker if active. Reopen an existing `hq-cloud` UI to see UI
-updates. This only updates the HQ checkout, not your working repositories.
+then restarts the worker if active. The local UI uses the laptop checkout; pull
+updates there and reopen `hq-cloud` to refresh both ends of the connection.
+This only updates the HQ checkout, not your working repositories.
 
 ```bash
 systemctl --user start hq-update.service       # check now
@@ -240,10 +243,22 @@ journalctl --user -u hq-update.service -n 30  # inspect last updates
 systemctl --user disable --now hq-update.timer
 ```
 
-For a one-command SSH launcher, copy `deploy/hq-cloud` into `~/.local/bin/` on your
-laptop, make it executable and set `HQ_HOST` to the SSH destination. Create
-`~/projects/workspace` on the VPS. Run `hq-cloud` to open HQ there, `hq-cloud login`
-for OpenCode provider setup, or `hq-cloud inbox` to see updates.
+### Local interface with VPS workers
+
+Install HQ on both machines. Put the local `hq` executable on PATH, copy
+`deploy/hq-cloud` into `~/.local/bin/` and set `HQ_HOST` to your SSH destination.
+Create `~/projects/workspace` on the VPS and configure noninteractive SSH access.
+Run `hq-cloud` (or `hq cloud user@host`) from the laptop. The VPS must have
+`hq.service` running to process the queue.
+
+Typing, scrolling, navigation and cached reads run locally. SSH carries changes
+and responses, not keystrokes. The local read cache lives only in memory; the
+VPS owns database writes, model discovery, logs and execution. If disconnected,
+the interface keeps showing cached data and retries the connection. Writes with
+uncertain delivery are never replayed automatically. Check before resending.
+
+Use `hq-cloud login` for OpenCode setup, `hq-cloud inbox` to see updates, or
+`hq-cloud ssh` for the original remote terminal UI.
 
 ```bash
 ssh -t your-vps 'cd ~/projects/game && ~/bottleneck-hq/.venv/bin/hq'
@@ -252,7 +267,7 @@ journalctl --user -u hq -f
 systemctl --user stop hq
 ```
 
-No public HTTP port is needed. SSH is your remote UI. Local Linux with systemd can
+No public HTTP port is needed. Local Linux with systemd can
 use the same service; WSL requires systemd enabled for this option.
 
 ## Operations and small architecture

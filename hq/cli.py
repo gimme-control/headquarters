@@ -71,6 +71,8 @@ def main():
     parser = argparse.ArgumentParser(description="Headquarters — thin OpenCode orchestration")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("ui")
+    cloud = sub.add_parser("cloud", help="Render HQ locally with a remote SSH backend")
+    cloud.add_argument("host", help="SSH destination, e.g. user@server")
     sub.add_parser("init")
     sub.add_parser("doctor")
     sub.add_parser("inbox", help="Show recent notifications")
@@ -85,6 +87,26 @@ def main():
             help="Pass OpenCode --auto to approve non-denied tool permissions",
         )
     args = parser.parse_args()
+    if args.command == "cloud":
+        from .cloud import Cloud
+        from .ui import HQ
+
+        async def run_cloud():
+            backend = Cloud(args.host)
+            try:
+                await backend.request()
+                await HQ(cloud=backend).run_async()
+            finally:
+                await backend.disconnect()
+                backend.db.close()
+
+        try:
+            asyncio.run(run_cloud())
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"HQ cloud: {exc}") from exc
+        except KeyboardInterrupt:
+            return
+        return
     if args.command == "stop":
         stop_worker()
         return

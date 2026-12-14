@@ -30,9 +30,9 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import chat, memory, store
-from .routing import available_models, complexity
+from . import bridge, memory, store
 from .cli import ensure_worker
+from .routing import available_models
 from .worker import evidence, log_path
 
 PRIORITY = {1: "Critical", 2: "High", 3: "Normal"}
@@ -150,8 +150,8 @@ class Inbox(ModalScreen):
 
     def on_mount(self):
         table = self.query_one(DataTable)
-        table.add_column("Updates", width=min(66, self.size.width - 12))
-        self.items = store.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 100")
+        table.add_column("Updates", width=max(20, int(self.app.size.width * .9) - 7))
+        self.items = self.app.rows("SELECT * FROM notices ORDER BY id DESC LIMIT 100")
         for row in self.items:
             table.add_row(Text(f"{row['created'][5:16]}  {row['message']}"))
         if not self.items:
@@ -196,7 +196,14 @@ class ModelPicker(ModalScreen):
         self.run_worker(self.load_models())
 
     async def load_models(self):
-        self.models = await asyncio.to_thread(available_models, self.directory)
+        if self.app.cloud:
+            try:
+                self.models = await self.app.cloud.request("models", directory=str(self.directory))
+            except (OSError, ValueError) as exc:
+                self.query_one("#model-help", Static).update(Text(str(exc)))
+                return
+        else:
+            self.models = await asyncio.to_thread(available_models, Path(self.directory).expanduser())
         self.filter_models(self.query_one(Input).value)
         self.query_one("#model-help", Static).update(
             "↑ ↓ select   Enter apply   Esc cancel"
@@ -246,8 +253,8 @@ class Prompt(TextArea):
         ("escape", "leave", "Back"),
     ]
 
-    def action_submit(self):
-        self.app.submit_prompt()
+    async def action_submit(self):
+        await self.app.submit_prompt()
 
     def action_newline(self):
         self.replace("\n", *sorted(self.selection), maintain_selection_offset=False)
@@ -281,7 +288,7 @@ class Form(ModalScreen):
         field = self.query_one("#model", Input)
         task = bool(self.query("#directory"))
         directory = (
-            Path(self.query_one("#directory", Input).value).expanduser() if task else Path.cwd()
+            self.query_one("#directory", Input).value if task else self.app.directory
         )
 
         def apply(model):
@@ -325,14 +332,14 @@ class Form(ModalScreen):
                 yield Button("Save  ^S", id="save", variant="primary")
                 yield Button("Cancel  Esc", id="cancel")
 
-    def on_button_pressed(self, event):
+    async def on_button_pressed(self, event):
         event.stop()
         if event.button.id == "save":
-            self.action_save()
+            await self.action_save()
         else:
             self.dismiss()
 
-    def action_save(self):
+    async def action_save(self):
         values = {}
         for key, _, _, kind in self.fields:
             if kind is None:
@@ -341,7 +348,7 @@ class Form(ModalScreen):
             value = widget.text if isinstance(widget, TextArea) else widget.value
             values[key] = value.strip() if isinstance(value, str) else value
         try:
-            self.save(values)
+            await self.save(values)
         except (ValueError, sqlite3.Error, OSError) as exc:
             self.query_one("#error", Static).update(str(exc))
             return
@@ -401,14 +408,14 @@ class Detail(ModalScreen):
         self.set_interval(2, self.reload_task)
 
     def reload_task(self):
-        t = store.rows(
+        t = self.app.rows(
             """SELECT t.*,a.name,a.model FROM tasks t
                JOIN agents a ON a.id=t.agent_id WHERE t.id=?""",
             (self.tid,),
         )[0]
         self.record = t
         state = t["status"]
-        pending = store.rows("""SELECT id,question FROM decisions WHERE task_id=?
+        pending = self.app.rows("""SELECT id,question FROM decisions WHERE task_id=?
                                 AND kind='Required' AND answer='' ORDER BY id""", (self.tid,))
         self.pending = pending[0] if pending else None
         agent = t["assigned"] or (f"Agent #{self.tid}" if t["complexity"] else t["name"])
@@ -421,7 +428,7 @@ class Detail(ModalScreen):
         elif t["activity"]:
             summary.append(f"Activity · {t['activity']}\n", "#67d9be")
         summary.append(t["title"] + "\n", "bold #eeeeee")
-        parents = store.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
+        parents = self.app.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
                                 WHERE d.task_id=? ORDER BY p.id""", (self.tid,))
         mode = "read only" if t["read_only"] else "exclusive"
         reason = t["route_reason"] or ("explicit request" if t["chosen_model"] else "auto at dispatch")
@@ -433,12 +440,14 @@ class Detail(ModalScreen):
         summary.append(f"{t['directory']} · {t['updated']} UTC\n", "#999999")
         if parents:
             summary.append("Depends on: " + ", ".join(f"#{p['id']} {p['status']}" for p in parents) + "\n")
-        summary.append(f"Session: {t['session'] or '—'}\nLog: {log_path(self.tid)}\n", "#999999")
+        cloud = self.app.cloud
+        path = f"{cloud.home}/logs/task-{self.tid}.log" if cloud else log_path(self.tid)
+        summary.append(f"Session: {t['session'] or '—'}\nLog: {path}\n", "#999999")
         summary.append("Criteria · " + t["criteria"], "#dddddd")
         self.query_one("#summary", Static).update(summary)
-        self.query_one("#summary").tooltip = str(log_path(self.tid))
+        self.query_one("#summary").tooltip = str(path)
         area = self.query_one("#log", VerticalScroll)
-        output = evidence(self.tid)
+        output = cloud.logs.get(self.tid, "Loading output…") if cloud else evidence(self.tid)
         if output == "Waiting for output…" and state not in ("running", "queued", "stopping"):
             output = "No additional output."
         if self.output != output:
@@ -457,7 +466,7 @@ class Detail(ModalScreen):
             "queued",
         )
 
-    def on_button_pressed(self, event):
+    async def on_button_pressed(self, event):
         event.stop()
         action = event.button.id
         t = self.record
@@ -474,16 +483,23 @@ class Detail(ModalScreen):
                     if action == "editor"
                     else [os.environ.get("HQ_OPENCODE", "opencode"), "--session", t["session"]]
                 )
+                cloud = self.app.cloud
+                if cloud:
+                    cmd = cloud.interactive(t, action == "editor")
                 with self.app.suspend():
-                    subprocess.run(cmd, cwd=t["directory"], check=True)
+                    process = await asyncio.create_subprocess_exec(
+                        *cmd, cwd=None if cloud else t["directory"]
+                    )
+                    if code := await process.wait():
+                        raise subprocess.CalledProcessError(code, cmd)
                 return
             if action == "accept":
-                store.transition(self.tid, "done", "Evidence accepted.")
+                await self.app.write("transition", id=self.tid, status="done", note="Evidence accepted.")
             elif action == "stop":
-                store.transition(self.tid, "stop", "Paused by operator.")
+                await self.app.write("transition", id=self.tid, status="stop", note="Paused by operator.")
             self.dismiss()
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
-            self.notify(str(exc), severity="error")
+            self.query_one("#summary", Static).update(Text(str(exc), "#ff8585"))
 
 
 class HQ(App):
@@ -494,10 +510,46 @@ class HQ(App):
         ("ctrl+t", "model", "Choose model"),
         ("a", "settings", "HQ settings"),
         ("q", "quit", "Quit"),
+        Binding("ctrl+c", "safe_copy", "Copy", priority=True),
         Binding("ctrl+z", "suspend_process", "Suspend", priority=True),
     ]
     previous = ""
     search = ""
+
+    def __init__(self, *, cloud=None):
+        super().__init__()
+        self.cloud = cloud
+        self.rows = cloud.rows if cloud else store.rows
+        self.directory = cloud.directory if cloud else os.getcwd()
+        self.feedback = ""
+
+    def action_safe_copy(self):
+        if isinstance(self.focused, (Input, TextArea)) and self.focused.selected_text:
+            self.focused.action_copy()
+
+    async def write(self, action, **data):
+        if self.cloud:
+            return await self.cloud.request(action, **data)
+        return bridge.perform(action, data)
+
+    async def sync_cloud(self):
+        while self.is_running:
+            tid = self.screen.tid if isinstance(self.screen, Detail) else None
+            try:
+                await self.cloud.request(tid=tid)
+            except (OSError, ValueError):
+                self.action_refresh_data()
+                await asyncio.sleep(3)
+                continue
+            if isinstance(self.screen, Detail) and self.screen.tid == tid:
+                self.screen.reload_task()
+            else:
+                self.action_refresh_data()
+            await asyncio.sleep(0.7)
+
+    def status_message(self, message):
+        self.feedback = message
+        self.query_one("#directory-label", Static).update(Text(message, "#e5ae74"))
 
     def compose(self):
         with TabbedContent():
@@ -551,16 +603,17 @@ class HQ(App):
         self.thread = None
         self.briefing = False
         self.archived = False
-        self.last_notice = int(
-            (store.rows("SELECT value FROM meta WHERE key='seen'") or [{"value": 0}])[0]["value"]
-        )
         self.board = self.screen
         self.action_refresh_data()
         self.focus_page("briefing")
-        self.set_interval(2, lambda: self.is_running and self.action_refresh_data())
-        self.set_interval(0.5, lambda: self.is_running and self.refresh_chat())
+        if self.cloud:
+            self.run_worker(self.sync_cloud(), name="VPS sync")
+        else:
+            self.set_interval(2, lambda: self.is_running and self.action_refresh_data())
+            self.set_interval(0.5, lambda: self.is_running and self.refresh_chat())
 
-    def on_key(self, event):
+    async def on_key(self, event):
+        self.feedback = ""
         if self.screen is not self.board or isinstance(self.focused, (Input, TextArea)):
             return
         key = event.key
@@ -605,11 +658,9 @@ class HQ(App):
             key_id = int(table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value)
             row = self.context_rows[key_id]
             try:
-                with store.connect() as db:
-                    db.execute("BEGIN IMMEDIATE")
-                    memory.remember(db, dict(row, archived=not row["archived"]), "You")
-            except ValueError as exc:
-                self.notify(str(exc), severity="error")
+                await self.write("context", **dict(row, archived=not row["archived"]))
+            except (OSError, ValueError) as exc:
+                self.status_message(str(exc))
             self.action_refresh_data()
             self.focus_page(page)
         elif key == "slash":
@@ -646,7 +697,7 @@ class HQ(App):
                 table.focus()
                 table.move_cursor(row=index, animate=False)
                 return
-        self.notify("No matches", timeout=2)
+        self.status_message("No matches")
 
     def on_tabbed_content_tab_activated(self, event):
         self.clear_search()
@@ -678,34 +729,41 @@ class HQ(App):
             return
         agent = self.roles[self.role_id]
 
-        def apply(model):
+        async def apply(model):
             if model is not None:
-                store.execute("UPDATE agents SET model=? WHERE id=?", (model, agent["id"]))
+                try:
+                    await self.write("settings", model=model, id=agent["id"])
+                except (OSError, ValueError) as exc:
+                    self.status_message(str(exc))
                 self.action_refresh_data()
 
         self.push_screen(
             ModelPicker(
                 "HQ · Chat model",
                 agent["model"],
-                os.getcwd(),
+                self.directory,
             ),
             apply,
         )
 
-    def submit_prompt(self):
+    async def submit_prompt(self):
         prompt = self.query_one("#prompt", Prompt)
         question = prompt.text.strip()
         if not question:
             return
-        chat.send(self.role_id, os.getcwd(), question)
+        try:
+            await self.write("chat", agent=self.role_id, question=question)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.status_message(str(exc))
+            return
         prompt.load_text("")
         self.briefing = False
         self.refresh_chat()
-        try:
-            if ensure_worker():
-                self.notify("Started worker for chat and queued tasks.")
-        except OSError as exc:
-            self.notify(f"Message queued. Start worker: {exc}", severity="error")
+        if not self.cloud:
+            try:
+                ensure_worker()
+            except OSError as exc:
+                self.status_message(f"Message queued. Start worker: {exc}")
 
     def open_notice(self, tid):
         if tid:
@@ -714,10 +772,10 @@ class HQ(App):
     def refresh_chat(self):
         if self.screen is not self.board or not self.board.query("#transcript"):
             return
-        turns = store.rows(
+        turns = self.rows(
             """SELECT question,answer,status FROM turns WHERE directory=? AND agent_id=?
                               ORDER BY id DESC LIMIT 100""",
-            (os.getcwd(), self.role_id),
+            (self.directory, self.role_id),
         )
         area = self.query_one("#conversation", VerticalScroll)
         visible = bool(turns) and not self.briefing
@@ -750,24 +808,9 @@ class HQ(App):
             if follow:
                 self.call_after_refresh(area.scroll_end, animate=False)
 
-    def notify_updates(self):
-        updates = store.rows("SELECT * FROM notices WHERE id>? ORDER BY id", (self.last_notice,))
-        if not updates:
-            return
-        self.last_notice = updates[-1]["id"]
-        store.execute("INSERT OR REPLACE INTO meta VALUES ('seen',?)", (str(self.last_notice),))
-        message = (
-            updates[-1]["message"]
-            if len(updates) == 1
-            else f"{len(updates)} updates · {updates[-1]['message']}"
-        )
-        self.notify(message, title="Headquarters  ·  m inbox")
-        if any(row["task_id"] for row in updates):
-            self.bell()
-
     def fill(self, page, headers, rows, empty):
         table = self.query_one("#" + PAGES[page][1], DataTable)
-        width = max(48, min(self.size.width - 6, 104) - 2 - 2 * len(headers))
+        width = max(36, self.size.width - 8 - 2 * len(headers))
         if self.cache.get(page) == (width, rows):
             return
         self.cache[page] = width, rows
@@ -805,18 +848,22 @@ class HQ(App):
     def action_refresh_data(self):
         if self.screen is not self.board or not self.board.query("#stats"):
             return
-        tasks = store.rows("""SELECT t.*,a.name,a.model,
+        tasks = self.rows("""SELECT t.*,a.name,a.model,
                            (SELECT group_concat(d.parent) FROM dependencies d JOIN tasks p ON p.id=d.parent
                             WHERE d.task_id=t.id AND p.status!='done') AS waiting
                            FROM tasks t JOIN agents a ON a.id=t.agent_id
                            ORDER BY t.status='done',t.priority,t.id""")
-        decisions = store.rows("""SELECT * FROM decisions
+        decisions = self.rows("""SELECT * FROM decisions
             ORDER BY answer!='',kind='Proposed',id DESC""")
         counts = Counter(t["status"] for t in tasks)
         pending = sum(not d["answer"] for d in decisions)
-        heartbeat = store.rows("SELECT value FROM meta WHERE key='heartbeat'")
+        heartbeat = self.rows("SELECT value FROM meta WHERE key='heartbeat'")
         online = heartbeat and time.time() - float(heartbeat[0]["value"]) < 8
         worker = "[#9acb91]●[/] online" if online else "[#d8af81]○[/] offline  ·  hq start"
+        if self.cloud:
+            worker = ("[#9acb91]●[/] cloud" if online else "[#d8af81]○[/] cloud · worker offline")
+            if not self.cloud.connected:
+                worker = "[#d8af81]○[/] reconnecting · cached"
         summary = "   ".join(
             f"{n} {label}"
             for n, label in [
@@ -830,9 +877,10 @@ class HQ(App):
         )
         status = Text.from_markup(f"{summary}   {worker}")
         self.query_one("#stats", Static).update(status)
-        folder = str(Path.cwd()).replace(str(Path.home()), "~", 1)
+        folder = self.directory if self.cloud else self.directory.replace(str(Path.home()), "~", 1)
         room = self.size.width - status.cell_len - 25
         self.query_one("#directory-label", Static).update(
+            Text(self.feedback, "#e5ae74") if self.feedback else
             "" if room < 5 else folder if len(folder) <= room else "…" + folder[1 - room :]
         )
         self.query_one("#hints", Static).update(
@@ -872,12 +920,12 @@ class HQ(App):
             ],
             "No decisions yet.  Add a question and compare options.",
         )
-        agents = store.rows("SELECT * FROM agents ORDER BY id LIMIT 1")
+        agents = self.rows("SELECT * FROM agents ORDER BY id LIMIT 1")
         self.roles = {a["id"]: a for a in agents}
         if self.role_id not in self.roles:
             self.role_id = agents[0]["id"]
         self.show_role()
-        entries = store.rows(
+        entries = self.rows(
             """SELECT c.*,o.metric,o.progress FROM context c
                                 LEFT JOIN objectives o ON o.id=c.objective_id
                                 WHERE archived=? ORDER BY category,c.id DESC""",
@@ -910,40 +958,29 @@ class HQ(App):
         self.query_one("#recent", Static).update(
             f"Recent activity   [#999999]{counts['done']} completed · {len(decisions) - pending} decisions made · {counts['running']} running[/]"
         )
-        events = store.rows("SELECT * FROM events ORDER BY id DESC LIMIT 4")
+        events = self.rows("SELECT * FROM events ORDER BY id DESC LIMIT 4")
         self.query_one("#feed", Static).update(
             "\n".join(f"{e['created'][5:16]}   {e['message']}" for e in events)
         )
         self.refresh_chat()
-        self.notify_updates()
 
     def form(self, title, fields, save):
         self.push_screen(Form(title, fields, save), lambda _: self.action_refresh_data())
 
     def action_new_task(self):
 
-        def save(v):
-            if not v["title"] or not v["criteria"]:
-                raise ValueError("Add a task and describe what counts as success.")
-            directory = Path(v["directory"]).expanduser().resolve()
-            if not v["directory"] or not directory.is_dir():
-                raise ValueError("Choose an existing directory.")
-            store.execute(
-                """INSERT INTO tasks(title,agent_id,directory,criteria,priority,objective_id,chosen_model,complexity)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (v["title"], self.role_id, str(directory), v["criteria"], v["priority"],
-                 v["objective"] or None, store.model_id(v["model"]),
-                 complexity(v["title"] + " " + v["criteria"])),
-            )
-            store.event("Queued: " + v["title"])
+        async def save(v):
+            await self.write("task", agent=self.role_id, **v)
 
-        goals = [(o["body"], o["objective_id"]) for o in memory.active() if o["objective_id"]]
+        goals = [(o["body"], o["objective_id"]) for o in self.rows(
+            "SELECT body,objective_id FROM context WHERE archived=0 AND objective_id IS NOT NULL"
+        )]
         self.form(
             "Assign task",
             [
                 ("title", "Task", "", False),
                 ("criteria", "Success criteria / evidence", "", True),
-                ("directory", "Working directory", os.getcwd(), False),
+                ("directory", "Working directory", self.directory, False),
                 ("priority", "Priority", 2, [(v, k) for k, v in PRIORITY.items()]),
                 ("objective", "Objective", 0, [("None", 0)] + goals),
                 (
@@ -959,11 +996,8 @@ class HQ(App):
     def action_settings(self):
         row = self.roles[self.role_id]
 
-        def save(v):
-            if not v["instructions"]:
-                raise ValueError("Instructions are required.")
-            store.execute("UPDATE agents SET instructions=?,model=? WHERE id=?",
-                          (v["instructions"], store.model_id(v["model"]), row["id"]))
+        async def save(v):
+            await self.write("settings", id=row["id"], **v)
 
         self.form(
             "HQ settings",
@@ -977,10 +1011,8 @@ class HQ(App):
     def edit_context(self, row=None):
         row = row or {}
 
-        def save(v):
-            with store.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                memory.remember(db, dict(v, id=row.get("id"), version=row.get("version")), "You")
+        async def save(v):
+            await self.write("context", id=row.get("id"), version=row.get("version"), **v)
             self.archived = bool(v.get("archived"))
 
         fields = [
@@ -999,7 +1031,7 @@ class HQ(App):
             ),
         ]
         if not row or row["objective_id"]:
-            goal = store.rows("SELECT * FROM objectives WHERE id=?", (row.get("objective_id"),))
+            goal = self.rows("SELECT * FROM objectives WHERE id=?", (row.get("objective_id"),))
             goal = goal[0] if goal else {}
             fields.extend(
                 [
@@ -1011,7 +1043,7 @@ class HQ(App):
             fields.append(
                 ("archived", "Visibility", row["archived"], [("Active", 0), ("Archived", 1)])
             )
-            revisions = store.rows(
+            revisions = self.rows(
                 "SELECT * FROM revisions WHERE entry=? ORDER BY id DESC", (row["id"],)
             )
             history = "\n\n".join(
@@ -1024,9 +1056,9 @@ class HQ(App):
     def decision(self, row=None):
         if row:
 
-            def answer(v):
+            async def answer(v):
                 if v["answer"] != row["answer"] or not row["answer"]:
-                    memory.answer_decision(row, v["answer"], v.get("share"), v.get("resume"))
+                    await self.write("answer", id=row["id"], previous=row["answer"], **v)
 
             fields = [
                 (
@@ -1062,16 +1094,14 @@ class HQ(App):
             self.form(f"{kind} · #{row['id']} · {row['source']}{link}", fields, answer)
             return
 
-        def save(v):
+        async def save(v):
             if not v["question"] or not v["options"]:
                 raise ValueError("Question and options are required.")
-            store.request_decision(
-                v["question"], v["options"], v["task"] or None, v["kind"], v["answer"]
-            )
+            await self.write("decision", **v)
 
         choices = [
             (t["title"], t["id"])
-            for t in store.rows("SELECT * FROM tasks WHERE status IN ('queued','blocked','review')")
+            for t in self.rows("SELECT * FROM tasks WHERE status IN ('queued','blocked','review')")
         ]
         self.form(
             "New decision",
@@ -1091,17 +1121,17 @@ class HQ(App):
             return
         key = int(table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value)
         if page == "briefing" and key < 0:
-            self.decision(store.rows("SELECT * FROM decisions WHERE id=?", (-key,))[0])
+            self.decision(self.rows("SELECT * FROM decisions WHERE id=?", (-key,))[0])
         elif page in ("briefing", "tasks"):
             self.push_screen(Detail(key), self.after_detail)
         else:
-            row = store.rows(f"SELECT * FROM {page} WHERE id=?", (key,))[0]
+            row = self.rows(f"SELECT * FROM {page} WHERE id=?", (key,))[0]
             self.forms[page](row)
 
     def after_detail(self, tid):
         self.action_refresh_data()
         if tid and tid < 0:
-            self.decision(store.rows("SELECT * FROM decisions WHERE id=?", (-tid,))[0])
+            self.decision(self.rows("SELECT * FROM decisions WHERE id=?", (-tid,))[0])
         elif tid:
             self.form(
                 "Retry task",
@@ -1114,7 +1144,7 @@ class HQ(App):
                         [("Only this task", 0), ("Standing instruction", 1)],
                     ),
                 ],
-                lambda v: store.transition(tid, "queued", v["guidance"], share=v["share"]),
+                lambda v: self.write("transition", id=tid, status="queued", note=v["guidance"], share=v["share"]),
             )
 
     @property
