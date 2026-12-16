@@ -83,7 +83,7 @@ def discussion(turns):
         return content, None
     for index in range(len(turns) - 1, -1, -1):
         turn = turns[index]
-        label = Text("\n" + learning.LESSONS[turn["mode"]][0], "bold #e5ae74")
+        label = Text("\n" + learning.LESSONS[turn["mode"]][0], "bold #d9825b")
         if turn["status"] in ("sent", "failed"):
             label.append("  " + meta(turn), "#6f6f6f")
         content.append(label)

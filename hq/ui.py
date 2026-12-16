@@ -69,10 +69,17 @@ LOGO = """
 [#eeeeee]                            ▀[/#eeeeee]""".strip()
 
 
-USER_BG = "on #1d1d1d"
-USER_BAR = "#bb9065"
-HQ_BULLET = "#e5ae74"
-DIM = "#6f6f6f"
+# Palette: the terminal's own background shows through; colour is used sparingly.
+ACCENT = "#d9825b"     # warm orange: HQ marker, headings, active tab, focus
+USER_BG = "on #2d2d2d"  # subtle grey highlight behind the user's messages
+TEXT = "#e8e8e8"
+DIM = "#999999"        # meta lines, receipts, hints
+ERROR = "#ff8585"
+# Reply marker. U+25CF is not an emoji and has no emoji presentation, so terminals
+# draw it from the text font in exactly one cell (U+23FA could fall back to a
+# double-width emoji glyph and overlap the reply).
+HQ_MARK = "\u25cf"
+GUTTER = 2  # marker plus one space; user and HQ text start in the same column
 RECEIPT_PREFIXES = ("↳", "✗", "HQ_")
 
 
@@ -117,18 +124,16 @@ def marked(marker, content, style=None):
 
 
 def user_block(question):
-    marker = Text()
-    marker.append("▌", USER_BAR)
-    marker.append("> ", "bold #eeeeee")
-    return marked(marker, Text(question.rstrip("\n"), "#f0f0f0"), style=USER_BG)
+    marker = Text(">".ljust(GUTTER), "bold " + DIM)
+    return marked(marker, Text(question.rstrip("\n"), TEXT), style=USER_BG)
 
 
 def hq_block(turn, waiting=None):
     failed = turn["status"] == "failed"
-    marker = Text("⏺ ", "#ff8585" if failed else HQ_BULLET)
+    marker = Text(HQ_MARK.ljust(GUTTER), ERROR if failed else ACCENT)
     parts = []
     if failed:
-        parts.append(Text(turn["answer"] or "", "#ff8585"))
+        parts.append(Text(turn["answer"] or "", ERROR))
     elif turn["answer"]:
         body, receipts = split_receipts(turn["answer"])
         if body:
@@ -231,7 +236,7 @@ def shortcut_sheet():
     width = max(len(key) for _, rows in SHORTCUTS for key, _ in rows) + 3
     lines = []
     for section, rows in SHORTCUTS:
-        lines.append(Text(section, "bold #e5ae74"))
+        lines.append(Text(section, "bold " + ACCENT))
         for key, action in rows:
             lines.append(Text(f"  {key:<{width}}", "#dddddd") + Text(action, "#a5a5a5"))
         lines.append(Text(""))
@@ -719,7 +724,7 @@ class Detail(ModalScreen):
 
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-PULSE = ("#8a6f50", "#b08b62", "#e5ae74", "#b08b62")
+PULSE = ("#8c5a43", "#b36e4f", ACCENT, "#b36e4f")
 
 
 class HQ(App):
@@ -737,7 +742,9 @@ class HQ(App):
     search = ""
 
     def __init__(self, *, cloud=None):
-        super().__init__()
+        # ansi_color keeps ANSI colours as-is, so `ansi_default` in ui.tcss is sent
+        # as the terminal's own background instead of a hardcoded fill.
+        super().__init__(ansi_color=True)
         self.cloud = cloud
         self.rows = cloud.rows if cloud else store.rows
         self.directory = cloud.directory if cloud else os.getcwd()
@@ -771,7 +778,7 @@ class HQ(App):
     def status_message(self, message):
         self.feedback = message
         self.query_one("#stats").display = False
-        self.query_one("#directory-label", Static).update(Text(message, "#e5ae74"))
+        self.query_one("#directory-label", Static).update(Text(message, ACCENT))
 
     def start_chat_worker(self, error=None):
         if not self.cloud:
@@ -1268,7 +1275,7 @@ class HQ(App):
         folder = self.directory if self.cloud else self.directory.replace(str(Path.home()), "~", 1)
         room = self.size.width - status.cell_len - 25
         self.query_one("#directory-label", Static).update(
-            Text(self.feedback, "#e5ae74") if self.feedback else
+            Text(self.feedback, ACCENT) if self.feedback else
             "" if room < 5 else folder if len(folder) <= room else "…" + folder[1 - room :]
         )
         self.query_one("#hints", Static).update(
@@ -1742,7 +1749,7 @@ class HQ(App):
         )
         info = "discussion only" if connected else "reconnecting · cached"
         self.query_one("#thread-title", Static).update(Text(
-            f"LEARN · {study.title(decision, task, self.topic_finding)} · {info}", "bold #e5ae74"
+            f"LEARN · {study.title(decision, task, self.topic_finding)} · {info}", "bold " + ACCENT
         ))
         earlier, latest = study.discussion(turns)
         self.query_one("#transcript", Static).update(Group(*study.card(decision, task, findings), *earlier))

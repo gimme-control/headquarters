@@ -1,14 +1,17 @@
 import io
 import os
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from rich.cells import cell_len
 from rich.console import Console
+from textual import events
 
 from hq import chat, store
-from hq.ui import DIM, HQ, USER_BAR, USER_BG, conversation, split_receipts
+from hq.ui import ACCENT, DIM, GUTTER, HQ, HQ_MARK, TEXT, USER_BG, conversation, split_receipts
 
 ANSWER = (
     "# Plan\n\n- one\n- two\n\n```py\nprint(1)\n```\n\n"
@@ -30,6 +33,19 @@ def render(turns, width=80):
     return console.export_text(clear=False), console.export_text(styles=True)
 
 
+def rgb(colour):
+    return tuple(int(colour[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def contrast(fg, bg):
+    def luminance(colour):
+        c = [v / 255 for v in rgb(colour)]
+        c = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    hi, lo = sorted((luminance(fg), luminance(bg)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
 def visible(app):
     return "\n".join(line.text for line in app.screen._compositor.render_strips())
 
@@ -47,24 +63,53 @@ class ChatStyle(unittest.IsolatedAsyncioTestCase):
         plain, styled = render([turn()])
         lines = plain.splitlines()
         user = next(line for line in lines if "What next?" in line)
-        self.assertTrue(user.startswith("▌> "))
-        self.assertTrue(any(line.startswith("⏺ ") for line in lines))
-        self.assertNotIn("⏺", user)
-        # The user line carries the background and bar colour; HQ lines do not.
-        bg = USER_BG.removeprefix("on ")
-        r, g, b = (int(bg[i:i + 2], 16) for i in (1, 3, 5))
+        self.assertTrue(user.startswith("> "))
+        self.assertTrue(any(line.startswith(HQ_MARK + " ") for line in lines))
+        self.assertNotIn(HQ_MARK, user)
+        # The user line carries the grey highlight; HQ lines do not.
+        r, g, b = rgb(USER_BG.removeprefix("on "))
         self.assertIn(f"48;2;{r};{g};{b}", styled)
-        hq_line = next(l for l in styled.splitlines() if "⏺" in l)
+        hq_line = next(l for l in styled.splitlines() if HQ_MARK in l)
         self.assertNotIn(f"48;2;{r};{g};{b}", hq_line)
-        self.assertTrue(USER_BAR.startswith("#"))
+        self.assertIn("38;2;{};{};{}".format(*rgb(ACCENT)), hq_line)
+
+    def test_reply_marker_is_single_width(self):
+        # U+23FA (the old marker) is an emoji that some terminals draw two cells
+        # wide while Textual reserves one, so the glyph overlapped the reply.
+        self.assertNotEqual(HQ_MARK, "\u23fa")
+        self.assertEqual(len(HQ_MARK), 1)
+        self.assertEqual(cell_len(HQ_MARK), 1)
+        self.assertNotIn(unicodedata.east_asian_width(HQ_MARK), ("W", "F"))
+        self.assertNotIn("EMOJI", unicodedata.name(HQ_MARK))
+        self.assertFalse(0x2300 <= ord(HQ_MARK) <= 0x23FF or ord(HQ_MARK) >= 0x1F000)
+
+    def test_gutter_aligns_user_and_hq_text(self):
+        for width in (60, 76, 136):
+            plain, _ = render([turn(answer="Short reply\nsecond line")], width)
+            lines = [l for l in plain.splitlines() if l.strip()]
+            user = next(l for l in lines if "What next?" in l)
+            hq = next(l for l in lines if l.startswith(HQ_MARK))
+            self.assertEqual(user.index("What next?"), GUTTER)
+            self.assertEqual(hq.index("Short reply"), GUTTER)
+            self.assertEqual(hq[1:GUTTER], " " * (GUTTER - 1))
+            # Continuation lines never reach into the marker gutter.
+            for line in lines:
+                if line not in (user, hq):
+                    self.assertEqual(line[:GUTTER], " " * GUTTER, line)
+
+    def test_palette_contrast_on_dark_terminals(self):
+        user_bg = USER_BG.removeprefix("on ")
+        for bg in ("#000000", "#1e1e1e", user_bg):
+            self.assertGreaterEqual(contrast(TEXT, bg), 7, bg)
+            self.assertGreaterEqual(contrast(DIM, bg), 4.5, bg)
+            self.assertGreaterEqual(contrast(ACCENT, bg), 4.5, bg)
 
     def test_receipts_and_meta_dimmed_and_split(self):
         body, receipts = split_receipts(ANSWER)
         self.assertEqual(len(receipts), 2)
         self.assertNotIn("↳", body)
         _, styled = render([turn()])
-        dim = DIM.removeprefix("#")
-        r, g, b = (int(dim[i:i + 2], 16) for i in (0, 2, 4))
+        r, g, b = rgb(DIM)
         for marker in ("↳ #3", "Rejected context", "m · 10:00"):
             line = next(l for l in styled.splitlines() if marker in l)
             self.assertIn(f"38;2;{r};{g};{b}", line, marker)
@@ -94,6 +139,69 @@ class ChatStyle(unittest.IsolatedAsyncioTestCase):
                 app.refresh_chat()
                 await pilot.pause()
                 text = visible(app)
-                self.assertIn("▌> hello there", text, size)
-                self.assertIn("⏺ hi back", text, size)
+                self.assertIn("> hello there", text, size)
+                self.assertIn(HQ_MARK + " hi back", text, size)
                 self.assertIn("↳ #1", text, size)
+
+    async def test_chat_has_no_scrollbar_but_scrolls(self):
+        for size in ((64, 20), (80, 24), (140, 45)):
+            app = HQ()
+            async with app.run_test(size=size) as pilot:
+                await pilot.pause()
+                for i in range(12):
+                    tid = chat.send(app.role_id, app.directory, f"question {i}")
+                    store.execute("UPDATE turns SET answer=?,status='sent' WHERE id=?",
+                                  ("line\n" * 4 + f"end {i}", tid))
+                app.thread = None
+                app.refresh_chat()
+                await pilot.pause()
+                area = app.query_one("#conversation")
+                self.assertGreater(area.max_scroll_y, 0, size)
+                self.assertEqual(area.scrollbar_size_vertical, 0, size)
+                self.assertEqual(area.scrollbar_gutter.right, 0, size)
+                self.assertEqual(area.content_region.width, area.region.width, size)
+                # No scrollbar thumb glyphs in the column right of the transcript.
+                strips = app.screen._compositor.render_strips()
+                edge = area.region.right - 1
+                column = "".join(strips[y].text[edge] for y in range(area.region.y, area.region.bottom))
+                self.assertEqual(column.strip(), "", size)
+                # Keyboard scrolling (g/G, k) still works.
+                app.screen.focus_next()
+                app.set_focus(None)
+                await pilot.press("g", "g")
+                self.assertEqual(area.scroll_y, 0, size)
+                await pilot.press("G")
+                self.assertEqual(area.scroll_y, area.max_scroll_y, size)
+                await pilot.press("k")
+                self.assertEqual(area.scroll_y, area.max_scroll_y - 1, size)
+                # Mouse wheel still scrolls.
+                before = area.scroll_y
+                area._on_mouse_scroll_up(events.MouseScrollUp(area, 1, 1, 0, -1, 0, False, False, False))
+                await pilot.pause()
+                self.assertLess(area.scroll_y, before, size)
+
+    async def test_uses_terminal_default_background(self):
+        tcss = (Path(__file__).parents[1] / "hq" / "ui.tcss").read_text()
+        self.assertNotIn("#101010", tcss)
+        app = HQ()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            self.assertTrue(app.ansi_color)
+            self.assertEqual(app.screen.styles.background.ansi, -1)
+            for name in ("#conversation", "#composer", "Tabs"):
+                widget = app.query_one(name)
+                self.assertEqual(widget.background_colors[1].ansi, -1, name)
+            # Every blank cell is drawn with the terminal's default background.
+            bad = set()
+            for strip in app.screen._compositor.render_strips():
+                for segment in strip:
+                    bg = segment.style.bgcolor if segment.style else None
+                    if segment.text.strip() == "" and bg is not None and not bg.is_default:
+                        bad.add(str(bg))
+            self.assertFalse(bad & {"#101010", "color(233)"}, bad)
+            plain_rows = [s for s in app.screen._compositor.render_strips() if s.text.strip() == ""]
+            self.assertTrue(plain_rows)
+            for strip in plain_rows:
+                for segment in strip:
+                    bg = segment.style.bgcolor if segment.style else None
+                    self.assertTrue(bg is None or bg.is_default, (bg, segment))
