@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import chat, inbox, learning, memory, routing, store, worker
+from . import chat, inbox, learning, memory, routing, session, store, worker
 
 # Only these records are needed for navigation. Logs are requested on demand.
 VIEWS = {
@@ -114,6 +114,15 @@ def snapshot(previous, tid, topic=""):
     return result
 
 
+def session_chunk(data):
+    """Read-only slice of a task's captured session stream for the cloud UI."""
+    rows = store.rows("SELECT * FROM tasks WHERE id=?", (int(data["task"]),))
+    if not rows:
+        raise ValueError("Unknown task.")
+    offset = data.get("offset")
+    return session.chunk_for(rows[0], None if offset is None else int(offset), 256 * 1024)
+
+
 def main():
     store.seed()
     previous = {}
@@ -126,6 +135,8 @@ def main():
                 value = routing.available_models(Path(data["directory"]).expanduser())
             elif action == "sync":
                 value = None
+            elif action == "session":
+                value = session_chunk(data)
             else:
                 value = perform(action, data)
             response = snapshot(previous, request.get("tid"), request.get("topic", ""))

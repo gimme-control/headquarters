@@ -82,3 +82,7 @@ Input:focus, TextArea:focus, Select:focus SelectCurrent { background: #3a2f29; }
 #learn-chips Button { min-width: 0; margin-right: 1; padding: 0; background: transparent; color: #cfcfcf; }
 #slash { height: auto; margin-top: 1; }
 #learn-chips #lesson-choose { color: #82d6bc; background: #1d312d; }
+#session { width: 96%; height: 94%; }
+#session-head { height: auto; max-height: 6; margin-bottom: 1; }
+#session-log { height: 1fr; background: ansi_default; border: none; padding: 0 1; overflow-x: hidden; }
+#session-hint { height: auto; margin-top: 1; }

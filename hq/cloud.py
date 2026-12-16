@@ -97,7 +97,7 @@ class Cloud:
                 await self.disconnect()
                 # Never replay writes: the remote side may have committed before disconnect.
                 message = str(exc) or "SSH timed out"
-                if action not in ("sync", "models"):
+                if action not in ("sync", "models", "session"):
                     message += " · Delivery uncertain. Check HQ before retrying."
                 raise OSError(message) from exc
             if "error" in reply:

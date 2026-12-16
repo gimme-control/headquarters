@@ -148,9 +148,15 @@ Use the top bar or press **1–3** to switch views.
    linked work after dismissal. A **Proposed** question never pauses work.
    Press **m** to open the active inbox or run `hq inbox` from the shell.
 3. **Operations:** see every assignment, state and latest activity or result. Enter opens
-   the summary and live log. The summary distinguishes the model sent to the CLI
+   work details: the summary and live log (**f** switches between them). The summary distinguishes the model sent to the CLI
    from model metadata reported by OpenCode. When no metadata is emitted, the
    reported model is unknown. Changing HQ settings does not relabel a run.
+   **l** (or **Watch**) opens a read-only, live view of the agent's full session while it
+   runs or afterwards: assistant text, thinking where the backend emits it, tool calls with
+   their inputs, tool results and errors, in Claude Code's terminal style. Tool results and
+   long inputs are collapsed to a few lines; **x** expands or collapses them all, and
+   **j/k**, **gg/G**, **Ctrl-D/U** scroll. The view follows new events until you scroll up;
+   **G** resumes following. **q**, **Esc** or **l** go back.
    Press **v** for decision history. Enter inspects or overrides a recorded choice;
    an override changes future guidance, not past actions. **a** edits HQ settings.
 **Context** (no tab): company facts, objectives, instructions, preferences, your
@@ -240,6 +246,7 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `Up` / `Down`, `Tab`, `Ctrl-X` in chat | Recall messages, complete a `/command`, stop the reply |
 | Mouse | Click tabs, buttons and status counts; double-click opens a row; Shift+drag selects text |
 | `f` in work details | Switch scrolling between the summary and live log |
+| `l` in work details | Watch the agent's full session live, read only (`x` expand results, `G` follow, `q` back) |
 | `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
@@ -262,7 +269,17 @@ Use **Stop**, wait for `blocked`, then **Session** to intervene in the saved Ope
 or **Guide / retry** to continue with a new instruction. The linked goal, measurement and
 decision answers go into the prompt.
 The detail panel shows readable output from the latest attempt, refreshed every two seconds.
-Sessions are captured from OpenCode JSON events. Full raw logs stay on disk.
+**Watch** (`l`) shows the whole conversation from captured events and is strictly read only:
+it reads files HQ already writes and never attaches to, resumes or writes to the running
+session. Taking over is still **Stop**, wait for `blocked`, then **Session**.
+Claude Code tasks are watched from `logs/task-N.session.jsonl`, a verbatim copy of the
+`claude -p --output-format stream-json` lines the worker reads (written alongside, not
+instead of, the summary log; task behaviour is unchanged). OpenCode tasks are watched from
+`logs/task-N.log`, which already holds OpenCode's raw `--format json` events. Gaps are noted in
+the view: OpenCode reports a tool call only after it finishes, so a tool in progress is not
+shown, and neither backend's event stream includes the prompt HQ sent. Claude Code runs from
+before this capture existed show only tool names with a one-line title and no results.
+In the VPS-backed local UI, the view reads the same files over the SSH bridge.
 
 Multiple agents run concurrently (three by default). HQ can queue independent
 read-only inspections together using OpenCode plan mode without `--auto`.
@@ -413,7 +430,8 @@ hq worker --concurrency 2 --timeout 1800 --auto  # foreground alternative
 ```
 
 Data: `~/.local/share/bottleneck-hq/` (override `HQ_HOME`). SQLite stores roles, tasks,
-objectives, decisions, findings, context, revisions, conversations and activity. `logs/task-N.log` holds per-task output, and
+objectives, decisions, findings, context, revisions, conversations and activity. `logs/task-N.log` holds per-task output
+(raw OpenCode events, or translated Claude Code events), `logs/task-N.session.jsonl` the raw Claude Code stream, and
 `worker.log` holds detached-worker diagnostics. Set `HQ_OPENCODE` for a different
 OpenCode executable. `hq stop` gracefully stops the worker for this `HQ_HOME`.
 Active runs become blocked for review; queued work stays queued. Check with `hq doctor`.

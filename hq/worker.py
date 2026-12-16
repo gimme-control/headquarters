@@ -5,9 +5,11 @@ import os
 import signal
 import subprocess
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from . import backends, memory, routing, store
+from .session import session_path
 
 REPORT_PREFIXES = ("HQ_DECISION ", "HQ_RESULT ", "HQ_UPDATE ")
 
@@ -128,9 +130,10 @@ def opencode_command(task, title, prompt, auto, plan=False):
 
 
 async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=None, report=None,
-                 env=None, denials=None):
+                 env=None, denials=None, raw_log=None):
     """Run one agent turn. No human answers permission prompts here: both backends deny
-    them immediately and the agent continues. Each denial is appended to `denials`."""
+    them immediately and the agent continues. Each denial is appended to `denials`.
+    `raw_log`, if given, receives Claude Code's untranslated stream-json lines as read."""
     claude = backends.is_claude(task["model"])
     if claude:
         command = backends.claude_command(
@@ -179,6 +182,8 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                     return
                 if not line:
                     break
+                if claude and raw_log:
+                    raw_log.write(line)
                 raw = parse_event(line)
                 if claude and raw:
                     # Log the translated events so evidence() and the UI read one format.
@@ -313,8 +318,13 @@ async def run_task(task, auto, timeout):
             store.execute("UPDATE tasks SET chosen_model=?,route_reason=? WHERE id=?",
                           (task["model"], reason, task_id))
             store.event(f"#{task_id} · {task['model'] or 'OpenCode default'} · {reason}")
-        with log_path(task_id).open("ab", buffering=0) as log:
-            log.write(f"\n--- Attempt {time.ctime()} ---\n".encode())
+        claude = backends.is_claude(task["model"])
+        with (log_path(task_id).open("ab", buffering=0) as log,
+              session_path(task_id).open("ab", buffering=0) if claude else nullcontext() as raw):
+            marker = f"\n--- Attempt {time.ctime()} ---\n".encode()
+            log.write(marker)
+            if raw:
+                raw.write(marker)
             await invoke(
                 task,
                 f"HQ #{task_id}: {task['title']}",
@@ -324,6 +334,7 @@ async def run_task(task, auto, timeout):
                 log=log,
                 report=report,
                 denials=denials,
+                raw_log=raw,
             )
         store.transition(task_id, "review", report=report + denied(denials))
     except asyncio.CancelledError:

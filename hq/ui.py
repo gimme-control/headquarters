@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shlex
 import sqlite3
@@ -26,6 +27,7 @@ from textual.widgets import (
     Input,
     Label,
     OptionList,
+    RichLog,
     Select,
     Static,
     TabbedContent,
@@ -33,7 +35,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import backends, bridge, chat, inbox, learning, memory, store
+from . import backends, bridge, chat, inbox, learning, memory, session, store
 from .cli import ensure_worker
 from .routing import available_models
 from . import study
@@ -223,7 +225,8 @@ SHORTCUTS = [
         ("a", "HQ settings"),
         ("Operations", "p inbox · s stop · Delete trash · z trash · r restore · v history"),
         ("Inbox", "d decide · x dismiss / restore · v dismissed"),
-        ("Work details", "f switch pane · y copy · s stop · r retry · d decide"),
+        ("Work details", "f switch pane · l watch session · y copy · s stop · r retry · d decide"),
+        ("Watch session", "Read only · j/k scroll · G follow · x expand results · q back"),
         ("Forms", "Ctrl-J / Ctrl-K next / previous field · Ctrl-S save"),
     ]),
     ("Other", [
@@ -553,6 +556,259 @@ class Form(ModalScreen):
         self.dismiss(True)
 
 
+TOOL_MARK = "#67d9be"  # Claude Code draws tool calls with a green dot
+BACKEND_LABELS = {
+    "claude": "Claude Code stream-json",
+    "claude-translated": "Claude Code summary log",
+    "opencode": "OpenCode JSON events",
+}
+LINE_CAP = 400       # collapsed characters per displayed line
+RERENDER_CAP = 1500  # items redrawn after a resize or expand toggle
+
+
+def clip(text, lines, expanded):
+    """(shown text, hidden line count). Collapsed output keeps the first few lines."""
+    rows = text.rstrip("\n").splitlines() or [""]
+    if expanded:
+        return "\n".join(rows), 0
+    shown = [row if len(row) <= LINE_CAP else row[:LINE_CAP - 1] + "…" for row in rows[:lines]]
+    return "\n".join(shown), max(0, len(rows) - lines)
+
+
+def tool_label(item, expanded=False):
+    data = item.get("input")
+    key = session.primary_key(data)
+    label = Text(str(item.get("name") or "Tool"), "bold " + TEXT)
+    if key is not None:
+        first = (data[key].splitlines() or [""])[0]
+        if not expanded and len(first) > 120:
+            first = first[:119] + "…"
+        label.append(f"({first})", TEXT)
+    elif isinstance(data, dict) and isinstance(data.get("title"), str):
+        label.append(f"({data['title']})", TEXT)
+    return label, key
+
+
+def tool_block(item, expanded):
+    label, key = tool_label(item, expanded)
+    lines = [label]
+    data = item.get("input")
+    if isinstance(data, dict):
+        for name, value in data.items():
+            value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            if name == key and "\n" not in value and (expanded or len(value) <= 120):
+                continue
+            if name == "title" and key is None:
+                continue
+            rows = value.splitlines() or [""]
+            if expanded:
+                shown = value
+            else:
+                shown = rows[0][:session.INPUT_PREVIEW]
+                if len(rows) > 1 or len(rows[0]) > session.INPUT_PREVIEW:
+                    shown += f" … (+{len(value) - len(shown)} chars)"
+            lines.append(Text(f"{name}: ", DIM) + Text(shown, "#bbbbbb"))
+    elif data is not None:
+        lines.append(Text(str(data), "#bbbbbb"))
+    return marked(Text("● ", TOOL_MARK), Group(*lines))
+
+
+def session_item(item, expanded=False):
+    """Render one transcript item in Claude Code's terminal style."""
+    kind = item["kind"]
+    if kind == "text":
+        return marked(Text("● ", TEXT), agent_markdown(item["text"]))
+    if kind == "tool":
+        return tool_block(item, expanded)
+    if kind == "result":
+        text = item.get("text") or ""
+        style = ERROR if item.get("error") else "#bbbbbb"
+        if text.strip():
+            body, hidden = clip(text, session.PREVIEW_LINES, expanded)
+            content = Text(body, style)
+            if hidden:
+                content.append(f"\n… +{hidden} lines (x to expand)", DIM)
+        else:
+            content = Text("(No output)", DIM)
+        call = item.get("call")
+        if call and not item.get("adjacent"):
+            # Parallel calls: name the call this result belongs to.
+            label = tool_label(call)[0]
+            label.stylize(DIM)
+            content = Group(label, content)
+        return marked(Text("  ⎿  ", DIM), content)
+    if kind == "thinking":
+        body, hidden = clip(item["text"], session.PREVIEW_LINES, expanded)
+        content = Text(body, DIM + " italic")
+        if hidden:
+            content.append(f"\n… +{hidden} lines (x to expand)", DIM)
+        return marked(Text("✻ ", DIM), content)
+    if kind == "error":
+        return marked(Text("● ", ERROR), Text(item["text"], ERROR))
+    if kind == "user":
+        body, hidden = clip(item["text"], session.PREVIEW_LINES * 2, expanded)
+        content = Text(body, TEXT)
+        if hidden:
+            content.append(f"\n… +{hidden} lines (x to expand)", DIM)
+        return marked(Text(">".ljust(GUTTER), "bold " + DIM), content, style=USER_BG)
+    if kind == "attempt":
+        return Text(f"── {item['text']} ──", ACCENT)
+    return Text(item.get("text", ""), DIM)
+
+
+class SessionView(ModalScreen):
+    """Strictly read-only, live transcript of a task's agent session.
+
+    It only reads the event stream HQ already captured to disk (or the same file through the
+    cloud bridge). It never launches, attaches to, resumes or writes to the agent session;
+    taking over stays Stop, then Session in work details.
+    """
+
+    BINDINGS: ClassVar = [("escape,q,l", "dismiss", "Back")]
+    previous = ""
+
+    def __init__(self, tid):
+        super().__init__()
+        self.tid = tid
+        self.position = None
+        self.source = None
+        self.kind = self.note = self.path = ""
+        self.transcript = session.Transcript()
+        self.expanded = False
+        self.busy = False
+        self.width = 0
+        self.error = ""
+        self.follow = True  # stick to the newest event until the reader scrolls up
+
+    def compose(self):
+        with Vertical(classes="panel", id="session"):
+            yield Static(id="session-head", markup=False)
+            yield RichLog(id="session-log", wrap=True, markup=False, highlight=False, min_width=1,
+                          auto_scroll=False)
+            yield Static(Text("Read only · j/k scroll · G follow · x expand · q back · "
+                              "take over: Stop, then Session", DIM), id="session-hint")
+
+    def on_mount(self):
+        self.query_one("#session-log").focus()
+        self.set_interval(0.5, self.poll)
+        self.call_after_refresh(self.poll)
+
+    @property
+    def pane(self):
+        return self.query_one("#session-log", RichLog)
+
+    def stick(self):
+        if self.follow:
+            self.call_after_refresh(self.pane.scroll_end, animate=False, immediate=True)
+
+    def add(self, item):
+        adjacent = item["kind"] == "result" and item.get("adjacent")
+        if not adjacent and (self.pane.lines or self.pane._deferred_renders):
+            self.pane.write(Text(""), scroll_end=False)
+        self.pane.write(session_item(item, self.expanded), expand=True, scroll_end=False)
+
+    def rerender(self):
+        log = self.pane
+        log.clear()
+        self.width = log.scrollable_content_region.width
+        items = self.transcript.items
+        if len(items) > RERENDER_CAP:
+            log.write(Text(f"… {len(items) - RERENDER_CAP} earlier events not redrawn", DIM))
+        for item in items[-RERENDER_CAP:]:
+            self.add(item)
+        self.stick()
+
+    def on_resize(self, _event):
+        self.call_after_refresh(self.check_width)
+
+    def check_width(self):
+        if self.transcript.items and self.pane.scrollable_content_region.width != self.width:
+            self.rerender()
+
+    def update_head(self, task):
+        head = Text(f"Session · #{self.tid} · ", ACCENT)
+        head.append(f"{task['status']}", COLORS.get(task["status"], "#aaaaaa"))
+        head.append(" · read only", DIM)
+        head.append(" · following" if self.follow else " · paused, G to follow", DIM)
+        head.append(f"\n{BACKEND_LABELS.get(self.kind, 'Waiting for a source')}", DIM)
+        if self.path:
+            head.append(f" · {self.path}", DIM)
+        if not self.transcript.items:
+            waiting = task["status"] in ("queued", "running", "stopping")
+            head.append("\nWaiting for events…" if waiting else "\nNo session events captured.", TEXT)
+        if self.note:
+            head.append(f"\nGap: {self.note}", "#d8b58b")
+        if self.error:
+            head.append(f"\n{self.error}", ERROR)
+        self.query_one("#session-head", Static).update(head)
+
+    async def poll(self):
+        if self.busy:
+            return
+        self.busy = True
+        task = None
+        try:
+            rows = self.app.rows("SELECT * FROM tasks WHERE id=?", (self.tid,))
+            if not rows:
+                return
+            task = rows[0]
+            if self.app.cloud:
+                chunk = await self.app.cloud.request("session", task=self.tid, offset=self.position)
+            else:
+                chunk = await asyncio.to_thread(session.chunk_for, task, self.position)
+            self.error = ""
+            source = (chunk["path"], chunk["kind"])
+            if source != self.source or chunk["reset"]:
+                fresh = self.source is None and not chunk["reset"]
+                self.source, self.kind, self.note, self.path = (
+                    source, chunk["kind"], chunk["note"], chunk["path"])
+                if not fresh:  # a new attempt switched backend, or the file was replaced
+                    self.transcript = session.Transcript()
+                    self.pane.clear()
+                    self.position = None
+                    return
+            self.position = chunk["offset"]
+            for line in chunk["lines"]:
+                for item in self.transcript.feed(line, self.kind):
+                    self.add(item)
+            if len(self.transcript.items) > 4 * RERENDER_CAP:
+                del self.transcript.items[: -2 * RERENDER_CAP]
+            self.update_head(task)
+            # Layout can grow after a batch (header lines, wrapping), so re-pin each poll.
+            if chunk["lines"] or self.pane.scroll_y < self.pane.max_scroll_y:
+                self.stick()
+        except (OSError, ValueError, KeyError) as exc:
+            self.error = str(exc)
+            if task:
+                self.update_head(task)
+        finally:
+            self.busy = False
+
+    def on_key(self, event):
+        log = self.pane
+        if event.key == "x":
+            self.expanded = not self.expanded
+            self.rerender()
+            return
+        y = motion(event.key, self.previous, log.scroll_y, log.size.height, log.max_scroll_y)
+        self.previous = event.key
+        if y is not None:
+            event.stop()
+            event.prevent_default()
+            log.scroll_to(y=y, animate=False, immediate=True)
+            self.follow = event.key == "G" or y >= log.max_scroll_y
+            self.stick()
+
+    def on_mouse_scroll_up(self, _event):
+        self.follow = False
+
+    def on_mouse_scroll_down(self, _event):
+        self.call_after_refresh(self.check_bottom)
+
+    def check_bottom(self):
+        self.follow = self.pane.scroll_y >= self.pane.max_scroll_y
+
+
 class Detail(ModalScreen):
     BINDINGS: ClassVar = [("escape,q", "dismiss", "Back")]
     previous = ""
@@ -563,6 +819,12 @@ class Detail(ModalScreen):
         log = self.query_one("#log", VerticalScroll)
         if event.key == "f":
             (log if overview.has_focus else overview).focus()
+            return
+        if event.key == "l":
+            # Consume the key so the new screen's own "l" (back) can't see it too.
+            event.stop()
+            event.prevent_default()
+            self.call_after_refresh(self.watch)
             return
         if event.key == "y":
             summary = str(self.query_one("#summary", Static).renderable)
@@ -599,6 +861,7 @@ class Detail(ModalScreen):
                     ("stop", "Stop s"),
                     ("retry", "Retry r"),
                     ("decide", "Decide d"),
+                    ("watch", "Watch l"),
                     ("open", "Session"),
                     ("editor", "Editor"),
                     ("close", "Back q"),
@@ -679,17 +942,26 @@ class Detail(ModalScreen):
         self.query_one("#stop").display = state in ("queued", "running")
         self.query_one("#retry").display = not paused and state in ("review", "blocked", "done")
         self.query_one("#decide").display = bool(self.pending)
+        self.query_one("#watch").display = t["launch_model"] is not None or state in (
+            "running", "stopping")
         self.query_one("#open").display = bool(t["session"]) and state not in (
             "running",
             "stopping",
             "queued",
         )
 
+    def watch(self):
+        """Read-only live session view. Never resumes or attaches to the agent."""
+        self.app.push_screen(SessionView(self.tid))
+
     async def on_button_pressed(self, event):
         event.stop()
         action = event.button.id
         t = self.record
         try:
+            if action == "watch":
+                self.watch()
+                return
             if action == "learn":
                 topic = f"decision:{self.pending['id']}" if self.pending else f"task:{self.tid}"
                 self.dismiss(("learn", topic))
