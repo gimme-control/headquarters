@@ -173,6 +173,45 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
                     self.assertAlmostEqual(region.x + region.width / 2, width / 2, delta=0.5)
                 self.assertEqual(conversation.region.width, composer.region.width)
 
+    async def test_thinking_spinner_starts_and_stops(self):
+        chat.send(1, os.getcwd(), "Spin please")
+        app = HQ()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            self.assertIsNotNone(app._spin_timer)
+            text = lambda: "\n".join(x.text for x in app.screen._compositor.render_strips())
+            before = app._frame
+            await pilot.pause(0.5)
+            self.assertGreater(app._frame, before)
+            self.assertIn("Queued", text())
+            store.execute("UPDATE turns SET status='running'")
+            app.refresh_chat()
+            await pilot.pause()
+            self.assertIn("Thinking", text())
+            store.execute("UPDATE turns SET status='sent', answer='Done'")
+            app.refresh_chat()
+            await pilot.pause()
+            self.assertIsNone(app._spin_timer)
+            self.assertFalse(app._waiting)
+            frame = app._frame
+            await pilot.pause(0.4)
+            self.assertEqual(app._frame, frame)
+
+    async def test_no_hq_label_by_composer_and_layouts(self):
+        chat.send(1, os.getcwd(), "Layout")
+        store.execute("UPDATE turns SET status='sent', answer='ok'")
+        app = HQ()
+        async with app.run_test(size=(64, 20)) as pilot:
+            for size in ((64, 20), (80, 24), (140, 45)):
+                await pilot.resize_terminal(*size)
+                await pilot.pause()
+                role = str(app.query_one("#role").renderable)
+                self.assertNotIn("HQ", role)
+                self.assertIn("Ctrl+T", role)
+                composer = app.query_one("#composer")
+                self.assertLessEqual(composer.region.right, size[0])
+                self.assertLessEqual(composer.region.bottom, size[1])
+
     async def test_model_picker_and_queued_chat(self):
         from hq.chat import send
 

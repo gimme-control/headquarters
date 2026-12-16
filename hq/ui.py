@@ -642,6 +642,10 @@ class Detail(ModalScreen):
             self.query_one("#summary", Static).update(Text(str(exc), "#ff8585"))
 
 
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+PULSE = ("#8a6f50", "#b08b62", "#e5ae74", "#b08b62")
+
+
 class HQ(App):
     TITLE = "Headquarters"
     CSS_PATH = "ui.tcss"
@@ -972,8 +976,7 @@ class HQ(App):
             line.append("   discussion only · can't assign work · Esc → HQ", "#999999")
             self.query_one("#role", Static).update(line)
             return
-        line = Text("HQ", style="bold #e5ae74")
-        line.append("   Ctrl+T  " + (agent["model"] or "OpenCode default") + " ▾", "#999999")
+        line = Text("Ctrl+T  " + (agent["model"] or "OpenCode default") + " ▾", "#999999")
         self.query_one("#role", Static).update(line)
 
     @on(Click, "#role")
@@ -1042,6 +1045,8 @@ class HQ(App):
         self.query_one("#learn-chips").display = threaded
         self.query_one("#hints").display = not threaded
         if threaded:
+            self._waiting = []
+            self._sync_spinner()
             self.refresh_thread()
             return
         self.query_one("#latest").display = False
@@ -1064,6 +1069,7 @@ class HQ(App):
         if visible and self.thread != (agent, turns):
             follow = not self.thread or self.thread[0] != agent or area.scroll_y >= area.max_scroll_y
             content = []
+            self._waiting = []
             for turn in reversed(turns):
                 content.append(Text("You", "bold #aaaaaa"))
                 content.append(Text(turn["question"] + "\n"))
@@ -1076,15 +1082,57 @@ class HQ(App):
                 elif turn["answer"]:
                     content.append(agent_markdown(turn["answer"]))
                 if turn["status"] in ("queued", "running", "stopping"):
-                    waiting = {"queued": "Queued…", "running": "Thinking…   Ctrl+X or /stop to stop",
-                               "stopping": "Stopping…"}[turn["status"]]
-                    content.append(Text(waiting, "dim"))
+                    note = Text()
+                    self._waiting.append((note, turn["status"]))
+                    content.append(note)
                 content.append(Text(""))
-            self.query_one("#transcript", Static).update(Group(*content))
+            self._paint_waiting()
+            self._group = Group(*content)
+            self.query_one("#transcript", Static).update(self._group)
             self.thread = (agent, turns)
             self.latest_reply = turns[0]["answer"] if turns else ""
             if follow:
                 self.call_after_refresh(area.scroll_end, animate=False)
+        elif not visible:
+            self._waiting = []
+        self._sync_spinner()
+
+    _waiting = ()
+    _group = None
+    _spin_timer = None
+    _frame = 0
+
+    def _paint_waiting(self):
+        glyph = SPINNER[self._frame % len(SPINNER)]
+        pulse = PULSE[(self._frame // 2) % len(PULSE)]
+        for note, status in self._waiting:
+            note.plain = ""
+            note.spans.clear()
+            if status == "queued":
+                note.append(glyph + " Queued…", pulse)
+            elif status == "running":
+                note.append(glyph + " Thinking…", pulse)
+                note.append("   Ctrl+X or /stop to stop", "dim")
+            else:
+                note.append(glyph + " Stopping…", pulse)
+
+    def _sync_spinner(self):
+        if self._waiting and self._spin_timer is None:
+            self._spin_timer = self.set_interval(0.12, self._tick_spinner)
+        elif not self._waiting and self._spin_timer is not None:
+            self._spin_timer.stop()
+            self._spin_timer = None
+
+    def _tick_spinner(self):
+        if not self._waiting or self._group is None or not self.is_running:
+            self._sync_spinner()
+            return
+        self._frame += 1
+        self._paint_waiting()
+        try:
+            self.query_one("#transcript", Static).update(self._group)
+        except Exception:
+            self._sync_spinner()
 
     def fill(self, page, headers, rows, empty):
         table = self.query_one("#" + PAGES[page][1], DataTable)
