@@ -14,15 +14,21 @@ clean_main() {
 
 clean_main
 git fetch --quiet origin refs/heads/main
-target=$(git rev-parse FETCH_HEAD)
+fetched=$(git rev-parse FETCH_HEAD)
 current=$(git rev-parse HEAD)
 data=${HQ_HOME:-"$HOME/.local/share/bottleneck-hq"}
 pending="$data/update-pending"
-if [[ $current == "$target" && ! -f $pending ]]; then
-    exit 0
+# The worker records the commit it started on; restart when HEAD differs,
+# including when agents committed locally and there is nothing to fetch.
+running=$(cat "$data/running-commit" 2>/dev/null || true)
+if git merge-base --is-ancestor "$current" "$fetched"; then
+    target=$fetched
+else
+    git merge-base --is-ancestor "$fetched" "$current" ||
+        echo "main has diverged from origin; using local HEAD."
+    target=$current
 fi
-if ! git merge-base --is-ancestor "$current" "$target"; then
-    echo "Skipping HQ update: main cannot fast-forward."
+if [[ $target == "$running" && ! -f $pending ]]; then
     exit 0
 fi
 
@@ -58,8 +64,14 @@ clean_main
 if [[ ! -f $pending ]]; then
     echo "$current" > "$pending"
 fi
-git merge --ff-only "$target"
-if ! git diff --quiet "$(cat "$pending")" HEAD -- pyproject.toml; then
+[[ $target == "$current" ]] || git merge --ff-only "$target"
+reinstall=0
+git diff --quiet "$(cat "$pending")" HEAD -- pyproject.toml || reinstall=1
+if [[ -n $running ]] && git cat-file -e "$running^{commit}" 2>/dev/null &&
+    ! git diff --quiet "$running" HEAD -- pyproject.toml; then
+    reinstall=1
+fi
+if [[ $reinstall == 1 ]]; then
     "$python" -m pip install --disable-pip-version-check -e .
 fi
 systemctl --user try-restart hq.service

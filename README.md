@@ -339,7 +339,11 @@ systemctl --user enable --now hq-update.timer
 
 Every five minutes the timer checks `origin/main`. It only fast-forwards a clean
 `main`, checks startup in a temporary directory, and defers updates while chat
-or work is running. It refreshes the editable install if `pyproject.toml` changed,
+or work is running. The worker records the commit it started on in
+`$HQ_HOME/running-commit`; whenever `HEAD` differs from it (fetched changes, or
+local commits that are unpushed or ahead of origin) the updater restarts the
+worker once idle. A diverged `main` is not merged; the local `HEAD` is used.
+It refreshes the editable install if `pyproject.toml` changed,
 then restarts the worker if active. The local UI uses the laptop checkout; pull
 updates there and reopen `hq-cloud` to refresh both ends of the connection.
 This only updates the HQ checkout, not your working repositories.

@@ -3,7 +3,9 @@ import fcntl
 import json
 import os
 import signal
+import subprocess
 import time
+from pathlib import Path
 
 from . import backends, memory, routing, store
 
@@ -338,6 +340,22 @@ async def run_task(task, auto, timeout):
         store.transition(task_id, "blocked", message, report=report + denied(denials))
 
 
+def record_running_commit():
+    """Write the git commit of the running code so hq-update can detect staleness."""
+    path = store.home() / "running-commit"
+    root = Path(__file__).resolve().parent.parent
+    try:
+        commit = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], text=True,
+                                capture_output=True, timeout=10, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        commit = ""
+    if commit:
+        path.write_text(commit + "\n")
+    else:
+        path.unlink(missing_ok=True)
+    return commit
+
+
 async def serve(concurrency=3, auto=False, timeout=3600):
     from .chat import run_turn
 
@@ -346,6 +364,7 @@ async def serve(concurrency=3, auto=False, timeout=3600):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit("A worker is already running for this HQ_HOME.")
+    record_running_commit()
     for row in store.rows("SELECT id FROM tasks WHERE status IN ('running','stopping')"):
         store.transition(
             row["id"], "blocked", "Worker interrupted; inspect session before retrying."
