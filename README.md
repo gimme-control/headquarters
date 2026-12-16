@@ -101,9 +101,16 @@ If every listed OpenCode model is excluded, the task blocks with a clear message
 using the OpenCode default. Explicit task models are never filtered.
 
 In chat, the requested model ID no longer has to appear in your message (the `provider/model`
-format is still validated). Each `HQ_TASK`, `HQ_CONTEXT` and `HQ_DECISION` line is saved or
+format is still validated). Each `HQ_TASK`, `HQ_RETRY`, `HQ_CONTEXT` and `HQ_DECISION` line is saved or
 rejected on its own: valid lines are kept, a rejected line shows a `✗ Rejected …` receipt with
 the error, and assignments depending on a rejected key are rejected too.
+
+HQ can retry an existing task with `HQ_RETRY {"task": 12, "guidance": "..."}`. It uses the
+same code path as **Retry** in work details (guidance is saved as task Context and the
+Claude Code session is resumed). It only works for tasks in this project that are not deleted
+and are in review, blocked or done; running, queued, stopping, deleted or unknown tasks give a
+`✗ Rejected retry …` receipt, and success shows `↻ #12 retried`. A task with unanswered
+Required decisions stays paused and is rejected.
 Retries resume the same Claude Code session, and **Session** in work details opens it with
 `claude --resume`. On a VPS, run `claude auth login` as the service user.
 

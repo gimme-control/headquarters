@@ -118,6 +118,65 @@ else:
         self.assertIn("rejected assignment", turn["answer"])
         self.assertFalse(store.rows("SELECT * FROM decisions WHERE question='Q?'"))
 
+    async def say(self, *lines):
+        async def reply(*args, on_text, **kwargs):
+            for line in lines:
+                on_text(line)
+
+        chat.send(1, str(self.root), "go")
+        with patch("hq.chat.invoke", reply):
+            await chat.run_turn(store.claim_turn(), 5)
+        return store.rows("SELECT status,answer FROM turns ORDER BY id DESC")[0]["answer"]
+
+    def make(self, status, **extra):
+        tid = store.rows("SELECT coalesce(max(id),0)+1 AS n FROM tasks")[0]["n"]
+        store.execute(
+            "INSERT INTO tasks(id,directory,agent_id,title,criteria,status,session,chosen_model) "
+            "VALUES (?,?,1,?,?,?,?,?)",
+            (tid, extra.get("directory", str(self.root)), f"T{tid}", "Proof", status,
+             "ses_old", "claude-code/claude-opus-4-5"),
+        )
+        if extra.get("deleted"):
+            store.execute("UPDATE tasks SET deleted=1 WHERE id=?", (tid,))
+        return tid
+
+    async def test_retry_done_task_resumes_session(self):
+        tid = self.make("done")
+        answer = await self.say("HQ_RETRY " + json.dumps(dict(task=tid, guidance="Cover errors")))
+        self.assertIn(f"↻ #{tid} retried", answer)
+        job = store.claim()
+        self.assertEqual((job["id"], job["session"]), (tid, "ses_old"))
+        self.assertIn("Cover errors", worker.task_prompt(job))
+        from hq import backends
+        cmd = backends.claude_command(job, "T", auto=False, plan=False, read_tools=False)
+        self.assertEqual(cmd[cmd.index("--resume") + 1], "ses_old")
+
+    async def test_retry_rejections_and_isolation(self):
+        ids = {s: self.make(s) for s in ("running", "queued", "stopping", "blocked")}
+        gone = self.make("done", deleted=True)
+        other = self.make("done", directory="/elsewhere")
+        lines = ["HQ_RETRY " + json.dumps(dict(task=t, guidance="x")) for t in
+                 (*ids.values(), gone, other, 999)]
+        lines += ["HQ_RETRY {bad", "HQ_RETRY " + json.dumps(dict(task="1"))]
+        answer = await self.say(*lines)
+        self.assertEqual(answer.count("✗ Rejected retry"), 8, answer)
+        self.assertEqual(answer.count("↻"), 1, answer)
+        self.assertIn(f"↻ #{ids['blocked']} retried", answer)
+        status = {r["id"]: r["status"] for r in store.rows("SELECT id,status FROM tasks")}
+        for name in ("running", "queued", "stopping"):
+            self.assertEqual(status[ids[name]], name)
+        self.assertEqual(status[gone], "done")
+        self.assertEqual(status[other], "done")
+        self.assertEqual(status[ids["blocked"]], "queued")
+
+    async def test_retry_keeps_required_decision_paused(self):
+        tid = self.make("review")
+        store.request_decision("Which?", "A or B", tid)
+        answer = await self.say("HQ_RETRY " + json.dumps(dict(task=tid)))
+        self.assertIn("✗ Rejected retry", answer)
+        self.assertIn("Answer the linked decisions first", answer)
+        self.assertEqual(store.rows("SELECT status FROM tasks WHERE id=?", (tid,))[0]["status"], "blocked")
+
     async def test_forward_reference_is_rejected_alone(self):
         await self.plan(dict(title="First", depends_on=["next"]), dict(key="next", title="Other"))
         self.assertEqual([t["title"] for t in store.rows("SELECT title FROM tasks")], ["Other"])

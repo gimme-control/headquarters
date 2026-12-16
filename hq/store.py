@@ -208,56 +208,61 @@ def trash(task_id, restore=False):
 def transition(task_id, status, note="", *, report=None, share=False):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        task = db.execute("SELECT title,status FROM tasks WHERE id=? AND deleted=0", (task_id,)).fetchone()
-        if not task:
-            raise ValueError("Task deleted.")
-        current = task["status"]
-        if report is not None:
-            from .memory import record_report
+        apply_transition(db, task_id, status, note, report=report, share=share)
 
-            if current not in ("running", "stopping"):
-                raise ValueError("Task is no longer running.")
-            failure = note if status == "blocked" else None
-            status, note = record_report(db, task_id, report, failure=failure)
-        if status == "queued":
-            if current not in ("blocked", "review", "done"):
-                raise ValueError("Task is already active.")
-            if db.execute(
-                "SELECT 1 FROM decisions WHERE task_id=? AND kind='Required' AND answer=''",
-                (task_id,),
-            ).fetchone():
-                raise ValueError("Answer the linked decisions first.")
-            if note.strip():
-                from .memory import remember
 
-                remember(
-                    db,
-                    {"category": "Instruction", "body": note},
-                    f"Guidance · task #{task_id}",
-                    task_id=None if share else task_id,
-                )
-                # Context is editable until dispatch; don't send a stale copy in the task note.
-                note = ""
-        if status == "done" and current != "review" and report is None:
-            raise ValueError("Only tasks in review can be accepted.")
-        if status == "stop":
-            if current not in ("queued", "running"):
-                raise ValueError("Task is no longer active.")
-            status = "blocked" if current == "queued" else "stopping"
-        if current == "stopping":
-            status, note = "blocked", "Stopped by operator."
-        db.execute(
-            """UPDATE tasks SET status=?,note=?,updated=CURRENT_TIMESTAMP,
-               inbox=max(inbox,0) WHERE id=?""",
-            (status, note, task_id),
-        )
-        db.execute("INSERT INTO events(message) VALUES (?)", (f"{task['title']} → {status}",))
-        if status in ("review", "blocked") and note != "Awaiting decision":
-            label = {"review": "Ready for review", "blocked": "Blocked"}[status]
-            db.execute(
-                "INSERT INTO notices(message,task_id) VALUES (?,?)",
-                (f"{label} · #{task_id} {task['title']}", task_id),
+def apply_transition(db, task_id, status, note="", *, report=None, share=False):
+    """Transition inside the caller's transaction (shared by UI and chat HQ_RETRY)."""
+    task = db.execute("SELECT title,status FROM tasks WHERE id=? AND deleted=0", (task_id,)).fetchone()
+    if not task:
+        raise ValueError("Task deleted.")
+    current = task["status"]
+    if report is not None:
+        from .memory import record_report
+
+        if current not in ("running", "stopping"):
+            raise ValueError("Task is no longer running.")
+        failure = note if status == "blocked" else None
+        status, note = record_report(db, task_id, report, failure=failure)
+    if status == "queued":
+        if current not in ("blocked", "review", "done"):
+            raise ValueError("Task is already active.")
+        if db.execute(
+            "SELECT 1 FROM decisions WHERE task_id=? AND kind='Required' AND answer=''",
+            (task_id,),
+        ).fetchone():
+            raise ValueError("Answer the linked decisions first.")
+        if note.strip():
+            from .memory import remember
+
+            remember(
+                db,
+                {"category": "Instruction", "body": note},
+                f"Guidance · task #{task_id}",
+                task_id=None if share else task_id,
             )
+            # Context is editable until dispatch; don't send a stale copy in the task note.
+            note = ""
+    if status == "done" and current != "review" and report is None:
+        raise ValueError("Only tasks in review can be accepted.")
+    if status == "stop":
+        if current not in ("queued", "running"):
+            raise ValueError("Task is no longer active.")
+        status = "blocked" if current == "queued" else "stopping"
+    if current == "stopping":
+        status, note = "blocked", "Stopped by operator."
+    db.execute(
+        """UPDATE tasks SET status=?,note=?,updated=CURRENT_TIMESTAMP,
+           inbox=max(inbox,0) WHERE id=?""",
+        (status, note, task_id),
+    )
+    db.execute("INSERT INTO events(message) VALUES (?)", (f"{task['title']} → {status}",))
+    if status in ("review", "blocked") and note != "Awaiting decision":
+        label = {"review": "Ready for review", "blocked": "Blocked"}[status]
+        db.execute(
+            "INSERT INTO notices(message,task_id) VALUES (?,?)",
+            (f"{label} · #{task_id} {task['title']}", task_id),
+        )
 
 
 def claim_turn():

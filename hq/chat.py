@@ -124,6 +124,10 @@ Do not perform the job here or launch subagents. A separate queue executes the w
 Avoid duplicating active tasks. If the request is ambiguous, ask a short follow-up in text.
 For each new assignment append one line of plain JSON prefixed HQ_TASK exactly like:
 HQ_TASK {{"key":"measure","title":"Profile encoding latency","criteria":"Report measured p95 in ms","priority":2,"complexity":"standard","read_only":false}}
+To retry an existing task of this project (status review, blocked or done) with new
+guidance, append one line instead of creating a duplicate; it resumes the same session:
+HQ_RETRY {{"task":12,"guidance":"Also cover the error path"}}
+Running, queued or stopping tasks cannot be retried; tasks waiting on a Required decision stay paused.
 Optional depends_on is a list of earlier keys in this reply or integer task IDs in this project.
 Choose simple for routine steps, standard for focused work, complex for multi-system or high-risk work.
 Include enough context to work independently. Priority 1 critical,
@@ -141,6 +145,26 @@ change it here, and counts show what was omitted to stay bounded):
 User message: {turn["question"]}"""
 
 
+def retry_task(db, turn, data):
+    """Re-queue a finished task with guidance, via the same path as the UI's retry."""
+    if not isinstance(data, dict):
+        raise TypeError("Expected a retry object.")
+    tid, guidance = data.get("task"), data.get("guidance", "")
+    if type(tid) is not int or not isinstance(guidance, str):
+        raise ValueError("Retry needs an integer task id and text guidance")
+    row = db.execute(
+        "SELECT status,deleted FROM tasks WHERE id=? AND directory=?", (tid, turn["directory"])
+    ).fetchone()
+    if not row or row["deleted"]:
+        raise ValueError(f"Unknown task #{tid} in this project")
+    if row["status"] not in ("review", "blocked", "done"):
+        raise ValueError(f"Task #{tid} is {row['status']}; only review, blocked or done tasks can be retried")
+    store.apply_transition(db, tid, "queued", guidance, share=False)
+    receipt = f"↻ #{tid} retried"
+    db.execute("INSERT INTO events(message) VALUES (?)", (receipt,))
+    return receipt
+
+
 def delegate(db, turn, line, keys=None, rejected=()):
     if line.startswith("HQ_CONTEXT "):
         return memory.from_chat(db, turn, json.loads(line.removeprefix("HQ_CONTEXT ")))
@@ -154,6 +178,8 @@ def delegate(db, turn, line, keys=None, rejected=()):
             if not tid:
                 raise ValueError("Unknown decision assignment key")
         return memory.record_decision(db, data, f"Chat #{turn['id']}", tid)
+    if line.startswith("HQ_RETRY "):
+        return retry_task(db, turn, json.loads(line.removeprefix("HQ_RETRY ")))
     data = json.loads(line.removeprefix("HQ_TASK "))
     if not isinstance(data, dict):
         raise TypeError("Expected an assignment object.")
@@ -238,7 +264,7 @@ async def run_turn(turn, timeout):
 
     def receive(text):
         for line in text.splitlines():
-            if line.strip().startswith(("HQ_TASK ", "HQ_CONTEXT ", "HQ_DECISION ")):
+            if line.strip().startswith(("HQ_TASK ", "HQ_RETRY ", "HQ_CONTEXT ", "HQ_DECISION ")):
                 assignments.append(line.strip())
             else:
                 parts.append(memory.neutral(line, "Open Inbox to compare the tradeoffs."))
