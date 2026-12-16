@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import ClassVar
 
 from rich.console import Group
-from rich.markdown import Markdown
+from rich.markdown import Heading, Markdown
+from rich.padding import Padding
+from rich.table import Table
 from rich.text import Text
 from textual import on
 from textual.app import App
@@ -67,14 +69,88 @@ LOGO = """
 [#eeeeee]                            ▀[/#eeeeee]""".strip()
 
 
+USER_BG = "on #1d1d1d"
+USER_BAR = "#bb9065"
+HQ_BULLET = "#e5ae74"
+DIM = "#6f6f6f"
+RECEIPT_PREFIXES = ("↳", "✗", "HQ_")
+
+
+class LeftHeading(Heading):
+    """Headings stay left-aligned and unboxed so they read like other text."""
+
+    def __rich_console__(self, console, options):
+        text = self.text.copy()
+        text.justify = "left"
+        text.stylize("bold underline" if self.tag == "h1" else "bold")
+        yield text
+
+
+class ChatMarkdown(Markdown):
+    elements: ClassVar = {**Markdown.elements, "heading_open": LeftHeading}
+
+
 def agent_markdown(text):
-    document = Markdown(text)
+    document = ChatMarkdown(text, code_theme="ansi_dark")
     # Keep individual log lines and delegation receipts on separate rows.
     for block in document.parsed:
         for token in block.children or ():
             if token.type == "softbreak":
                 token.type = "hardbreak"
     return document
+
+
+def split_receipts(text):
+    body, receipts = [], []
+    for line in text.splitlines():
+        (receipts if line.lstrip().startswith(RECEIPT_PREFIXES) else body).append(line)
+    return "\n".join(body).strip(), receipts
+
+
+def marked(marker, content, style=None):
+    """One conversation block: a marker gutter beside wrapping content."""
+    grid = Table.grid(expand=True, padding=0)
+    grid.add_column(width=len(marker.plain), no_wrap=True)
+    grid.add_column(ratio=1)
+    grid.add_row(marker, content)
+    return Padding(grid, 0, style=style) if style else grid
+
+
+def user_block(question):
+    marker = Text()
+    marker.append("▌", USER_BAR)
+    marker.append("> ", "bold #eeeeee")
+    return marked(marker, Text(question.rstrip("\n"), "#f0f0f0"), style=USER_BG)
+
+
+def hq_block(turn, waiting=None):
+    failed = turn["status"] == "failed"
+    marker = Text("⏺ ", "#ff8585" if failed else HQ_BULLET)
+    parts = []
+    if failed:
+        parts.append(Text(turn["answer"] or "", "#ff8585"))
+    elif turn["answer"]:
+        body, receipts = split_receipts(turn["answer"])
+        if body:
+            parts.append(agent_markdown(body))
+        if receipts:
+            parts.append(Text("\n".join(receipts), DIM))
+    if turn["status"] in ("queued", "running", "stopping"):
+        note = Text()
+        if waiting is not None:
+            waiting.append((note, turn["status"]))
+        parts.append(note)
+    if turn["status"] in ("sent", "failed"):
+        parts.append(Text(reply_meta(turn), DIM))
+    return marked(marker, Group(*parts) if parts else Text(""))
+
+
+def conversation(turns, agent, waiting=None):
+    """Renderables for the chat transcript, oldest turn first."""
+    content = []
+    for turn in reversed(turns):
+        content += [user_block(turn["question"]), Text(""), hq_block(turn, waiting), Text("")]
+    return content
 
 
 def motion(key, previous, position, height, end):
@@ -1068,24 +1144,8 @@ class HQ(App):
         agent = "HQ"
         if visible and self.thread != (agent, turns):
             follow = not self.thread or self.thread[0] != agent or area.scroll_y >= area.max_scroll_y
-            content = []
             self._waiting = []
-            for turn in reversed(turns):
-                content.append(Text("You", "bold #aaaaaa"))
-                content.append(Text(turn["question"] + "\n"))
-                label = Text(agent, "bold #e5ae74")
-                if turn["status"] in ("sent", "failed"):
-                    label.append("  " + reply_meta(turn), "#6f6f6f")
-                content.append(label)
-                if turn["status"] == "failed":
-                    content.append(Text(turn["answer"], "#ff8585"))
-                elif turn["answer"]:
-                    content.append(agent_markdown(turn["answer"]))
-                if turn["status"] in ("queued", "running", "stopping"):
-                    note = Text()
-                    self._waiting.append((note, turn["status"]))
-                    content.append(note)
-                content.append(Text(""))
+            content = conversation(turns, agent, self._waiting)
             self._paint_waiting()
             self._group = Group(*content)
             self.query_one("#transcript", Static).update(self._group)
