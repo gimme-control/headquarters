@@ -68,8 +68,10 @@ class ChatStyle(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(HQ_MARK, user)
         # Terminal-native: markers use ANSI colours (no fixed RGB), and the user
         # marker is the accent while the HQ bullet stays in the default colour.
-        self.assertEqual(USER_BG, "")
-        self.assertNotIn("48;2;", styled)
+        self.assertEqual(USER_BG, "on grey19")
+        # Only the user's message carries the background tint, not HQ's reply.
+        self.assertIn("48;5;236", next(l for l in styled.splitlines() if "What next?" in l))
+        self.assertFalse(any("48;" in l for l in styled.splitlines() if HQ_MARK in l))
         user_styled = next(l for l in styled.splitlines() if "What next?" in l)
         hq_line = next(l for l in styled.splitlines() if HQ_MARK in l)
         self.assertNotEqual(user_styled.split("What next?")[0], hq_line.split(HQ_MARK)[0])

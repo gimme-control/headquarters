@@ -77,7 +77,7 @@ LOGO = """
 # Palette: terminal-native. Only ANSI names and "dim" are used, so the user's own
 # theme (dark or light) decides the real colours and the background shows through.
 ACCENT = "yellow"     # theme's orange/yellow: HQ marker, headings, active tab, focus
-USER_BG = ""  # no tint: ANSI colours cannot give a subtle background that suits every theme
+USER_BG = "on grey19"  # subtle grey highlight behind the user's messages, so they stand apart from replies
 TEXT = "default"
 DIM = "dim"        # meta lines, receipts, hints
 ERROR = "red"
