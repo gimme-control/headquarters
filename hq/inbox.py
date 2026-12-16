@@ -86,3 +86,69 @@ def update(key, add):
             "UPDATE tasks SET inbox=? WHERE id=? AND deleted=0", (1 if add else -1, item)
         ).rowcount:
             raise ValueError("Task deleted.")
+
+
+def snapshot(rows, directory, cap=25, task_cap=40, dismissed_cap=5):
+    """Compact read-only view of Inbox and Operations for chat context (bounded)."""
+    tasks = rows("SELECT * FROM tasks WHERE directory=? AND deleted=0 ORDER BY id DESC", (directory,))
+    by_id = {t["id"]: t for t in tasks}
+    decisions = [d for d in ledger(rows) if not d["task_id"] or d["task_id"] in by_id]
+    active, dismissed, _, findings = items(rows, tasks=tasks, decisions=decisions)
+    findings = {k: f for k, f in findings.items() if f["task_id"] in by_id}
+    active = [i for i in active if i[1] != "Finding" or i[0] in findings]
+    dismissed = [i for i in dismissed if i[1] != "Finding" or i[0] in findings]
+    dec = {-d["id"]: d for d in decisions}
+
+    def describe(item, is_dismissed):
+        key, kind, title = item[0], item[1], item[2]
+        task = decision = None
+        if isinstance(key, str):
+            task, kind = findings[key]["task_id"], "finding"
+        elif key < 0:
+            task = dec[key]["task_id"]
+            decision = -key
+            kind = f"{kind} question"
+            if dec[key]["inbox"] > 0:
+                kind += " (pinned)"
+        else:
+            task = key
+            kind = "pinned" if by_id[key]["inbox"] > 0 else kind
+        return {
+            "id": key, "kind": kind, "task": task, "decision": decision,
+            "title": memory.neutral_lines(title)[:120], "dismissed": is_dismissed,
+        }
+
+    inbox_part = {
+        "active_count": len(active),
+        "active": [describe(i, False) for i in active[:cap]],
+        "active_omitted": max(0, len(active) - cap),
+        "dismissed_count": len(dismissed),
+        "dismissed_recent": [describe(i, True) for i in dismissed[:dismissed_cap]],
+    }
+    parents = {}
+    for r in rows("SELECT task_id,parent FROM dependencies"):
+        parents.setdefault(r["task_id"], []).append(r["parent"])
+    ops = [
+        {
+            "id": t["id"], "title": memory.neutral_lines(t["title"])[:100], "status": t["status"],
+            "note": memory.neutral_lines(t["note"])[:200],
+            "model": t["chosen_model"] or t["launch_model"] or t["reported_model"] or "",
+            "depends_on": sorted(parents.get(t["id"], [])),
+        }
+        for t in tasks[:task_cap]
+    ]
+    trashed = rows(
+        "SELECT id,title,status FROM tasks WHERE directory=? AND deleted=1 ORDER BY id DESC",
+        (directory,),
+    )
+    return {
+        "inbox": inbox_part,
+        "operations": {
+            "tasks": ops, "tasks_omitted": max(0, len(tasks) - task_cap),
+            "trashed_count": len(trashed),
+            "trashed": [
+                {"id": t["id"], "title": memory.neutral_lines(t["title"])[:80], "status": t["status"]}
+                for t in trashed[:10]
+            ],
+        },
+    }

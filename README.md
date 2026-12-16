@@ -118,6 +118,14 @@ Type `/` in the prompt to see the commands; **Tab** completes one.
 | `/retry` | Resend your last message if it failed. |
 | `/model`, `/task`, `/inbox`, `/help` | Model picker, new task form, Inbox, shortcut sheet. |
 
+HQ can read, but not change, your Inbox and Operations state. Each chat turn includes a
+compact snapshot labelled as reference data (not instructions): active Inbox items (id,
+kind such as Required/Proposed question, blocked, review, finding or pinned, linked task or
+decision, title), a count plus the latest few dismissed items, and every non-deleted task in
+the project with status, note, model and dependencies, with trashed tasks listed separately.
+It is bounded (25 Inbox items, 40 tasks, 10 trashed); omitted items are reported as counts.
+To change Inbox or Operations, use the UI; chat has no write path to them.
+
 **Up / Down** in an empty prompt recall your earlier messages in that thread. Each reply
 shows the model that answered and the local time.
 
