@@ -228,7 +228,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         self.assertEqual(store.claim_turn()["question"], "C")
         self.assertIsNone(store.claim_turn())
 
-    async def test_failed_reply_never_queues_partial_assignment(self):
+    async def test_invalid_assignment_is_rejected_without_dropping_valid_ones(self):
         from hq.chat import run_turn, send
 
         async def malformed(*args, on_text, **kwargs):
@@ -238,8 +238,10 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         send(1, self.temp.name, "Delegate two tasks")
         with patch("hq.chat.invoke", malformed):
             await run_turn(store.claim_turn(), 5)
-        self.assertFalse(store.rows("SELECT * FROM tasks"))
-        self.assertEqual(store.rows("SELECT status FROM turns")[0]["status"], "failed")
+        self.assertEqual(len(store.rows("SELECT * FROM tasks")), 1)
+        turn = store.rows("SELECT status,answer FROM turns")[0]
+        self.assertEqual(turn["status"], "sent")
+        self.assertIn("Rejected task · Unknown legacy agent", turn["answer"])
 
     async def test_inbox_opens_completed_work_from_chat(self):
         from hq.chat import send
@@ -476,7 +478,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
             self.assertEqual(len(history), 3)
             self.assertIn("Show me feedback", history[0]["source"])
 
-    async def test_intervention_and_delegation_rollback_together(self):
+    async def test_invalid_context_line_is_rejected_alone(self):
         async def reply(*args, on_text, **kwargs):
             on_text('HQ_TASK {"title":"Check","criteria":"Verify"}')
             on_text('HQ_CONTEXT {"category":"Instruction","body":"Ship now","quote":"invented"}')
@@ -485,8 +487,10 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         with patch("hq.chat.invoke", reply):
             await chat.run_turn(store.claim_turn(), 5)
         self.assertFalse(memory.active())
-        self.assertFalse(store.rows("SELECT * FROM tasks"))
-        self.assertEqual(store.rows("SELECT status FROM turns")[0]["status"], "failed")
+        self.assertEqual(len(store.rows("SELECT * FROM tasks")), 1)
+        turn = store.rows("SELECT status,answer FROM turns")[0]
+        self.assertEqual(turn["status"], "sent")
+        self.assertIn("Rejected context", turn["answer"])
 
     async def test_worker_escalation_resume_and_autonomous_completion(self):
         tid = self.task()

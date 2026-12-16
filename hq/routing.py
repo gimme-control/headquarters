@@ -3,8 +3,10 @@
 import os
 import re
 import subprocess
+import time
 
 from .backends import claude_models, is_claude
+from . import store
 from .store import model_id
 
 
@@ -30,6 +32,40 @@ def opencode_models(directory):
         except ValueError:
             continue
     return models
+
+
+def _base(model):
+    return model.partition("#")[0]
+
+
+def record_unavailable(model):
+    """Remember a model whose upstream reported it unavailable (not Claude Code)."""
+    if model and not is_claude(model):
+        store.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
+                      (f"unavailable:{_base(model)}", str(time.time())))
+
+
+def avoid(models):
+    """Drop HQ_EXCLUDE_MODELS entries and models recently reported unavailable.
+
+    Raises ValueError if that leaves no OpenCode model from a non-empty inventory.
+    """
+    try:
+        cooldown = float(os.environ.get("HQ_MODEL_COOLDOWN", "1800"))
+    except ValueError:
+        cooldown = 1800.0
+    skip = {_base(m) for m in re.split(r"[\s,]+", os.environ.get("HQ_EXCLUDE_MODELS", "")) if m}
+    now = time.time()
+    for row in store.rows("SELECT key,value FROM meta WHERE key LIKE 'unavailable:%'"):
+        try:
+            if now - float(row["value"]) < cooldown:
+                skip.add(row["key"].removeprefix("unavailable:"))
+        except ValueError:
+            continue
+    usable = [m for m in models if is_claude(m) or _base(m) not in skip]
+    if any(not is_claude(m) for m in models) and not any(not is_claude(m) for m in usable):
+        raise ValueError("All listed OpenCode models are excluded or recently unavailable")
+    return usable
 
 
 def complexity(text):

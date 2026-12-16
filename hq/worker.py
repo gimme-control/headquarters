@@ -302,8 +302,11 @@ async def run_task(task, auto, timeout):
     denials = []
     store.event(f"Started #{task_id} · {task['name']}")
     try:
+        routed = bool(task["complexity"] and not task["route_reason"] and not task["model"])
         if task["complexity"] and not task["route_reason"]:
             models = await asyncio.to_thread(routing.available_models, task["directory"])
+            if routed:
+                models = routing.avoid(models)
             task["model"], reason = routing.route(task["complexity"], task["model"], models)
             store.execute("UPDATE tasks SET chosen_model=?,route_reason=? WHERE id=?",
                           (task["model"], reason, task_id))
@@ -326,8 +329,13 @@ async def run_task(task, auto, timeout):
                          report=report + denied(denials))
         raise
     except Exception as exc:  # noqa: BLE001 - isolate worker jobs
-        store.transition(task_id, "blocked", str(exc) or type(exc).__name__,
-                         report=report + denied(denials))
+        message = str(exc) or type(exc).__name__
+        if task["model"] and "model is unavailable" in message.lower():
+            routing.record_unavailable(task["model"])
+            store.event(f"#{task_id} · {task['model']} unavailable; routing will skip it")
+            if routed:  # let a retry route again instead of reusing the dead model
+                store.execute("UPDATE tasks SET chosen_model='',route_reason='' WHERE id=?", (task_id,))
+        store.transition(task_id, "blocked", message, report=report + denied(denials))
 
 
 async def serve(concurrency=3, auto=False, timeout=3600):

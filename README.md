@@ -92,6 +92,18 @@ Its permission mode is `acceptEdits` (or `auto` with `--auto`). Read-only work a
 `plan`, and Learn is limited to Read, Glob and Grep. Override the modes with `HQ_CLAUDE_MODE` and
 `HQ_CLAUDE_AUTO_MODE`. Your `~/.claude` and project settings, including `permissions.allow`,
 apply. Automatic routing only picks OpenCode models; Claude Code runs only when you name it.
+
+Automatic routing skips unavailable OpenCode models. A task that fails with “Model is
+unavailable” records that model (ignoring `#variant`) and routing avoids it for
+`HQ_MODEL_COOLDOWN` seconds (default 1800); a retried task is routed again. List models to
+always avoid in `HQ_EXCLUDE_MODELS` (comma or space separated, e.g. `opencode/tidepool-alpha-free`).
+If every listed OpenCode model is excluded, the task blocks with a clear message instead of
+using the OpenCode default. Explicit task models are never filtered.
+
+In chat, the requested model ID no longer has to appear in your message (the `provider/model`
+format is still validated). Each `HQ_TASK`, `HQ_CONTEXT` and `HQ_DECISION` line is saved or
+rejected on its own: valid lines are kept, a rejected line shows a `✗ Rejected …` receipt with
+the error, and assignments depending on a rejected key are rejected too.
 Retries resume the same Claude Code session, and **Session** in work details opens it with
 `claude --resume`. On a VPS, run `claude auth login` as the service user.
 

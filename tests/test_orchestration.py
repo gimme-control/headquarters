@@ -60,7 +60,9 @@ else:
 
     async def test_invalid_batch_and_blocked_parent(self):
         await self.plan(dict(title="First"), dict(title="Bad", depends_on=["missing"]))
-        self.assertFalse(store.rows("SELECT * FROM tasks"))
+        self.assertEqual([t["title"] for t in store.rows("SELECT title FROM tasks")], ["First"])
+        self.assertIn("Rejected", store.rows("SELECT answer FROM turns")[0]["answer"])
+        store.execute("DELETE FROM tasks")
         await self.plan(dict(title="First", key="x"), dict(title="Second", depends_on=["x"]))
         store.transition(store.claim()["id"], "blocked")
         self.assertIsNone(store.claim())
@@ -89,11 +91,71 @@ else:
                          ("ses_saved", "p/pinned", "Keep"))
         self.assertFalse(job["complexity"])
 
-    async def test_unrequested_model_and_forward_reference_are_atomic(self):
-        await self.plan(dict(title="First"), dict(title="Other", model="test/deep"))
-        self.assertFalse(store.rows("SELECT * FROM tasks"))
+    async def test_model_not_in_message_is_accepted(self):
+        await self.plan(dict(title="Other", model="test/deep"), question="Do the work")
+        self.assertEqual(store.rows("SELECT chosen_model FROM tasks"), [{"chosen_model": "test/deep"}])
+        await self.plan(dict(title="Bad", model="not a model"), question="Do the work")
+        self.assertIn("Use provider/model", store.rows("SELECT answer FROM turns ORDER BY id DESC")[0]["answer"])
+        self.assertEqual(len(store.rows("SELECT * FROM tasks")), 1)
+
+    async def test_invalid_lines_are_rejected_individually(self):
+        async def reply(*args, on_text, **kwargs):
+            on_text("HQ_TASK " + json.dumps(dict(key="good", title="Good", criteria="Proof")))
+            on_text("HQ_TASK " + json.dumps(dict(key="bad", title="Bad", criteria="Proof", priority=9)))
+            on_text("HQ_TASK " + json.dumps(dict(title="Child", criteria="Proof", depends_on=["bad"])))
+            on_text("HQ_TASK " + json.dumps(dict(title="Kid", criteria="Proof", depends_on=["good"])))
+            on_text("HQ_DECISION " + json.dumps(dict(kind="Required", question="Q?", task="bad")))
+            on_text("HQ_TASK {not json")
+
+        chat.send(1, str(self.root), "go")
+        with patch("hq.chat.invoke", reply):
+            await chat.run_turn(store.claim_turn(), 5)
+        turn = store.rows("SELECT status,answer FROM turns")[0]
+        self.assertEqual(turn["status"], "sent")
+        self.assertEqual([t["title"] for t in store.rows("SELECT title FROM tasks ORDER BY id")], ["Good", "Kid"])
+        self.assertEqual(turn["answer"].count("Rejected"), 4, turn["answer"])
+        self.assertIn("Invalid priority", turn["answer"])
+        self.assertIn("rejected assignment", turn["answer"])
+        self.assertFalse(store.rows("SELECT * FROM decisions WHERE question='Q?'"))
+
+    async def test_forward_reference_is_rejected_alone(self):
         await self.plan(dict(title="First", depends_on=["next"]), dict(key="next", title="Other"))
-        self.assertFalse(store.rows("SELECT * FROM tasks"))
+        self.assertEqual([t["title"] for t in store.rows("SELECT title FROM tasks")], ["Other"])
+
+    async def test_unavailable_models_are_skipped_by_routing(self):
+        from hq import routing
+        models = ["test/standard", "test/deep"]
+        self.assertEqual(routing.route("standard", "", routing.avoid(models))[0], "test/standard")
+        routing.record_unavailable("test/standard#high")
+        self.assertEqual(routing.avoid(models), ["test/deep"])
+        with patch.dict(os.environ, HQ_EXCLUDE_MODELS="test/deep, other/x"):
+            with self.assertRaises(ValueError):
+                routing.avoid(models)
+        with patch.dict(os.environ, HQ_MODEL_COOLDOWN="0"):
+            self.assertEqual(routing.avoid(models), models)
+        with patch.dict(os.environ, HQ_EXCLUDE_MODELS="test/deep", HQ_MODEL_COOLDOWN="0"):
+            self.assertEqual(routing.avoid(["test/standard", "test/deep", "claude-code/opus"]),
+                             ["test/standard", "claude-code/opus"])
+        self.assertEqual(routing.route("standard", "", ["claude-code/opus", "test/deep"])[0], "test/deep")
+
+    async def test_unavailable_failure_is_recorded_and_retry_reroutes(self):
+        from hq import routing
+        exe = self.root / "fake"
+        exe.write_text("""#!/usr/bin/env python3
+import sys, json
+if sys.argv[1] == 'models':
+    print('test/standard\\ntest/deep')
+else:
+    print(json.dumps({'type':'error','error':{'message':'Upstream request failed: Model is unavailable.'}}))
+    sys.exit(1)
+""")
+        await self.plan(dict(title="Auto", complexity="standard"))
+        await worker.run_task(store.claim(), False, 5)
+        task = store.rows("SELECT status,chosen_model,route_reason FROM tasks")[0]
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual((task["chosen_model"], task["route_reason"]), ("", ""))
+        self.assertEqual(routing.avoid(["test/standard", "test/deep"]), ["test/deep"])
+        self.assertTrue(store.rows("SELECT 1 FROM events WHERE message LIKE '%unavailable%test/standard%' OR message LIKE '%test/standard%unavailable%'"))
 
     async def test_fallback_and_unavailable_override(self):
         from hq.routing import route
@@ -105,9 +167,9 @@ else:
             await worker.run_task(store.claim(), False, 5)
         self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "blocked")
 
-    async def test_override_must_match_full_model_version(self):
+    async def test_override_is_stored_exactly_even_if_not_in_message(self):
         question = "Use test/fast-5.4."
-        await self.plan(dict(title="Wrong version", model="test/fast-5"), question=question)
-        self.assertFalse(store.rows("SELECT chosen_model FROM tasks"))
+        await self.plan(dict(title="Other version", model="test/fast-5"), question=question)
         await self.plan(dict(title="Exact version", model="test/fast-5.4"), question=question)
-        self.assertEqual(store.rows("SELECT chosen_model FROM tasks"), [{"chosen_model": "test/fast-5.4"}])
+        self.assertEqual([r["chosen_model"] for r in store.rows("SELECT chosen_model FROM tasks ORDER BY id")],
+                         ["test/fast-5", "test/fast-5.4"])
