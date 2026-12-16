@@ -43,18 +43,18 @@ from .worker import evidence, log_path
 
 PRIORITY = {1: "Critical", 2: "High", 3: "Normal"}
 COLORS = {
-    "Critical": "#ff8585",
-    "High": "#f4c477",
-    "blocked": "#ff8585",
-    "review": "#f4c477",
-    "running": "#67d9be",
-    "done": "#8294aa",
-    "Required": "#ff8585",
-    "Proposed": "#f4c477",
-    "Finding": "#8dcaba",
-    "Made": "#67d9be",
-    "Involve me": "#f4c477",
-    "Keep me informed": "#67d9be",
+    "Critical": "red",
+    "High": "bright_yellow",
+    "blocked": "red",
+    "review": "bright_yellow",
+    "running": "green",
+    "done": "blue",
+    "Required": "red",
+    "Proposed": "bright_yellow",
+    "Finding": "cyan",
+    "Made": "green",
+    "Involve me": "bright_yellow",
+    "Keep me informed": "green",
 }
 PAGES = {
     "briefing": ("Chat", "attention"),
@@ -67,19 +67,20 @@ HIDDEN_PAGES = ("context",)
 TAB_PAGES = [page for page in PAGES if page not in HIDDEN_PAGES]
 
 LOGO = """
-[#888888]█                     █[/#888888][#eeeeee]                          ▄[/#eeeeee]
-[#888888]█▀▀▀█ █▀▀▀█ ▀▀▀▀█ █▀▀▀█[/#888888][#eeeeee] █▀▀▀█ █   █ ▀▀▀▀█ █▀▀▀█ ▀█▀▀▀ █▀▀▀█ █▀▀▀█ █▀▀▀▀[/#eeeeee]
-[#888888]█   █ █▀▀▀▀ █▀▀▀█ █   █[/#888888][#eeeeee] █   █ █   █ █▀▀▀█ █      █    █▀▀▀▀ █     ▀▀▀▀█[/#eeeeee]
-[#888888]▀   ▀ ▀▀▀▀▀ ▀▀▀▀▀ ▀▀▀▀▀[/#888888][#eeeeee] ▀▀▀▀█ ▀▀▀▀▀ ▀▀▀▀▀ ▀      ▀▀▀▀ ▀▀▀▀▀ ▀     ▀▀▀▀▀[/#eeeeee]
-[#eeeeee]                            ▀[/#eeeeee]""".strip()
+[dim]█                     █[/dim][default]                          ▄[/default]
+[dim]█▀▀▀█ █▀▀▀█ ▀▀▀▀█ █▀▀▀█[/dim][default] █▀▀▀█ █   █ ▀▀▀▀█ █▀▀▀█ ▀█▀▀▀ █▀▀▀█ █▀▀▀█ █▀▀▀▀[/default]
+[dim]█   █ █▀▀▀▀ █▀▀▀█ █   █[/dim][default] █   █ █   █ █▀▀▀█ █      █    █▀▀▀▀ █     ▀▀▀▀█[/default]
+[dim]▀   ▀ ▀▀▀▀▀ ▀▀▀▀▀ ▀▀▀▀▀[/dim][default] ▀▀▀▀█ ▀▀▀▀▀ ▀▀▀▀▀ ▀      ▀▀▀▀ ▀▀▀▀▀ ▀     ▀▀▀▀▀[/default]
+[default]                            ▀[/default]""".strip()
 
 
-# Palette: the terminal's own background shows through; colour is used sparingly.
-ACCENT = "#d9825b"     # warm orange: HQ marker, headings, active tab, focus
-USER_BG = "on #2d2d2d"  # subtle grey highlight behind the user's messages
-TEXT = "#e8e8e8"
-DIM = "#999999"        # meta lines, receipts, hints
-ERROR = "#ff8585"
+# Palette: terminal-native. Only ANSI names and "dim" are used, so the user's own
+# theme (dark or light) decides the real colours and the background shows through.
+ACCENT = "yellow"     # theme's orange/yellow: HQ marker, headings, active tab, focus
+USER_BG = ""  # no tint: ANSI colours cannot give a subtle background that suits every theme
+TEXT = "default"
+DIM = "dim"        # meta lines, receipts, hints
+ERROR = "red"
 # Reply marker. U+25CF is not an emoji and has no emoji presentation, so terminals
 # draw it from the text font in exactly one cell (U+23FA could fall back to a
 # double-width emoji glyph and overlap the reply).
@@ -243,7 +244,7 @@ def shortcut_sheet():
     for section, rows in SHORTCUTS:
         lines.append(Text(section, "bold " + ACCENT))
         for key, action in rows:
-            lines.append(Text(f"  {key:<{width}}", "#dddddd") + Text(action, "#a5a5a5"))
+            lines.append(Text(f"  {key:<{width}}", "default") + Text(action, "dim"))
         lines.append(Text(""))
     return Group(*lines[:-1])
 
@@ -454,8 +455,8 @@ class Prompt(TextArea):
         found = self.matches()
         hint = self.screen.query_one("#slash", Static)
         hint.display = bool(found)
-        hint.update(Text("\n".join(f"{c:<8} {COMMANDS[c]}" for c in found), "#9a9a9a")
-                    + Text("   Tab completes", "#666666"))
+        hint.update(Text("\n".join(f"{c:<8} {COMMANDS[c]}" for c in found), "dim")
+                    + Text("   Tab completes", "dim"))
 
     def action_newline(self):
         self.replace("\n", *sorted(self.selection), maintain_selection_offset=False)
@@ -556,7 +557,7 @@ class Form(ModalScreen):
         self.dismiss(True)
 
 
-TOOL_MARK = "#67d9be"  # Claude Code draws tool calls with a green dot
+TOOL_MARK = "green"  # Claude Code draws tool calls with a green dot
 BACKEND_LABELS = {
     "claude": "Claude Code stream-json",
     "claude-translated": "Claude Code summary log",
@@ -607,9 +608,9 @@ def tool_block(item, expanded):
                 shown = rows[0][:session.INPUT_PREVIEW]
                 if len(rows) > 1 or len(rows[0]) > session.INPUT_PREVIEW:
                     shown += f" … (+{len(value) - len(shown)} chars)"
-            lines.append(Text(f"{name}: ", DIM) + Text(shown, "#bbbbbb"))
+            lines.append(Text(f"{name}: ", DIM) + Text(shown, "default"))
     elif data is not None:
-        lines.append(Text(str(data), "#bbbbbb"))
+        lines.append(Text(str(data), "default"))
     return marked(Text("● ", TOOL_MARK), Group(*lines))
 
 
@@ -622,7 +623,7 @@ def session_item(item, expanded=False):
         return tool_block(item, expanded)
     if kind == "result":
         text = item.get("text") or ""
-        style = ERROR if item.get("error") else "#bbbbbb"
+        style = ERROR if item.get("error") else "default"
         if text.strip():
             body, hidden = clip(text, session.PREVIEW_LINES, expanded)
             content = Text(body, style)
@@ -727,7 +728,7 @@ class SessionView(ModalScreen):
 
     def update_head(self, task):
         head = Text(f"Session · #{self.tid} · ", ACCENT)
-        head.append(f"{task['status']}", COLORS.get(task["status"], "#aaaaaa"))
+        head.append(f"{task['status']}", COLORS.get(task["status"], "dim"))
         head.append(" · read only", DIM)
         head.append(" · following" if self.follow else " · paused, G to follow", DIM)
         head.append(f"\n{BACKEND_LABELS.get(self.kind, 'Waiting for a source')}", DIM)
@@ -737,7 +738,7 @@ class SessionView(ModalScreen):
             waiting = task["status"] in ("queued", "running", "stopping")
             head.append("\nWaiting for events…" if waiting else "\nNo session events captured.", TEXT)
         if self.note:
-            head.append(f"\nGap: {self.note}", "#d8b58b")
+            head.append(f"\nGap: {self.note}", "bright_yellow")
         if self.error:
             head.append(f"\n{self.error}", ERROR)
         self.query_one("#session-head", Static).update(head)
@@ -889,16 +890,16 @@ class Detail(ModalScreen):
         self.pending = questions[0] if questions else None
         paused = self.pending and self.pending["kind"] == "Required"
         agent = t["assigned"] or (f"Agent #{self.tid}" if t["complexity"] else t["name"])
-        summary = Text(f"#{self.tid} · {state} · ", COLORS.get(state, "#aaaaaa"))
-        summary.append(f"{agent} · {work_model(t)}\n", "bold #eeeeee")
+        summary = Text(f"#{self.tid} · {state} · ", COLORS.get(state, "dim"))
+        summary.append(f"{agent} · {work_model(t)}\n", "bold default")
         if paused:
             question = memory.decision_question(self.pending)
-            summary.append(f"Required #{self.pending['id']} · {question}\n", "#ff8585")
+            summary.append(f"Required #{self.pending['id']} · {question}\n", "red")
         elif t["note"]:
-            summary.append(f"Result · {memory.neutral_lines(t['note'])}\n", "#d8b58b")
+            summary.append(f"Result · {memory.neutral_lines(t['note'])}\n", "bright_yellow")
         elif t["activity"]:
-            summary.append(f"Activity · {memory.neutral_lines(t['activity'])}\n", "#67d9be")
-        summary.append(memory.neutral(t["title"], "Work") + "\n", "bold #eeeeee")
+            summary.append(f"Activity · {memory.neutral_lines(t['activity'])}\n", "green")
+        summary.append(memory.neutral(t["title"], "Work") + "\n", "bold default")
         parents = self.app.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
                                 WHERE d.task_id=? ORDER BY p.id""", (self.tid,))
         mode = "read only" if t["read_only"] else "exclusive"
@@ -908,13 +909,13 @@ class Detail(ModalScreen):
         if t["launch_model"] is not None:
             summary.append(f"Attempt {t['attempt']} · CLI: {t['launch_model'] or 'default'}"
                            f" · Reported: {t['reported_model'] or 'unknown'}\n")
-        summary.append(f"{t['directory']} · {t['updated']} UTC\n", "#999999")
+        summary.append(f"{t['directory']} · {t['updated']} UTC\n", "dim")
         if parents:
             summary.append("Depends on: " + ", ".join(f"#{p['id']} {p['status']}" for p in parents) + "\n")
         cloud = self.app.cloud
         path = f"{cloud.home}/logs/task-{self.tid}.log" if cloud else log_path(self.tid)
-        summary.append(f"Session: {t['session'] or '—'}\nLog: {path}\n", "#999999")
-        summary.append("Criteria · " + memory.neutral_lines(t["criteria"]), "#dddddd")
+        summary.append(f"Session: {t['session'] or '—'}\nLog: {path}\n", "dim")
+        summary.append("Criteria · " + memory.neutral_lines(t["criteria"]), "default")
         for row in decisions:
             if paused and row == self.pending:
                 continue
@@ -922,9 +923,9 @@ class Detail(ModalScreen):
             label = f"\n{row['kind']} #{row['id']} · {question}"
             if row["answer"]:
                 label += f" → {row['answer']} · {row['source']}"
-            summary.append(label, COLORS.get(row["kind"], "#bbbbbb"))
+            summary.append(label, COLORS.get(row["kind"], "default"))
         for item in self.app.rows("SELECT * FROM findings WHERE task_id=? ORDER BY id DESC", (self.tid,)):
-            summary.append(f"\nFinding #{item['id']} · {memory.neutral(item['message'])}", "#8dcaba")
+            summary.append(f"\nFinding #{item['id']} · {memory.neutral(item['message'])}", "cyan")
         self.query_one("#summary", Static).update(summary)
         self.query_one("#summary").tooltip = str(path)
         area = self.query_one("#log", VerticalScroll)
@@ -994,11 +995,11 @@ class Detail(ModalScreen):
                 await self.app.write("transition", id=self.tid, status="stop", note="Paused by operator.")
             self.dismiss()
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
-            self.query_one("#summary", Static).update(Text(str(exc), "#ff8585"))
+            self.query_one("#summary", Static).update(Text(str(exc), "red"))
 
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-PULSE = ("#8c5a43", "#b36e4f", ACCENT, "#b36e4f")
+PULSE = ("dim yellow", "yellow", "bold yellow", "yellow")
 
 
 class HQ(App):
@@ -1080,10 +1081,12 @@ class HQ(App):
                                     for mode, label in study.CHIPS:
                                         yield Button(label, id=f"lesson-{mode}")
                                 with Vertical(id="composer"):
-                                    yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
+                                    with Horizontal(id="input-row"):
+                                        yield Static(">", id="caret")
+                                        yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
                                     yield Static(id="slash", markup=False)
                                     yield Static(id="role")
-                        yield Static("Inbox  [#888888]↵ open   e learn   x dismiss   2 all[/]", id="attention-title")
+                        yield Static("Inbox  [dim]↵ open   e learn   x dismiss   2 all[/]", id="attention-title")
                     else:
                         yield Static(title, classes="heading")
                     yield Rows(id=table, cursor_type="row", show_header=page != "briefing")
@@ -1331,11 +1334,11 @@ class HQ(App):
         agent = self.roles[self.role_id]
         if self.topic:
             label = "My take · HQ tests your view" if self.learn_mode == "challenge" else "Ask about this item"
-            line = Text(label, style="bold #8dcaba")
-            line.append("   discussion only · can't assign work · Esc → HQ", "#999999")
+            line = Text(label, style="bold cyan")
+            line.append("   discussion only · can't assign work · Esc → HQ", "dim")
             self.query_one("#role", Static).update(line)
             return
-        line = Text("Ctrl+T  " + (agent["model"] or "OpenCode default") + " ▾", "#999999")
+        line = Text("Ctrl+T  " + (agent["model"] or "OpenCode default") + " ▾", "dim")
         self.query_one("#role", Static).update(line)
 
     @on(Click, "#role")
@@ -1533,11 +1536,11 @@ class HQ(App):
         pending = sum(not d["answer"] for d in decisions)
         heartbeat = self.rows("SELECT value FROM meta WHERE key='heartbeat'")
         online = heartbeat and time.time() - float(heartbeat[0]["value"]) < 8
-        worker = "[#9acb91]●[/] online" if online else "[#d8af81]○[/] offline  ·  hq start"
+        worker = "[green]●[/] online" if online else "[bright_yellow]○[/] offline  ·  hq start"
         if self.cloud:
-            worker = ("[#9acb91]●[/] cloud" if online else "[#d8af81]○[/] cloud · worker offline")
+            worker = ("[green]●[/] cloud" if online else "[bright_yellow]○[/] cloud · worker offline")
             if not self.cloud.connected:
-                worker = "[#d8af81]○[/] reconnecting · cached"
+                worker = "[bright_yellow]○[/] reconnecting · cached"
         summary = "   ".join(
             f"[@click=app.goto('{page}')]{n} {label}[/]"
             for n, label, page in [
@@ -1549,7 +1552,7 @@ class HQ(App):
             ]
             if n
         )
-        status = Text.from_markup(f"{summary}   {worker}   [@click=app.shortcuts][#999999]? keys[/][/]")
+        status = Text.from_markup(f"{summary}   {worker}   [@click=app.shortcuts][dim]? keys[/][/]")
         self.query_one("#stats", Static).update(status)
         folder = self.directory if self.cloud else self.directory.replace(str(Path.home()), "~", 1)
         room = self.size.width - status.cell_len - 25
@@ -1572,8 +1575,8 @@ class HQ(App):
         self.fill("decisions", columns, shown, "No dismissed items." if self.dismissed else
                   "Inbox clear. Press 3 for Operations and p to add work.")
         self.query_one("#decisions .heading", Static).update(
-            f"Dismissed · {len(shown)}    [#999999]x restore   v inbox[/]" if self.dismissed else
-            f"Inbox · {len(shown)}    [#999999]↵ open   x dismiss without acting[/]"
+            f"Dismissed · {len(shown)}    [dim]x restore   v inbox[/]" if self.dismissed else
+            f"Inbox · {len(shown)}    [dim]↵ open   x dismiss without acting[/]"
         )
         self.query_one("#learn-decisions").display = bool(shown)
         self.query_one("#seen-decisions").display = bool(shown)
@@ -1586,9 +1589,9 @@ class HQ(App):
         self.query_one("#bin-tasks", Button).label = "Work z" if self.trash else "Trash z"
         self.query_one("#history-tasks", Button).label = "Work v" if self.history else "History v"
         self.query_one("#tasks .heading", Static).update(
-            "Trash    [#999999]r restore   z back to work[/]" if self.trash else
-            "Decision history    [#999999]↵ inspect or override   e learn   v work[/]" if self.history
-            else "Operations    [#999999]↵ inspect   p add to inbox   v history[/]"
+            "Trash    [dim]r restore   z back to work[/]" if self.trash else
+            "Decision history    [dim]↵ inspect or override   e learn   v work[/]" if self.history
+            else "Operations    [dim]↵ inspect   p add to inbox   v history[/]"
         )
         if self.trash:
             deleted = self.rows("SELECT * FROM tasks WHERE deleted=1 ORDER BY id DESC")
@@ -1639,7 +1642,7 @@ class HQ(App):
             "Archived context · x restore · v active" if self.archived else "Context · x archive · v archived"
         )
         self.query_one("#recent", Static).update(
-            f"Recent activity   [#999999]{counts['done']} completed · {len(decisions) - pending} decisions made · {counts['running']} running[/]"
+            f"Recent activity   [dim]{counts['done']} completed · {len(decisions) - pending} decisions made · {counts['running']} running[/]"
         )
         events = self.rows("SELECT * FROM events ORDER BY id DESC LIMIT 4")
         self.query_one("#feed", Static).update(

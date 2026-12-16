@@ -4,14 +4,14 @@ Screen {
     color: ansi_default;
     scrollbar-size: 1 1;
     scrollbar-background: ansi_default;
-    scrollbar-color: #4a4a4a;
+    scrollbar-color: ansi_bright_black;
 }
 TabbedContent, ContentSwitcher, TabPane { height: 1fr; }
 Tabs { dock: top; height: 3; padding: 1 0; background: ansi_default; }
 Tabs #tabs-list { align-horizontal: center; }
 Tabs Underline { display: none; }
-Tab { color: #9a9a9a; padding: 0 2; background: ansi_default; }
-Tab.-active, Tabs:focus Tab.-active { color: #1a1a1a; text-style: bold; background: #d9825b; }
+Tab { color: ansi_default; text-style: dim; padding: 0 2; background: ansi_default; }
+Tab.-active, Tabs:focus Tab.-active { color: ansi_yellow; text-style: bold underline; background: ansi_default; }
 TabPane { padding: 1 3 1 3; align-horizontal: center; }
 TabPane > * { width: 100%; }
 
@@ -22,66 +22,74 @@ TabPane > * { width: 100%; }
 #conversation { width: 100%; height: 1fr; scrollbar-size: 0 0; }
 #notifications { height: 60vh; }
 #logo { width: 71; height: 5; margin-bottom: 1; }
-#composer { width: 100%; height: auto; max-height: 18; padding: 0 2; background: ansi_default; border-left: thick #5c5c5c; }
-#composer:focus-within { border-left: thick #d9825b; background: ansi_default; }
-#prompt, #prompt:focus { height: auto; min-height: 1; max-height: 6; padding: 0; background: transparent; border: none; }
-#role { margin-top: 1; height: 1; }
+#composer { width: 100%; height: auto; max-height: 18; padding: 0 1; background: ansi_default; border: round ansi_bright_black; }
+#composer:focus-within { border: round ansi_yellow; }
+#input-row { height: auto; }
+#caret { width: 2; height: 1; color: ansi_yellow; text-style: bold; }
+#prompt, #prompt:focus { width: 1fr; height: auto; min-height: 1; max-height: 6; padding: 0; background: ansi_default; color: ansi_default; border: none; }
+#role { height: 1; }
 #welcome.compact { height: auto; }
 #welcome.compact #logo { display: none; }
-#attention-title, #recent { margin: 1 0; text-style: bold; color: #d7d7d7; }
+#attention-title, #recent { margin: 1 0; text-style: bold; color: ansi_default; }
 #attention-title { margin-bottom: 0; }
 #recent { margin-bottom: 0; }
-#feed { height: auto; max-height: 4; overflow-y: auto; color: #999999; }
-#statusline { height: 1; padding: 0 2; color: #999999; }
-#mode { width: auto; max-width: 17; height: 1; color: #d9825b; margin-right: 2; }
+#feed { height: auto; max-height: 4; overflow-y: auto; color: ansi_default; text-style: dim; }
+#statusline { height: 1; padding: 0 2; color: ansi_default; text-style: dim; }
+#mode { width: auto; max-width: 17; height: 1; color: ansi_yellow; margin-right: 2; }
 #directory-label { width: 1fr; height: 1; }
 #stats { width: auto; max-width: 85%; height: 1; }
 
-.heading { height: 1; color: #eeeeee; text-style: bold; margin-bottom: 1; }
-.empty { height: 1fr; content-align: center middle; color: #999999; }
-DataTable { height: 1fr; background: transparent; }
-DataTable > .datatable--header { background: ansi_default; color: #999999; text-style: none; }
+.heading { height: 1; color: ansi_default; text-style: bold; margin-bottom: 1; }
+.empty { height: 1fr; content-align: center middle; color: ansi_default; text-style: dim; }
+DataTable { height: 1fr; background: ansi_default; color: ansi_default; }
+DataTable > .datatable--header { background: ansi_default; color: ansi_default; text-style: dim; }
 DataTable > .datatable--cursor, DataTable:focus > .datatable--cursor {
-    background: #3a2c25; color: #f3c3a8; text-style: none;
+    background: ansi_default; color: ansi_yellow; text-style: bold reverse;
 }
-DataTable > .datatable--hover { background: #2d2d2d; }
+DataTable > .datatable--hover { background: ansi_default; text-style: underline; }
 TabPane > Horizontal, .panel > Horizontal { height: 1; margin-top: 1; }
-Button, Button:focus, Button:hover { height: 1; border: none; margin-right: 1; min-width: 8; padding: 0 1; background: #272727; color: #cccccc; }
-Button.-primary { background: #d9825b; color: #1a1a1a; }
-Button:focus, Button:hover { background: #e4e4e4; color: #1a1a1a; }
+Button, Button:focus, Button:hover { height: 1; border: none; margin-right: 1; min-width: 8; padding: 0 1; background: ansi_default; color: ansi_default; text-style: none; }
+Button.-primary { color: ansi_yellow; text-style: bold; }
+Button:focus, Button:hover { text-style: reverse; }
 
-ModalScreen { align: center middle; background: #000000b0; }
-ModelPicker OptionList { height: 50vh; background: #191919; border: none; }
-#model-help { color: #aaaaaa; }
-.panel { width: 90%; height: auto; max-height: 94%; background: #191919; padding: 1 2; }
+ModalScreen { align: center middle; background: ansi_default; }
+ModelPicker OptionList { height: 50vh; background: ansi_default; color: ansi_default; border: none; }
+#model-help { color: ansi_default; text-style: dim; }
+.panel { width: 90%; height: auto; max-height: 94%; background: ansi_default; border: round ansi_bright_black; padding: 0 2; }
 .panel > VerticalScroll { height: auto; max-height: 65vh; }
 Shortcuts VerticalScroll { height: auto; max-height: 80vh; }
 #detail { width: 96%; height: 94%; }
 #overview { height: 42%; margin-bottom: 1; }
-#overview:focus { background: #2b2420; }
+#overview:focus { border-left: thick ansi_yellow; }
 #detail Button, TabPane > Horizontal Button { min-width: 0; margin-right: 0; }
 TabPane > Horizontal Button { padding: 0 1; margin-right: 0; }
 #tasks Button { width: auto; }
 #tasks.narrow #settings-tasks { display: none; }
 #tasks.narrow #new-tasks { display: none; }
-#trash-tasks { color: #ff9898; }
-Label { color: #a5a5a5; }
-.history { color: #999999; height: auto; margin-top: 1; }
-Input, Input:focus, SelectCurrent, Select:focus SelectCurrent { border: none; height: 1; padding: 0 1; background: #252525; }
+#trash-tasks { color: ansi_red; }
+Label { color: ansi_default; text-style: dim; }
+.history { color: ansi_default; text-style: dim; height: auto; margin-top: 1; }
+Input, Input:focus, SelectCurrent, Select:focus SelectCurrent { border: none; border-left: thick ansi_bright_black; height: 1; padding: 0 1; background: ansi_default; color: ansi_default; }
 Select { height: 1; margin: 0; }
-TextArea, TextArea:focus { height: 3; border: none; padding: 0 1; background: #252525; }
-Input:focus, TextArea:focus, Select:focus SelectCurrent { background: #3a2f29; }
+TextArea, TextArea:focus { height: 3; border: none; border-left: thick ansi_bright_black; padding: 0 1; background: ansi_default; color: ansi_default; }
+Input:focus, TextArea:focus, Select:focus SelectCurrent { border-left: thick ansi_yellow; }
 #log { height: 1fr; background: ansi_default; padding: 1 2; }
-#error { color: #ff8585; }
+#error { color: ansi_red; }
 #thread-bar { height: 1; margin-bottom: 1; }
 #thread-title { width: 1fr; height: 1; }
 #thread-bar Button { min-width: 0; margin: 0; }
 #latest { height: auto; }
 #learn-chips { height: 1; margin-bottom: 1; }
-#learn-chips Button { min-width: 0; margin-right: 1; padding: 0; background: transparent; color: #cfcfcf; }
+#learn-chips Button { min-width: 0; margin-right: 1; padding: 0; background: ansi_default; color: ansi_default; }
 #slash { height: auto; margin-top: 1; }
-#learn-chips #lesson-choose { color: #82d6bc; background: #1d312d; }
+#learn-chips #lesson-choose { color: ansi_cyan; text-style: bold; }
 #session { width: 96%; height: 94%; }
 #session-head { height: auto; max-height: 6; margin-bottom: 1; }
 #session-log { height: 1fr; background: ansi_default; border: none; padding: 0 1; overflow-x: hidden; }
 #session-hint { height: auto; margin-top: 1; }
+/* Prompt cursor and selection follow the terminal's colours. */
+TextArea > .text-area--cursor { background: ansi_default; color: ansi_default; text-style: reverse; }
+TextArea > .text-area--cursor-line { background: ansi_default; }
+TextArea > .text-area--selection { background: ansi_default; text-style: reverse; }
+TextArea > .text-area--gutter, TextArea > .text-area--cursor-gutter { background: ansi_default; color: ansi_default; }
+* { link-color: ansi_default; link-background: ansi_default; link-color-hover: ansi_yellow; link-background-hover: ansi_default; link-style: underline; }

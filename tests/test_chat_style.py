@@ -66,12 +66,14 @@ class ChatStyle(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(user.startswith("> "))
         self.assertTrue(any(line.startswith(HQ_MARK + " ") for line in lines))
         self.assertNotIn(HQ_MARK, user)
-        # The user line carries the grey highlight; HQ lines do not.
-        r, g, b = rgb(USER_BG.removeprefix("on "))
-        self.assertIn(f"48;2;{r};{g};{b}", styled)
+        # Terminal-native: markers use ANSI colours (no fixed RGB), and the user
+        # marker is the accent while the HQ bullet stays in the default colour.
+        self.assertEqual(USER_BG, "")
+        self.assertNotIn("48;2;", styled)
+        user_styled = next(l for l in styled.splitlines() if "What next?" in l)
         hq_line = next(l for l in styled.splitlines() if HQ_MARK in l)
-        self.assertNotIn(f"48;2;{r};{g};{b}", hq_line)
-        self.assertIn("38;2;{};{};{}".format(*rgb(ACCENT)), hq_line)
+        self.assertNotEqual(user_styled.split("What next?")[0], hq_line.split(HQ_MARK)[0])
+        self.assertNotIn("38;2;", styled.split("Plan")[0])
 
     def test_reply_marker_is_single_width(self):
         # U+23FA (the old marker) is an emoji that some terminals draw two cells
@@ -97,22 +99,25 @@ class ChatStyle(unittest.IsolatedAsyncioTestCase):
                 if line not in (user, hq):
                     self.assertEqual(line[:GUTTER], " " * GUTTER, line)
 
-    def test_palette_contrast_on_dark_terminals(self):
-        user_bg = USER_BG.removeprefix("on ")
-        for bg in ("#000000", "#1e1e1e", user_bg):
-            self.assertGreaterEqual(contrast(TEXT, bg), 7, bg)
-            self.assertGreaterEqual(contrast(DIM, bg), 4.5, bg)
-            self.assertGreaterEqual(contrast(ACCENT, bg), 4.5, bg)
+    def test_palette_is_terminal_native(self):
+        for colour in (ACCENT, TEXT, DIM):
+            self.assertNotIn("#", colour)
+        import re
+        from pathlib import Path as P
+        root = P(__file__).resolve().parents[1] / "hq"
+        for name in ("ui.py", "ui.tcss"):
+            body = (root / name).read_text()
+            body = body.split('LOGO = """')[0] + body.split('""".strip()')[-1] if name == "ui.py" else body
+            self.assertEqual(re.findall(r"#[0-9a-fA-F]{6}\b", body), [], name)
 
     def test_receipts_and_meta_dimmed_and_split(self):
         body, receipts = split_receipts(ANSWER)
         self.assertEqual(len(receipts), 2)
         self.assertNotIn("↳", body)
         _, styled = render([turn()])
-        r, g, b = rgb(DIM)
         for marker in ("↳ #3", "Rejected context", "m · 10:00"):
             line = next(l for l in styled.splitlines() if marker in l)
-            self.assertIn(f"38;2;{r};{g};{b}", line, marker)
+            self.assertIn("\x1b[2m", line, marker)  # SGR 2 = dim
 
     def test_turn_spacing_and_waiting(self):
         waiting = []
