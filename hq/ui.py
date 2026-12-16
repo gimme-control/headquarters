@@ -30,10 +30,10 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import bridge, inbox, learning, memory, store
+from . import backends, bridge, inbox, learning, memory, store
 from .cli import ensure_worker
 from .routing import available_models
-from .study import Study
+from . import study
 from .worker import evidence, log_path
 
 PRIORITY = {1: "Critical", 2: "High", 3: "Normal"}
@@ -104,6 +104,14 @@ def work_model(task):
     return "Auto at dispatch" if task["complexity"] else task["model"] or "OpenCode default"
 
 
+class Rows(DataTable):
+    """Single click highlights a row, double click opens it."""
+
+    def on_click(self, event):
+        if event.chain == 2 and self.row_count:
+            self.call_after_refresh(self.action_select_cursor)
+
+
 class Shortcuts(ModalScreen):
     BINDINGS: ClassVar = [("escape,q,question_mark", "dismiss", "Back")]
 
@@ -127,7 +135,11 @@ class Shortcuts(ModalScreen):
                 "Operations    p add to Inbox · s stop · Delete move to Trash\n"
                 "              z trash / work · r restore in Trash · v history\n"
                 "Inbox         d decide · x dismiss / restore · v dismissed\n"
-                "Learn         1–3 depth · t tradeoffs · i ask · p my take · d decide\n"
+                "Learn (Chat)  B brief · U understand · D deep · T tradeoffs · i ask\n"
+                "              p my take · d decide · w work · K background · Esc → HQ\n"
+                "y             Copy latest reply (Chat) or summary / log (work details)\n"
+                "Mouse         Click tabs, buttons, counts · double-click opens a row\n"
+                "              Shift+drag selects text in most terminals\n"
                 "Context       x archive/restore · v switch list\n"
                 "Ctrl-J/K      Next / previous field     Ctrl-S  Save\n"
                 "?             Toggle this help"
@@ -152,7 +164,7 @@ class Updates(ModalScreen):
     def compose(self):
         with Vertical(classes="panel"):
             yield Static("Notifications    ·    Enter to inspect task", classes="heading")
-            yield DataTable(id="notifications", cursor_type="row", show_header=False)
+            yield Rows(id="notifications", cursor_type="row", show_header=False)
 
     def on_mount(self):
         table = self.query_one(DataTable)
@@ -196,7 +208,7 @@ class ModelPicker(ModalScreen):
             yield Label("Current: " + (self.current or self.default), markup=False)
             yield Input(placeholder="Search or enter provider/model#variant")
             yield OptionList()
-            yield Static("Loading OpenCode models…", id="model-help")
+            yield Static("Loading models…", id="model-help")
 
     def on_mount(self):
         self.filter_models("")
@@ -373,6 +385,10 @@ class Detail(ModalScreen):
         if event.key == "f":
             (log if overview.has_focus else overview).focus()
             return
+        if event.key == "y":
+            summary = str(self.query_one("#summary", Static).renderable)
+            self.app.copy_text(summary if overview.has_focus else self.output or "")
+            return
         action = {"s": "stop", "r": "retry", "d": "decide", "e": "learn"}.get(event.key)
         if action:
             button = self.query_one("#" + action, Button)
@@ -404,7 +420,7 @@ class Detail(ModalScreen):
                     ("stop", "Stop s"),
                     ("retry", "Retry r"),
                     ("decide", "Decide d"),
-                    ("open", "OpenCode"),
+                    ("open", "Session"),
                     ("editor", "Editor"),
                     ("close", "Back q"),
                 ]:
@@ -509,7 +525,7 @@ class Detail(ModalScreen):
                 cmd = (
                     shlex.split(os.environ.get("EDITOR") or "nvim") + [t["directory"]]
                     if action == "editor"
-                    else [os.environ.get("HQ_OPENCODE", "opencode"), "--session", t["session"]]
+                    else backends.resume_command(t)
                 )
                 cloud = self.app.cloud
                 if cloud:
@@ -595,10 +611,17 @@ class HQ(App):
                 with TabPane(f"{i} {title}", id=page):
                     if page == "briefing":
                         with Vertical(id="chat-column"):
+                            with Horizontal(id="thread-bar"):
+                                yield Static(id="thread-title", markup=False)
+                                yield Button("× HQ", id="leave-thread")
                             with VerticalScroll(id="conversation"):
                                 yield Static(id="transcript", markup=False)
+                                yield Static(id="latest", markup=False)
                             with Vertical(id="welcome"):
                                 yield Static(LOGO, id="logo")
+                                with Horizontal(id="learn-chips"):
+                                    for mode, label in study.CHIPS:
+                                        yield Button(label, id=f"lesson-{mode}")
                                 with Vertical(id="composer"):
                                     yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
                                     yield Static(id="role")
@@ -606,7 +629,7 @@ class HQ(App):
                         yield Static("Inbox  [#888888]↵ open   e learn   x dismiss   2 all[/]", id="attention-title")
                     else:
                         yield Static(title, classes="heading")
-                    yield DataTable(id=table, cursor_type="row", show_header=page != "briefing")
+                    yield Rows(id=table, cursor_type="row", show_header=page != "briefing")
                     yield Static(id=f"empty-{page}", classes="empty")
                     if page == "briefing":
                         yield Static("Recent activity", id="recent")
@@ -649,6 +672,13 @@ class HQ(App):
         self.cache = {}
         self.role_id = None
         self.thread = None
+        self.topic = ""
+        self.topic_finding = None
+        self.learn_mode = "ask"
+        self.subject = (None, None)
+        self.latest_reply = ""
+        # Back from Ctrl+Z / fg or an editor: the terminal was cleared, so repaint everything.
+        self.app_resume_signal.subscribe(self, self.redraw)
         self.briefing = False
         self.archived = False
         self.history = False
@@ -663,6 +693,37 @@ class HQ(App):
         else:
             self.set_interval(2, lambda: self.is_running and self.action_refresh_data())
             self.set_interval(0.5, lambda: self.is_running and self.refresh_chat())
+
+    def redraw(self, _app=None):
+        def paint():
+            for screen in self.screen_stack:
+                screen.refresh(layout=True, repaint=True)
+            self.refresh(layout=True, repaint=True)
+
+        self.call_after_refresh(paint)
+
+    def copy_text(self, text):
+        if text.strip():
+            self.copy_to_clipboard(text)
+            self.notify("Copied", timeout=2)
+
+    def action_goto(self, page):
+        if self.screen is self.board:
+            self.query_one(TabbedContent).active = page
+            self.focus_page(page)
+
+    def action_briefing(self):
+        if self.screen is self.board:
+            self.leave_topic()
+            self.query_one(TabbedContent).active = "briefing"
+            self.briefing = not self.briefing
+            self.thread = None
+            self.refresh_chat()
+            self.focus_page("briefing")
+
+    def action_shortcuts(self):
+        if self.screen is self.board:
+            self.push_screen(Shortcuts())
 
     def on_resize(self, event):
         if hasattr(self, "board"):
@@ -690,6 +751,19 @@ class HQ(App):
             if y is not None:
                 conversation.scroll_to(y=y, animate=False, immediate=True)
                 return
+        if page == "briefing" and key == "y":
+            self.copy_text(self.latest_reply)
+            return
+        if page == "briefing" and self.topic and (key in study.KEYS or key == "escape"):
+            event.stop()
+            event.prevent_default()
+            if key == "escape" and self.search:
+                self.clear_search()
+            elif key == "escape":
+                self.leave_topic()
+            else:
+                await self.lesson(study.KEYS[key])
+            return
         if key in ("1", "2", "3", "4"):
             tabs.active = list(PAGES)[int(key) - 1]
         elif key in ("h", "l"):
@@ -706,6 +780,7 @@ class HQ(App):
         elif key == "u":
             self.push_screen(Updates(), self.open_notice)
         elif key == "b":
+            self.leave_topic()
             tabs.active = "briefing"
             self.briefing = page != "briefing" or not self.briefing
             self.thread = None
@@ -793,6 +868,12 @@ class HQ(App):
 
     def show_role(self):
         agent = self.roles[self.role_id]
+        if self.topic:
+            label = "My take · HQ tests your view" if self.learn_mode == "challenge" else "Ask about this item"
+            line = Text(label, style="bold #8dcaba")
+            line.append("   discussion only · can't assign work · Esc → HQ", "#999999")
+            self.query_one("#role", Static).update(line)
+            return
         line = Text("HQ", style="bold #e5ae74")
         line.append("   Ctrl+T  " + (agent["model"] or "OpenCode default") + " ▾", "#999999")
         self.query_one("#role", Static).update(line)
@@ -825,6 +906,13 @@ class HQ(App):
         question = prompt.text.strip()
         if not question:
             return
+        if self.topic:
+            if await self.lesson(self.learn_mode, question):
+                prompt.load_text("")
+                self.drafts.pop(self.topic, None)
+                self.learn_mode = "ask"
+                self.show_role()
+            return
         try:
             await self.write("chat", agent=self.role_id, question=question)
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -842,6 +930,14 @@ class HQ(App):
     def refresh_chat(self):
         if self.screen is not self.board or not self.board.query("#transcript"):
             return
+        threaded = bool(self.topic)
+        self.query_one("#thread-bar").display = threaded
+        self.query_one("#learn-chips").display = threaded
+        self.query_one("#hints").display = not threaded
+        if threaded:
+            self.refresh_thread()
+            return
+        self.query_one("#latest").display = False
         turns = self.rows(
             """SELECT question,answer,status FROM turns WHERE directory=? AND agent_id=? AND topic=''
                               ORDER BY id DESC LIMIT 100""",
@@ -875,6 +971,7 @@ class HQ(App):
                 content.append(Text(""))
             self.query_one("#transcript", Static).update(Group(*content))
             self.thread = (agent, turns)
+            self.latest_reply = turns[0]["answer"] if turns else ""
             if follow:
                 self.call_after_refresh(area.scroll_end, animate=False)
 
@@ -937,13 +1034,13 @@ class HQ(App):
             if not self.cloud.connected:
                 worker = "[#d8af81]○[/] reconnecting · cached"
         summary = "   ".join(
-            f"{n} {label}"
-            for n, label in [
-                (len(active), "inbox"),
-                (counts["running"], "running"),
-                (counts["queued"], "queued"),
-                (counts["review"], "review"),
-                (counts["blocked"], "blocked"),
+            f"[@click=app.goto('{page}')]{n} {label}[/]"
+            for n, label, page in [
+                (len(active), "inbox", "decisions"),
+                (counts["running"], "running", "tasks"),
+                (counts["queued"], "queued", "tasks"),
+                (counts["review"], "review", "tasks"),
+                (counts["blocked"], "blocked", "tasks"),
             ]
             if n
         )
@@ -956,7 +1053,9 @@ class HQ(App):
             "" if room < 5 else folder if len(folder) <= room else "…" + folder[1 - room :]
         )
         self.query_one("#hints", Static).update(
-            "[#dddddd]i[/] chat   [#dddddd]enter[/] send   [#dddddd]ctrl+j[/] newline   [#dddddd]b[/] briefing   [#dddddd]m[/] inbox   [#dddddd]?[/] keys"
+            "[@click=app.prompt][#dddddd]i[/] chat[/]   [#dddddd]enter[/] send   [#dddddd]ctrl+j[/] newline   "
+            "[@click=app.briefing][#dddddd]b[/] briefing[/]   [@click=app.goto('decisions')][#dddddd]m[/] inbox[/]   "
+            "[@click=app.shortcuts][#dddddd]?[/] keys[/]"
         )
         headers = [("Priority", 0.13), ("Task", 0.23), ("Agent / model", 0.28),
                    ("State", 0.15), ("Activity / result", 0.21)]
@@ -1290,21 +1389,129 @@ class HQ(App):
             self.open_notice(item)
 
     def learn(self, topic, finding=None):
-        self.push_screen(Study(topic, finding), self.after_detail)
+        """Open an item's discussion as a thread in the Chat tab."""
+        self.keep_draft()
+        self.topic, self.topic_finding = topic, finding
+        if self.cloud:
+            self.cloud.topic = topic
+        self.restore_draft()
+        self.thread = None
+        self.briefing = False
+        self.query_one(TabbedContent).active = "briefing"
+        self.refresh_chat()
+        self.show_role()
+        self.screen.set_focus(None)
 
-    def inspect_evidence(self, study):
-        def back(result):
-            if result and not isinstance(result, tuple):
-                study.dismiss(result)
+    def leave_topic(self):
+        if not self.topic:
+            return
+        self.keep_draft()
+        self.topic, self.topic_finding = "", None
+        if self.cloud:
+            self.cloud.topic = ""
+        self.restore_draft()
+        self.thread = None
+        self.refresh_chat()
+        self.show_role()
+
+    def keep_draft(self):
+        text = self.query_one("#prompt", Prompt).text
+        if text:
+            self.drafts[self.topic] = self.learn_mode, text
+        else:
+            self.drafts.pop(self.topic, None)
+
+    def restore_draft(self):
+        self.learn_mode, text = self.drafts.get(self.topic, ("ask", ""))
+        self.query_one("#prompt", Prompt).load_text(text)
+
+    async def lesson(self, mode, question=""):
+        """Run a Learn action in the open item thread. Returns True when a turn was queued."""
+        decision, task = self.subject
+        if mode in ("ask", "challenge") and not question:
+            self.learn_mode = mode
+            self.show_role()
+            self.action_prompt()
+            return False
+        if mode == "choose":
+            if decision:
+                self.decision(decision)
             else:
-                study.reload()
+                self.status_message("No open decision on this item.")
+            return False
+        if mode == "work":
+            if task:
+                self.push_screen(Detail(task["id"]), self.after_detail)
+            return False
+        if mode == "background":
+            self.learning_background()
+            return False
+        try:
+            await self.write(
+                "learn", subject=self.topic, mode=mode, question=question,
+                finding=self.topic_finding["id"] if self.topic_finding else None,
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self.status_message(str(exc))
+            return False
+        self.refresh_chat()
+        self.call_after_refresh(self.query_one("#conversation").scroll_end, animate=False)
+        self.start_chat_worker()
+        return True
 
-        self.push_screen(Detail(study.work["id"]), back)
+    def refresh_thread(self):
+        try:
+            data = study.load(self.rows, self.topic, self.topic_finding)
+        except (ValueError, IndexError):
+            self.leave_topic()
+            self.status_message("That item is no longer available.")
+            return
+        decision, task, questions, findings, turns = data
+        # Data refreshes re-show the inbox table on their own schedule: hide it every time.
+        for widget in ("#attention", "#attention-title", "#recent", "#feed"):
+            self.query_one(widget).display = False
+        self.query_one("#conversation").display = True
+        self.query_one("#welcome").set_class(True, "compact")
+        self.query_one("#chat-column").set_class(False, "compact")
+        connected = not self.cloud or self.cloud.connected
+        snapshot = ("topic", self.topic, data, connected)
+        if snapshot == self.thread:
+            return
+        follow = self.thread is not None and self.thread[1] == self.topic and self.thread[2][4] != turns
+        area = self.query_one("#conversation", VerticalScroll)
+        at_end = area.scroll_y >= area.max_scroll_y
+        self.thread = snapshot
+        chosen = decision or (questions[0] if questions else None)
+        self.subject = chosen, task
+        self.query_one("#lesson-work").display = bool(task)
+        self.query_one("#lesson-choose").display = bool(chosen)
+        self.query_one("#lesson-choose", Button).label = (
+            "d override" if decision and decision["answer"] else "d decide"
+        )
+        info = "discussion only" if connected else "reconnecting · cached"
+        self.query_one("#thread-title", Static).update(Text(
+            f"LEARN · {study.title(decision, task, self.topic_finding)} · {info}", "bold #e5ae74"
+        ))
+        earlier, latest = study.discussion(turns)
+        self.query_one("#transcript", Static).update(Group(*study.card(decision, task, findings), *earlier))
+        reply = self.query_one("#latest", Static)
+        reply.display = latest is not None
+        if latest is not None:
+            reply.update(latest)
+        self.latest_reply = turns[0]["answer"] if turns and turns[0]["status"] == "sent" else ""
+        # A new answer opens at its beginning, not at the end of a long explanation.
+        if follow and at_end and turns and turns[0]["status"] in ("sent", "failed"):
+            self.call_after_refresh(
+                lambda: area.scroll_to(y=max(0, reply.virtual_region.y - 1), animate=False)
+            )
 
     def after_detail(self, tid):
         self.action_refresh_data()
         if isinstance(tid, tuple):
-            self.learn(tid[1])
+            if self.screen is self.board:
+                self.learn(tid[1])
+            else:
+                self.call_after_refresh(self.learn, tid[1])
         elif tid and tid < 0:
             self.decision(self.rows("SELECT * FROM decisions WHERE id=?", (-tid,))[0])
         elif tid:
@@ -1337,7 +1544,11 @@ class HQ(App):
 
     async def on_button_pressed(self, event):
         action, page = event.button.id.split("-", 1)
-        if action in ("history", "bin", "past"):
+        if action == "leave":
+            self.leave_topic()
+        elif action == "lesson":
+            await self.lesson(page)
+        elif action in ("history", "bin", "past"):
             self.switch_list(page, "trash" if action == "bin" else action)
         elif action in ("seen", "pin", "stop", "trash", "restore"):
             await self.manage(page, action)

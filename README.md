@@ -35,9 +35,14 @@ hq
 `hq start` launches a detached worker; `hq` opens the UI. Closing the terminal or UI
 does not stop that worker. It cannot work while your computer is asleep or off.
 Use the VPS service below for reboot recovery and continuous operation.
-`--auto` passes OpenCode's own flag to approve permissions not explicitly denied.
-Omit it to use your existing permission settings; interactive permission requests
-can leave unattended runs waiting until the task timeout (default one hour).
+Nobody is there to answer permission prompts, so runs never wait for one. Without
+`--auto`, anything your permission settings would *ask* about is denied at once and
+the agent continues without it. HQ records every denial: the run shows
+`! Permission denied: …` live, adds a finding to Inbox, and holds a run that reports
+`done` in `review`. To allow an action, add it to the agent's permission rules
+(OpenCode `permission` config, or Claude Code `permissions.allow` in settings), then retry.
+`--auto` approves whatever isn't explicitly denied (OpenCode `--auto`, Claude Code
+`--permission-mode auto`).
 
 ## Talk first, delegate when useful
 
@@ -72,6 +77,23 @@ structured assignments. Headquarters validates and queues them after a successfu
 look for **↳ #number** as the actual receipt. Execution uses the current directory, the
 selected task model and a separate session. Chat receives recent task results and
 objectives on the next turn. Task runs cannot recursively enqueue work through chat.
+
+## OpenCode or Claude Code
+
+Tasks run through OpenCode by default. To run one through the Claude Code CLI
+directly, give it a `claude-code/<model>` ID: `claude-code/opus`, `claude-code/sonnet`,
+`claude-code/haiku`, `claude-code/fable`, or a full model name, with an optional effort
+variant such as `claude-code/opus#high`. The model picker lists these when `claude` is on
+PATH (override with `HQ_CLAUDE`). In chat, say e.g. “Use `claude-code/opus` for the
+refactor”. Setting HQ's chat model to one also runs chat through Claude Code (plan mode).
+
+Claude Code runs headless: `claude -p --output-format stream-json --permission-prompts none`.
+Its permission mode is `acceptEdits` (or `auto` with `--auto`). Read-only work and chat use
+`plan`, and Learn is limited to Read, Glob and Grep. Override the modes with `HQ_CLAUDE_MODE` and
+`HQ_CLAUDE_AUTO_MODE`. Your `~/.claude` and project settings, including `permissions.allow`,
+apply. Automatic routing only picks OpenCode models; Claude Code runs only when you name it.
+Retries resume the same Claude Code session, and **Session** in work details opens it with
+`claude --resume`. On a VPS, run `claude auth login` as the service user.
 
 ## The four views
 
@@ -126,12 +148,15 @@ files and saved Context.
 ### Learn before deciding
 
 From **Inbox**, press Enter on a question. Or press **e** on any item in
-Inbox or Operations, including completed work. Opening Learn shows the available
-evidence immediately. It only calls the model when you ask.
+Inbox or Operations, including completed work. Learn opens in the **Chat** tab as
+a thread about that item: its evidence at the top, your discussion below, and the
+same prompt box. It only calls the model when you ask. **Esc** (or click **× HQ**)
+returns to the main HQ chat; each thread keeps its own draft.
 
-1. Choose **1** Brief, **2** Understand (worked example) or **3** Deep dive.
-2. Use **t** to compare the alternatives on the same criteria. Press **i** to
-   ask a follow-up, or **w** to inspect the linked work and its log. **q** returns.
+1. Choose **B** Brief, **U** Explain (worked example) or **D** Deep dive, or click the
+   buttons above the prompt.
+2. Use **T** to compare the alternatives on the same criteria. Type in the prompt to
+   ask a follow-up, or press **w** to inspect the linked work and its log.
 3. Press **p** My take and describe your tentative view. HQ tests it against
    counterexamples. Discussion never answers a question or authorizes work.
 4. To commit a choice, press **d**, write your answer and save with **Ctrl+S**.
@@ -167,9 +192,11 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `p`, `s`, `Delete` in Operations | Add to Inbox, stop, move to Trash |
 | `z`, `r` in Operations | Toggle Trash, restore selected trashed task |
 | `d`, `x`, `v` in Inbox | Decide, dismiss / restore, toggle dismissed list |
-| `1`–`3`, `t` in Learn | Brief, understand, deep dive, compare tradeoffs |
-| `i`, `p`, `b` in Learn | Ask, challenge my take, add learning background |
-| `w`, `d` in Learn | Inspect linked work, open the decision form |
+| `B`, `U`, `D`, `T` in a Learn thread | Brief, explain, deep dive, compare tradeoffs |
+| `i`, `p`, `K` in a Learn thread | Ask, challenge my take, add learning background |
+| `w`, `d`, `Esc` in a Learn thread | Inspect linked work, open the decision form, back to HQ |
+| `y` | Copy the latest reply (Chat) or the summary / log (work details) |
+| Mouse | Click tabs, buttons and status counts; double-click opens a row; Shift+drag selects text |
 | `f` in work details | Switch scrolling between the summary and live log |
 | `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |
 | `x`, `v` in Context | Archive / restore the selection, switch active / archived list |
@@ -190,7 +217,7 @@ connections. Each assignment has its own execution session.
 Flow: `queued → running → done` when the worker reports completion with an evidence
 summary. This is the worker's assessment. A successful exit without a structured
 result falls back to `review`. Errors, timeouts and interruptions become `blocked`.
-Use **Stop**, wait for `blocked`, then **OpenCode** to intervene in the saved session,
+Use **Stop**, wait for `blocked`, then **Session** to intervene in the saved OpenCode or Claude Code session,
 or **Guide / retry** to continue with a new instruction. The linked goal, measurement and
 decision answers go into the prompt.
 The detail panel shows readable output from the latest attempt, refreshed every two seconds.
@@ -347,7 +374,8 @@ OpenCode executable. `hq stop` gracefully stops the worker for this `HQ_HOME`.
 Active runs become blocked for review; queued work stays queued. Check with `hq doctor`.
 Back up the data directory with the worker stopped. OpenCode owns its own session data.
 
-Code map: `store.py` persistence; `memory.py` context and decisions; `worker.py` execution; `chat.py` delegation; `ui.py` views/forms;
+Code map: `store.py` persistence; `memory.py` context and decisions; `worker.py` execution;
+`backends.py` OpenCode / Claude Code commands and event translation; `chat.py` delegation; `ui.py` views/forms;
 `learning.py` and `study.py` tutor and discussion UI; `cloud.py` and `bridge.py` SSH transport;
 `cli.py` startup; `deploy/hq.service` hosting.
 

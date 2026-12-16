@@ -134,7 +134,7 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cloud.rows("SELECT question FROM turns WHERE topic!=''"), [{"question": "why"}]
                 )
-                await pilot.press("q", "1")
+                await pilot.press("escape", "escape")
                 await cloud.request()
                 self.assertEqual(cloud.topic, "")
                 self.assertEqual(
@@ -142,7 +142,7 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await pilot.press("2", "enter")
                 await cloud.request()
-                app.screen.reload()
+                app.refresh_chat()
                 await pilot.pause()
                 self.assertIn(
                     "why", "\n".join(s.text for s in app.screen._compositor.render_strips())

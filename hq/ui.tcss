@@ -60,12 +60,7 @@ Shortcuts VerticalScroll { height: auto; max-height: 80vh; }
 #overview:focus { background: #25221e; }
 #detail Button, TabPane > Horizontal Button { min-width: 0; margin-right: 0; }
 TabPane > Horizontal Button { padding: 0 1; margin-right: 0; }
-#tasks Button { padding: 0; }
-#tasks #new-tasks { width: 5; }
-#tasks #learn-tasks, #tasks #bin-tasks { width: 9; }
-#tasks #pin-tasks, #tasks #history-tasks, #tasks #restore-tasks { width: 11; }
-#tasks #stop-tasks, #tasks #trash-tasks { width: 8; }
-#tasks #settings-tasks { width: 6; }
+#tasks Button { width: auto; }
 #tasks.narrow #settings-tasks { display: none; }
 #tasks.narrow #new-tasks { display: none; }
 #trash-tasks { color: #ff9898; }
@@ -77,13 +72,10 @@ TextArea, TextArea:focus { height: 3; border: none; padding: 0 1; background: #2
 Input:focus, TextArea:focus, Select:focus SelectCurrent { background: #33302c; }
 #log { height: 1fr; background: #121212; padding: 1 2; }
 #error { color: #ff8585; }
-#study { width: 96%; height: 94%; }
-#study-title { height: 1; color: #e5ae74; }
-#reading { height: 1fr; max-height: 100%; background: #121212; padding: 1 2; }
-#lesson, #latest { height: auto; }
-#learn-error { height: auto; max-height: 3; color: #ff8585; overflow-y: auto; }
-#study Button { min-width: 0; margin-right: 0; }
-#ask-label { color: #a0a0a0; height: auto; }
-#ask-text { height: 3; padding: 0 1; }
-#learn-actions { margin-top: 0; }
-#study #choose { color: #82d6bc; background: #1d312d; }
+#thread-bar { height: 1; margin-bottom: 1; }
+#thread-title { width: 1fr; height: 1; }
+#thread-bar Button { min-width: 0; margin: 0; }
+#latest { height: auto; }
+#learn-chips { height: 1; margin-bottom: 1; }
+#learn-chips Button { min-width: 0; margin-right: 1; padding: 0; background: transparent; color: #cfcfcf; }
+#learn-chips #lesson-choose { color: #82d6bc; background: #1d312d; }

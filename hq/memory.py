@@ -239,6 +239,7 @@ def record_report(db, tid, lines, *, failure=None):
     status, note = "review", "No verified completion reported. Check the evidence."
     required = finished = False
     error = None
+    denied = []
     for line in dict.fromkeys(lines):
         try:
             prefix, payload = line.split(" ", 1)
@@ -251,6 +252,12 @@ def record_report(db, tid, lines, *, failure=None):
                 db.execute("INSERT INTO findings(message,task_id) VALUES(?,?)", (message, tid))
                 db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
                 db.execute("INSERT INTO events(message) VALUES(?)", (message,))
+            elif prefix == "HQ_DENIED":
+                denied = [str(a) for a in data["actions"]]
+                message = (f"Permission denied in work #{tid}: " + "; ".join(denied)[:400]
+                           + ". Allow it in the agent's permission settings, then retry.")
+                db.execute("INSERT INTO findings(message,task_id) VALUES(?,?)", (message, tid))
+                db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
             elif prefix == "HQ_RESULT":
                 if finished:
                     raise ValueError("Conflicting worker results. Inspect the log.")
@@ -265,4 +272,9 @@ def record_report(db, tid, lines, *, failure=None):
         return "blocked", "Awaiting decision"
     if failure is not None:
         return "blocked", failure
-    return ("blocked", error) if error else (status, note)
+    if error:
+        return "blocked", error
+    if denied and status == "done":
+        # A run that worked around a refused action needs a human look before it counts.
+        return "review", f"{note} · Permission denied: {'; '.join(denied)[:300]}"
+    return status, note

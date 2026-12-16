@@ -5,7 +5,7 @@ import json
 import shlex
 import sqlite3
 
-from . import bridge, store
+from . import backends, bridge, store
 
 REMOTE_ENV = 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"; '
 
@@ -108,7 +108,7 @@ class Cloud:
         directory = shlex.quote(task["directory"])
         command = (
             'exec "${EDITOR:-vi}" .'
-            if editor else shlex.join(["exec", "opencode", "--session", task["session"]])
+            if editor else shlex.join(["exec", *backends.resume_command(task, remote=True)])
         )
         return [
             "ssh",

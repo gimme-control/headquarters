@@ -267,10 +267,13 @@ def claim_turn():
         if not turn:
             return None
         result = dict(turn)
+        # Sessions belong to one CLI: only resume one from the same backend.
         previous = db.execute(
             """SELECT session FROM turns WHERE agent_id=? AND directory=?
-            AND topic='' AND session!='' ORDER BY id DESC LIMIT 1""",
-            (turn["agent_id"], turn["directory"]),
+            AND topic='' AND session!=''
+            AND (coalesce(chosen_model,'') LIKE 'claude-code/%')=(? LIKE 'claude-code/%')
+            ORDER BY id DESC LIMIT 1""",
+            (turn["agent_id"], turn["directory"], turn["model"] or ""),
         ).fetchone()
         if previous and not turn["topic"]:
             result["session"] = previous["session"]

@@ -183,7 +183,7 @@ async def run_turn(turn, timeout):
     try:
         await invoke(turn, "Headquarters · HQ", context(turn), timeout, on_text=receive)
         if not assignments and not "".join(parts).strip():
-            raise ValueError("No reply received from OpenCode.")
+            raise ValueError("No reply received from the agent.")
         with store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             keys = {}

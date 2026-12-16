@@ -3,10 +3,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hq import chat, learning, memory, store, worker
-from hq.study import Study
 from hq.ui import HQ
 
 
@@ -46,6 +46,7 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
         self.exe.write_text(f"""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
+from types import SimpleNamespace
 Path('args.json').write_text(json.dumps(sys.argv))
 Path('policy.json').write_text(os.environ['OPENCODE_CONFIG_CONTENT'])
 print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{reply!r}}}}}))
@@ -126,45 +127,55 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("2", "enter")
-            self.assertIsInstance(app.screen, Study)
+            # Learn opens as a thread in the Chat tab, not a popup.
+            self.assertIs(app.screen, app.board)
+            self.assertEqual(app.query_one("TabbedContent").active, "briefing")
+            self.assertEqual(app.topic, "decision:1")
             self.assertIn("20 ms", visible(app))
+            self.assertIn("discussion only", visible(app))
             self.assertNotIn("secret option", visible(app))
-            await pilot.press("b", *"I know SQL", "ctrl+s", "t")
+            await pilot.press("K", *"I know SQL", "ctrl+s", "T")
             self.assertIn("Queued", visible(app))
             self.fake("Compare both at the same load.")
             turn = store.claim_turn()
             self.assertEqual(turn["mode"], "compare")
             self.assertIn("I know SQL", learning.context(turn))
             await chat.run_turn(turn, 5)
-            app.screen.reload()
+            app.refresh_chat()
             await pilot.pause()
             self.assertIn("same load", visible(app))
             await pilot.press("p", *"cache", "ctrl+c", "enter")
             take = store.claim_turn()
             self.assertEqual((take["mode"], take["question"]), ("challenge", "cache"))
             self.assertIn("same load", learning.context(take))
+            self.assertEqual(app.learn_mode, "ask")
             self.fake("What if the memory limit is 1 GB?")
             await chat.run_turn(take, 5)
-            await pilot.press("w")
+            await pilot.press("escape", "w")
             self.assertIn("Run 42", visible(app))
             self.assertNotIn("secret option", visible(app))
             await pilot.press("q", "d")
             self.assertEqual(app.screen.query_one("#answer").text, "")
             self.assertNotIn("secret option", visible(app))
             await pilot.press("escape")
-            self.assertIsInstance(app.screen, Study)
+            self.assertIs(app.screen, app.board)
+            self.assertEqual(app.topic, "decision:1")
             self.assertIsNone(store.claim())
             self.assertNotIn("cache", memory.prompt(1))
             await pilot.press("d", *"Index", "ctrl+s")
             self.assertIs(app.screen, app.board)
+            await pilot.press("escape")
+            self.assertEqual(app.topic, "")
+            await pilot.press("2")
             self.assertEqual(app.query_one("#decision-table").row_count, 1)
             await pilot.press("x", "3", "v")
             self.assertIn("Index", visible(app))
             self.assertEqual(app.query_one("#decision-table").row_count, 0)
             await pilot.press("e", "G")
             self.assertIn("1 GB", visible(app))
-            await pilot.press("q", "1")
-            self.assertFalse(app.query_one("#conversation").display)
+            await pilot.press("escape")
+            self.assertFalse(app.query_one("#thread-bar").display)
+            self.assertFalse(store.rows("SELECT 1 FROM turns WHERE topic=''"))
         prompt = worker.task_prompt(store.claim())
         self.assertIn("Which layout? → Index", prompt)
         self.assertNotIn("I know SQL", prompt)
@@ -178,12 +189,15 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             async with app.run_test(size=size) as pilot:
                 await pilot.press("2", "enter")
                 self.assertIn("Cold starts", visible(app))
-                self.assertEqual(app.screen.topic, "task:1")
-                for label in ("Brief", "Understand", "Deep dive", "Tradeoffs", "My take", "Back"):
+                self.assertEqual(app.topic, "task:1")
+                for label in ("brief", "explain", "deep", "compare", "my take", "HQ"):
                     self.assertIn(label, visible(app))
-                await pilot.press("i", "a", "ctrl+j", "b", "escape", "q", "3", "enter", "e", "i")
-                self.assertEqual(app.screen.query_one("#ask-text").text, "a\nb")
-                await pilot.press("escape", "q")
+                # Drafts belong to their thread.
+                await pilot.press("i", "a", "ctrl+j", "b", "escape", "escape")
+                self.assertEqual(app.query_one("#prompt").text, "")
+                await pilot.press("3", "enter", "e")
+                self.assertEqual(app.query_one("#prompt").text, "a\nb")
+                await pilot.press("escape")
                 self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "done")
                 self.assertFalse(store.rows("SELECT * FROM turns"))
 
@@ -191,17 +205,39 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("2", "enter")
-            for key in ("2", "3"):
+            for key in ("U", "D"):
                 await pilot.press(key)
                 await pilot.pause()
                 self.assertIn("Queued", visible(app))
                 self.fake(f"Start of lesson {key}\n\n" + "A long explanation.\n\n" * 30)
                 await chat.run_turn(store.claim_turn(), 5)
-                app.screen.reload()
+                app.refresh_chat()
                 await pilot.pause()
                 self.assertIn(f"Start of lesson {key}", visible(app))
                 await pilot.press("G")
                 self.assertNotIn(f"Start of lesson {key}", visible(app))
+
+    async def test_mouse_copy_and_resume(self):
+        app = HQ()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("2")
+            table = app.query_one("#decision-table")
+            table.on_click(SimpleNamespace(chain=1))
+            await pilot.pause()
+            self.assertEqual(app.topic, "")
+            table.on_click(SimpleNamespace(chain=2))
+            await pilot.pause()
+            self.assertEqual(app.topic, "decision:1")
+            await pilot.click("#leave-thread")
+            self.assertEqual(app.topic, "")
+            app.action_goto("tasks")
+            self.assertEqual(app.query_one("TabbedContent").active, "tasks")
+            with patch.object(app, "copy_to_clipboard") as copy:
+                await pilot.press("enter", "y")
+                copy.assert_called_once()
+                self.assertIn("Run 42", copy.call_args.args[0])
+            app.app_resume_signal.publish(app)
+            await pilot.pause()
 
     async def test_focused_finding_and_chat_question_without_ranking(self):
         async def reply(*args, on_text, **kwargs):
@@ -220,7 +256,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             db.execute("INSERT INTO findings(task_id,message) VALUES(1,'Memory cost doubled')")
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("2", "G", "enter", "1")
+            await pilot.press("2", "G", "enter", "B")
             turn = store.claim_turn()
             self.assertEqual(turn["topic"], "task:1")
             self.assertIn("Cold starts", turn["question"])
