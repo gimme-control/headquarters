@@ -1333,9 +1333,8 @@ class HQ(App):
     def show_role(self):
         agent = self.roles[self.role_id]
         if self.topic:
-            label = "My take · HQ tests your view" if self.learn_mode == "challenge" else "Ask about this item"
+            label = "My take" if self.learn_mode == "challenge" else "Ask about this item"
             line = Text(label, style="bold cyan")
-            line.append("   discussion only · can't assign work · Esc → HQ", "dim")
             self.query_one("#role", Static).update(line)
             return
         line = Text("Ctrl+T  " + (agent["model"] or "OpenCode default") + " ▾", "dim")

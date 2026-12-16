@@ -101,7 +101,7 @@ def context(turn):
         if index < 5 and task["status"] in ("review", "done"):
             task["result"] = memory.neutral_lines(evidence(task["id"]))[-1500:]
     view = inbox.snapshot(store.rows, turn["directory"])
-    return f"""You are HQ, the user's single point of contact. {turn["instructions"]}
+    return f"""{turn["instructions"]}
 {memory.prompt()}
 For each meaningful correction, company fact, objective, ongoing preference or change
 in involvement expressed by the user, append a separate single line of JSON:
@@ -114,10 +114,8 @@ derive context from task output, assumptions, casual discussion or a one-off tas
 Never start a step that depends on an unresolved Required decision. To hold a new
 assignment until answered, emit its assignment first, then include "task" with its key
 in the Required decision. Omit task for standalone questions.
-Have a natural, concise conversation with the user. Answer questions directly.
-Brainstorming and discussion are NOT assignments. Do not create work for them.
-When asked to delegate, or given a concrete job to execute, automatically assign it
-to a fresh execution agent per assignment. Split independent work when useful.
+Discussion is not an assignment; only create work when asked to delegate or given a concrete job.
+Assign each job to a fresh execution agent per assignment. Split independent work when useful.
 Mark read_only true only for inspection without changes, using OpenCode plan mode.
 Keep edits exclusive. Use depends_on for work requiring earlier results, including synthesis.
 Do not perform the job here or launch subagents. A separate queue executes the work.

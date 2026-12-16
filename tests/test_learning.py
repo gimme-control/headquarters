@@ -132,7 +132,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             self.assertEqual(app.query_one("TabbedContent").active, "briefing")
             self.assertEqual(app.topic, "decision:1")
             self.assertIn("20 ms", visible(app))
-            self.assertIn("discussion only", visible(app))
+            self.assertIn("Ask about this item", visible(app))
             self.assertNotIn("secret option", visible(app))
             await pilot.press("K", *"I know SQL", "ctrl+s", "T")
             self.assertIn("Queued", visible(app))
