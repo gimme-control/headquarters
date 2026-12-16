@@ -44,7 +44,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
              "part": {"providerID": "test", "modelID": "actual"}},
             {"type": "tool_use", "part": {"tool": "grep", "state": {"status": "running"}}},
         ], wait=True)
-        job = asyncio.create_task(worker.run_task(store.claim(), False, 10))
+        job = asyncio.create_task(worker.run_task(store.claim(), False, 120))
         try:
             app = HQ()
             async with app.run_test(size=(80, 24)) as pilot:

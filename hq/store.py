@@ -128,6 +128,10 @@ def initialize(db):
         db.execute("ALTER TABLE turns ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
         db.execute("ALTER TABLE turns ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
     db.execute("CREATE INDEX IF NOT EXISTS learning_thread ON turns(topic,id)")
+    turn_columns = {r["name"] for r in db.execute("PRAGMA table_info(turns)")}
+    for name in ("replied", "reported_model"):
+        if name not in turn_columns:
+            db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
     from .memory import remember
 
     for goal in db.execute(
@@ -261,21 +265,22 @@ def claim_turn():
         db.execute("BEGIN IMMEDIATE")
         turn = db.execute("""SELECT t.*,a.name,a.instructions,coalesce(t.chosen_model,a.model) AS model FROM turns t
             JOIN agents a ON a.id=t.agent_id WHERE t.status='queued'
-            AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.status='running'
+            AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.status IN ('running','stopping')
                 AND r.agent_id=t.agent_id AND r.directory=t.directory AND r.topic=t.topic)
             ORDER BY t.id LIMIT 1""").fetchone()
         if not turn:
             return None
         result = dict(turn)
-        # Sessions belong to one CLI: only resume one from the same backend.
+        # Sessions belong to one CLI: only resume one from the same backend, and
+        # never one from before the last /clear.
         previous = db.execute(
-            """SELECT session FROM turns WHERE agent_id=? AND directory=?
-            AND topic='' AND session!=''
-            AND (coalesce(chosen_model,'') LIKE 'claude-code/%')=(? LIKE 'claude-code/%')
+            """SELECT session,status FROM turns WHERE agent_id=? AND directory=? AND topic=''
+            AND (status='cleared' OR (session!=''
+                 AND (coalesce(chosen_model,'') LIKE 'claude-code/%')=(? LIKE 'claude-code/%')))
             ORDER BY id DESC LIMIT 1""",
             (turn["agent_id"], turn["directory"], turn["model"] or ""),
         ).fetchone()
-        if previous and not turn["topic"]:
+        if previous and previous["status"] != "cleared" and not turn["topic"]:
             result["session"] = previous["session"]
         db.execute(
             "UPDATE turns SET status='running',session=? WHERE id=?",

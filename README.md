@@ -95,6 +95,20 @@ apply. Automatic routing only picks OpenCode models; Claude Code runs only when 
 Retries resume the same Claude Code session, and **Session** in work details opens it with
 `claude --resume`. On a VPS, run `claude auth login` as the service user.
 
+### Chat commands
+
+Type `/` in the prompt to see the commands; **Tab** completes one.
+
+| Command | What it does |
+| --- | --- |
+| `/clear` | Start fresh: hides the thread and HQ starts a new session. Nothing is deleted. In a Learn thread it resets that discussion. |
+| `/stop` (or **Ctrl+X**) | Stop the reply in progress. |
+| `/retry` | Resend your last message if it failed. |
+| `/model`, `/task`, `/inbox`, `/help` | Model picker, new task form, Inbox, shortcut sheet. |
+
+**Up / Down** in an empty prompt recall your earlier messages in that thread. Each reply
+shows the model that answered and the local time.
+
 ## The four views
 
 Use the top bar or press **1–4** to switch views.
@@ -196,6 +210,7 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `i`, `p`, `K` in a Learn thread | Ask, challenge my take, add learning background |
 | `w`, `d`, `Esc` in a Learn thread | Inspect linked work, open the decision form, back to HQ |
 | `y` | Copy the latest reply (Chat) or the summary / log (work details) |
+| `Up` / `Down`, `Tab`, `Ctrl-X` in chat | Recall messages, complete a `/command`, stop the reply |
 | Mouse | Click tabs, buttons and status counts; double-click opens a row; Shift+drag selects text |
 | `f` in work details | Switch scrolling between the summary and live log |
 | `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |

@@ -3,7 +3,7 @@
 from rich.markdown import Markdown
 from rich.text import Text
 
-from . import learning, memory
+from . import chat, learning, memory
 
 # Chat keys in an item thread. Digits stay reserved for switching views.
 KEYS = {"B": "brief", "U": "understand", "D": "deep", "T": "compare", "t": "compare",
@@ -19,10 +19,9 @@ def load(rows, topic, finding=None):
     questions, findings = learning.related(rows, task["id"]) if task else ([], [])
     if finding:
         findings = [finding, *(r for r in findings if r["id"] != finding["id"])]
-    turns = rows(
-        "SELECT mode,question,answer,status FROM turns WHERE topic=? ORDER BY id DESC LIMIT 50",
-        (topic,),
-    )
+    turns = rows(*chat.visible(
+        topic, None, None, "mode,question,answer,status,chosen_model,reported_model,replied", 50
+    ))
     return decision, task, questions, findings, turns
 
 
@@ -65,7 +64,14 @@ def reply(turn):
         return Markdown(turn["answer"])
     if turn["status"] == "failed":
         return Text(turn["answer"], "#ff8585")
-    return Text("Queued…" if turn["status"] == "queued" else "Reading the evidence…", "dim")
+    return Text({"queued": "Queued…", "stopping": "Stopping…"}.get(
+        turn["status"], "Reading the evidence…   Ctrl+X or /stop to stop"), "dim")
+
+
+def meta(turn):
+    from .ui import reply_meta
+
+    return reply_meta(turn)
 
 
 def discussion(turns):
@@ -77,7 +83,10 @@ def discussion(turns):
         return content, None
     for index in range(len(turns) - 1, -1, -1):
         turn = turns[index]
-        content.append(Text("\n" + learning.LESSONS[turn["mode"]][0], "bold #e5ae74"))
+        label = Text("\n" + learning.LESSONS[turn["mode"]][0], "bold #e5ae74")
+        if turn["status"] in ("sent", "failed"):
+            label.append("  " + meta(turn), "#6f6f6f")
+        content.append(label)
         if turn["question"]:
             content.append(Text(turn["question"] + "\n"))
         if index:

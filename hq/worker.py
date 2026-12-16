@@ -198,6 +198,11 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                             denials.append(data["part"]["tool"])
                         if log:
                             store.event(f"#{task['id']} · {describe(data)}")
+                    if on_text and not log and (model := reported_model(data)):
+                        if model != task.get("reported_model"):
+                            task["reported_model"] = model
+                            store.execute("UPDATE turns SET reported_model=? WHERE id=?",
+                                          (model, task["id"]))
                     if log and data:
                         model = reported_model(data)
                         message = activity(data)[:240]
@@ -338,7 +343,7 @@ async def serve(concurrency=3, auto=False, timeout=3600):
             row["id"], "blocked", "Worker interrupted; inspect session before retrying."
         )
     store.execute("""UPDATE turns SET status='failed',answer=answer || ' [Interrupted. Please resend.]'
-                     WHERE status='running'""")
+                     WHERE status IN ('running','stopping')""")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -352,6 +357,13 @@ async def serve(concurrency=3, auto=False, timeout=3600):
             for row in store.rows("SELECT id FROM tasks WHERE status='stopping'"):
                 if row["id"] in active and not active[row["id"]].cancelling():
                     active[row["id"]].cancel()
+            for row in store.rows("SELECT id FROM turns WHERE status='stopping'"):
+                job = active.get(-row["id"])
+                if job and not job.cancelling():
+                    job.cancel()
+                elif not job:
+                    store.execute("""UPDATE turns SET status='failed',answer='Stopped.'
+                                     WHERE id=? AND status='stopping'""", (row["id"],))
             # Don't claim new work between the updater's idle check and restart.
             with (store.home() / "dispatch.lock").open("a") as gate:
                 try:

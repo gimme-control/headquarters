@@ -31,6 +31,9 @@ def perform(action, v):
     """Use the same validated mutations for local and remote UIs."""
     if action == "chat":
         return chat.send(v["agent"], os.getcwd(), v["question"])
+    if action in ("clear", "stop_turn", "retry"):
+        command = {"clear": chat.clear, "stop_turn": chat.stop, "retry": chat.retry}[action]
+        return command(v.get("topic", ""), v["agent"], os.getcwd())
     if action == "learn":
         return learning.send(v["subject"], v["mode"], v.get("question", ""), v.get("finding"))
     if action == "inbox":

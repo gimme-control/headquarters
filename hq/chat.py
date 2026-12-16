@@ -15,6 +15,68 @@ def send(agent_id, directory, question):
     )
 
 
+def thread(topic, agent_id, directory):
+    """SQL selecting one conversation: the HQ chat of a directory, or one item topic."""
+    if topic:
+        return "topic=?", (topic,)
+    return "agent_id=? AND directory=? AND topic=''", (agent_id, directory)
+
+
+def visible(topic, agent_id, directory, columns="*", limit=100):
+    """Turns shown in a thread: those after its last /clear, newest first."""
+    where, args = thread(topic, agent_id, directory)
+    return (
+        f"""SELECT {columns} FROM turns WHERE {where} AND status!='cleared'
+            AND id>coalesce((SELECT max(id) FROM turns WHERE {where} AND status='cleared'),0)
+            ORDER BY id DESC LIMIT {int(limit)}""",
+        args + args,
+    )
+
+
+def clear(topic, agent_id, directory):
+    """Start the thread fresh. Earlier turns stay in the database, hidden."""
+    where, args = thread(topic, agent_id, directory)
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute(f"""SELECT 1 FROM turns WHERE {where}
+                          AND status IN ('queued','running','stopping')""", args).fetchone():
+            raise ValueError("A reply is in progress. /stop it first.")
+        db.execute(
+            """INSERT INTO turns(agent_id,directory,question,status,topic,mode,replied)
+               VALUES (?,?,'/clear','cleared',?,?,datetime('now'))""",
+            (agent_id, directory, topic, "ask" if topic else ""),
+        )
+    return "Cleared. HQ starts a fresh session." if not topic else "Cleared this discussion."
+
+
+def stop(topic, agent_id, directory):
+    where, args = thread(topic, agent_id, directory)
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(f"""SELECT id,status FROM turns WHERE {where}
+                             AND status IN ('queued','running') ORDER BY id DESC LIMIT 1""",
+                         args).fetchone()
+        if not row:
+            raise ValueError("Nothing to stop.")
+        if row["status"] == "queued":
+            db.execute("""UPDATE turns SET status='failed',answer='Stopped.',replied=datetime('now')
+                          WHERE id=?""", (row["id"],))
+        else:
+            # The worker cancels the run and records it as stopped.
+            db.execute("UPDATE turns SET status='stopping' WHERE id=?", (row["id"],))
+    return "Stopping."
+
+
+def retry(topic, agent_id, directory):
+    sql, args = visible(topic, agent_id, directory, "question,mode,status", limit=1)
+    rows = store.rows(sql, args)
+    if not rows or rows[0]["status"] != "failed":
+        raise ValueError("Nothing to retry: the last message didn't fail.")
+    if topic:
+        return learning.send(topic, rows[0]["mode"], rows[0]["question"])
+    return send(agent_id, directory, rows[0]["question"])
+
+
 def context(turn):
     decisions = store.rows(
         """SELECT d.* FROM decisions d LEFT JOIN tasks t ON d.task_id=t.id
@@ -189,7 +251,7 @@ async def run_turn(turn, timeout):
             keys = {}
             receipts = [delegate(db, turn, line, keys) for line in dict.fromkeys(assignments)]
             db.execute(
-                "UPDATE turns SET answer=?, status='sent' WHERE id=?",
+                "UPDATE turns SET answer=?, status='sent', replied=datetime('now') WHERE id=?",
                 ("\n".join(parts + receipts).strip(), turn["id"]),
             )
             db.execute("INSERT INTO notices(message) VALUES ('HQ replied')")
@@ -198,8 +260,10 @@ async def run_turn(turn, timeout):
         failure = str(exc) or type(exc).__name__
     finally:
         if failure:
+            stopped = store.rows("SELECT 1 FROM turns WHERE id=? AND status='stopping'", (turn["id"],))
+            failure = "Stopped by you" if stopped else f"Failed · {failure}"
             store.execute(
-                "UPDATE turns SET status='failed',answer=? WHERE id=?",
-                ("\n".join(parts + [f"Failed · {failure} · No assignments queued."]), turn["id"]),
+                "UPDATE turns SET status='failed',answer=?,replied=datetime('now') WHERE id=?",
+                ("\n".join(parts + [f"{failure} · No assignments queued."]), turn["id"]),
             )
             store.execute("INSERT INTO notices(message) VALUES ('HQ · chat failed')")

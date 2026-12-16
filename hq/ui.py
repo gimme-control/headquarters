@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
@@ -30,7 +31,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import backends, bridge, inbox, learning, memory, store
+from . import backends, bridge, chat, inbox, learning, memory, store
 from .cli import ensure_worker
 from .routing import available_models
 from . import study
@@ -112,38 +113,62 @@ class Rows(DataTable):
             self.call_after_refresh(self.action_select_cursor)
 
 
+SHORTCUTS = [
+    ("Move", [
+        ("h / l", "Previous / next view"), ("1–4", "Jump to a view"),
+        ("j / k", "Down / up"), ("gg / G", "First / last"),
+        ("Ctrl-D / Ctrl-U", "Half page down / up"), ("Enter", "Open the selected row"),
+        ("/  n  N", "Find in list, next / previous"), ("Esc", "Clear search, leave prompt, close"),
+        ("q", "Back / quit"),
+    ]),
+    ("Chat", [
+        ("i", "Write a message"), ("Enter / Ctrl-J", "Send / new line"),
+        ("Up / Down", "Recall earlier messages"), ("Tab", "Complete a /command"),
+        ("Ctrl-X", "Stop the reply in progress"), ("Ctrl-T", "Choose the model"),
+        ("y", "Copy the latest reply"), ("b / m / u", "Briefing / Inbox / updates"),
+        ("/clear /stop /retry", "Fresh session, stop, resend failed"),
+        ("/model /task /inbox /help", "Picker, new task, Inbox, this sheet"),
+    ]),
+    ("Learn thread", [
+        ("B / U / D / T", "Brief, explain, deep dive, compare"),
+        ("p / K", "My take, learning background"), ("d / w", "Decide, inspect work"),
+        ("Esc", "Back to the HQ chat"),
+    ]),
+    ("Views", [
+        ("e", "Learn about the selected item"), ("o / n", "Create here / new task"),
+        ("a", "HQ settings"),
+        ("Operations", "p inbox · s stop · Delete trash · z trash · r restore · v history"),
+        ("Inbox", "d decide · x dismiss / restore · v dismissed"),
+        ("Context", "x archive / restore · v switch list"),
+        ("Work details", "f switch pane · y copy · s stop · r retry · d decide"),
+        ("Forms", "Ctrl-J / Ctrl-K next / previous field · Ctrl-S save"),
+    ]),
+    ("Other", [
+        ("Mouse", "Click tabs, buttons, counts · double-click opens a row"),
+        ("Shift+drag", "Select text with your terminal"),
+        ("Ctrl-Z / fg", "Suspend / resume"), ("?", "Toggle this help"),
+    ]),
+]
+
+
+def shortcut_sheet():
+    width = max(len(key) for _, rows in SHORTCUTS for key, _ in rows) + 3
+    lines = []
+    for section, rows in SHORTCUTS:
+        lines.append(Text(section, "bold #e5ae74"))
+        for key, action in rows:
+            lines.append(Text(f"  {key:<{width}}", "#dddddd") + Text(action, "#a5a5a5"))
+        lines.append(Text(""))
+    return Group(*lines[:-1])
+
+
 class Shortcuts(ModalScreen):
     BINDINGS: ClassVar = [("escape,q,question_mark", "dismiss", "Back")]
 
     def compose(self):
         with VerticalScroll(classes="panel"):
             yield Static("Keyboard shortcuts", classes="heading")
-            yield Static(
-                "h  l          Previous / next view     1–4  Jump to view\n"
-                "j  k          Down / up a row or log line\n"
-                "gg  G         First / last             Ctrl-D/U  Half page\n"
-                "Enter         Open selected row         q  Back / quit\n"
-                "/             Find in list              n  N  Next / previous\n"
-                "Esc           Clear search / leave prompt / close\n\n"
-                "i             Chat with HQ              a    HQ settings\n"
-                "Enter         Send chat                 Ctrl-J / Shift-Enter  New line\n"
-                "Ctrl+T        Choose model (chat, task or HQ settings)\n"
-                "b             Briefing / chat           m    Inbox   u  Updates\n"
-                "Ctrl-Z        Suspend UI                fg   Resume in shell\n"
-                "o             Create in current view    n    New task\n"
-                "e             Learn about selected work or question\n"
-                "Operations    p add to Inbox · s stop · Delete move to Trash\n"
-                "              z trash / work · r restore in Trash · v history\n"
-                "Inbox         d decide · x dismiss / restore · v dismissed\n"
-                "Learn (Chat)  B brief · U understand · D deep · T tradeoffs · i ask\n"
-                "              p my take · d decide · w work · K background · Esc → HQ\n"
-                "y             Copy latest reply (Chat) or summary / log (work details)\n"
-                "Mouse         Click tabs, buttons, counts · double-click opens a row\n"
-                "              Shift+drag selects text in most terminals\n"
-                "Context       x archive/restore · v switch list\n"
-                "Ctrl-J/K      Next / previous field     Ctrl-S  Save\n"
-                "?             Toggle this help"
-            )
+            yield Static(shortcut_sheet(), markup=False)
 
 
 class Find(ModalScreen):
@@ -264,16 +289,87 @@ class ModelPicker(ModalScreen):
         self.dismiss(self.matches[event.option_index])
 
 
+COMMANDS = {
+    "/clear": "Start fresh: hide this thread and begin a new session",
+    "/stop": "Stop the reply in progress",
+    "/retry": "Resend your last failed message",
+    "/model": "Choose the chat model",
+    "/task": "New task form",
+    "/inbox": "Open Inbox",
+    "/help": "Keyboard shortcuts",
+}
+
+
+def when(timestamp):
+    """SQLite UTC time to local HH:MM."""
+    try:
+        moment = datetime.fromisoformat(timestamp).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return ""
+    return moment.astimezone().strftime("%H:%M")
+
+
+def reply_meta(turn):
+    model = turn.get("reported_model") or turn.get("chosen_model") or "OpenCode default"
+    return " · ".join(filter(None, [model, when(turn.get("replied"))]))
+
+
 class Prompt(TextArea):
     BINDINGS: ClassVar = [
         Binding("ctrl+t", "app.model", "Choose model", priority=True),
         Binding("enter", "submit", "Send", priority=True),
         Binding("ctrl+j,shift+enter", "newline", "New line", priority=True),
+        Binding("tab", "complete", "Complete command", priority=True),
+        Binding("up", "history(1)", "Previous message", priority=True),
+        Binding("down", "history(-1)", "Next message", priority=True),
+        Binding("ctrl+x", "app.stop_reply", "Stop reply", priority=True),
         ("escape", "leave", "Back"),
     ]
+    recalled = -1
 
     async def action_submit(self):
         await self.app.submit_prompt()
+
+    def matches(self):
+        text = self.text
+        if not text.startswith("/") or " " in text or "\n" in text:
+            return []
+        return [c for c in COMMANDS if c.startswith(text)]
+
+    def action_complete(self):
+        found = self.matches()
+        if found:
+            self.load_text(found[0])
+            self.move_cursor(self.document.end)
+        else:
+            self.screen.focus_next()
+
+    def action_history(self, step):
+        """Up/Down recall earlier messages when the prompt is empty or showing one."""
+        row = self.cursor_location[0]
+        browsing = self.recalled >= 0 or not self.text
+        edge = row == 0 if step > 0 else row == self.document.line_count - 1
+        if not (browsing and edge):
+            (self.action_cursor_up if step > 0 else self.action_cursor_down)()
+            return
+        past = self.app.sent_messages()
+        index = self.recalled + step
+        if index < 0:
+            self.recalled = -1
+            self.load_text("")
+        elif index < len(past):
+            self.recalled = index
+            self.load_text(past[index])
+            self.move_cursor(self.document.end)
+
+    def on_text_area_changed(self, event):
+        if self.recalled >= 0 and self.text not in self.app.sent_messages():
+            self.recalled = -1
+        found = self.matches()
+        hint = self.screen.query_one("#slash", Static)
+        hint.display = bool(found)
+        hint.update(Text("\n".join(f"{c:<8} {COMMANDS[c]}" for c in found), "#9a9a9a")
+                    + Text("   Tab completes", "#666666"))
 
     def action_newline(self):
         self.replace("\n", *sorted(self.selection), maintain_selection_offset=False)
@@ -624,6 +720,7 @@ class HQ(App):
                                         yield Button(label, id=f"lesson-{mode}")
                                 with Vertical(id="composer"):
                                     yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
+                                    yield Static(id="slash", markup=False)
                                     yield Static(id="role")
                                 yield Static(id="hints")
                         yield Static("Inbox  [#888888]↵ open   e learn   x dismiss   2 all[/]", id="attention-title")
@@ -677,6 +774,7 @@ class HQ(App):
         self.learn_mode = "ask"
         self.subject = (None, None)
         self.latest_reply = ""
+        self.query_one("#slash").display = False
         # Back from Ctrl+Z / fg or an editor: the terminal was cleared, so repaint everything.
         self.app_resume_signal.subscribe(self, self.redraw)
         self.briefing = False
@@ -906,6 +1004,15 @@ class HQ(App):
         question = prompt.text.strip()
         if not question:
             return
+        word = question.split()[0]
+        if word in COMMANDS and question == word:
+            prompt.load_text("")
+            await self.run_command(word)
+            return
+        if len(question.split()) == 1 and question.startswith("/") and question.count("/") == 1:
+            self.status_message(f"Unknown command {question} · type / to see commands")
+            return
+        prompt.recalled = -1
         if self.topic:
             if await self.lesson(self.learn_mode, question):
                 prompt.load_text("")
@@ -938,11 +1045,10 @@ class HQ(App):
             self.refresh_thread()
             return
         self.query_one("#latest").display = False
-        turns = self.rows(
-            """SELECT question,answer,status FROM turns WHERE directory=? AND agent_id=? AND topic=''
-                              ORDER BY id DESC LIMIT 100""",
-            (self.directory, self.role_id),
-        )
+        turns = self.rows(*chat.visible(
+            "", self.role_id, self.directory,
+            "question,answer,status,chosen_model,reported_model,replied",
+        ))
         area = self.query_one("#conversation", VerticalScroll)
         visible = bool(turns) and not self.briefing
         area.display = visible
@@ -961,13 +1067,18 @@ class HQ(App):
             for turn in reversed(turns):
                 content.append(Text("You", "bold #aaaaaa"))
                 content.append(Text(turn["question"] + "\n"))
-                content.append(Text(agent, "bold #e5ae74"))
+                label = Text(agent, "bold #e5ae74")
+                if turn["status"] in ("sent", "failed"):
+                    label.append("  " + reply_meta(turn), "#6f6f6f")
+                content.append(label)
                 if turn["status"] == "failed":
                     content.append(Text(turn["answer"], "#ff8585"))
                 elif turn["answer"]:
                     content.append(agent_markdown(turn["answer"]))
-                if turn["status"] in ("queued", "running"):
-                    content.append(Text("Queued…" if turn["status"] == "queued" else "Thinking…", "dim"))
+                if turn["status"] in ("queued", "running", "stopping"):
+                    waiting = {"queued": "Queued…", "running": "Thinking…   Ctrl+X or /stop to stop",
+                               "stopping": "Stopping…"}[turn["status"]]
+                    content.append(Text(waiting, "dim"))
                 content.append(Text(""))
             self.query_one("#transcript", Static).update(Group(*content))
             self.thread = (agent, turns)
@@ -1401,6 +1512,39 @@ class HQ(App):
         self.refresh_chat()
         self.show_role()
         self.screen.set_focus(None)
+
+    async def run_command(self, command):
+        if command == "/model":
+            self.action_model()
+        elif command == "/task":
+            self.action_new_task()
+        elif command == "/inbox":
+            self.action_goto("decisions")
+        elif command == "/help":
+            self.action_shortcuts()
+        else:
+            action = {"/clear": "clear", "/stop": "stop_turn", "/retry": "retry"}[command]
+            try:
+                result = await self.write(action, agent=self.role_id, topic=self.topic)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.status_message(str(exc))
+                return
+            self.thread = None
+            self.refresh_chat()
+            if command == "/retry":
+                self.start_chat_worker()
+            else:
+                self.status_message(result)
+
+    async def action_stop_reply(self):
+        await self.run_command("/stop")
+
+    def sent_messages(self):
+        """Your own messages in the open thread, newest first, without repeats."""
+        sql, args = chat.visible(self.topic, self.role_id, self.directory, "question", limit=50)
+        return list(dict.fromkeys(
+            r["question"] for r in self.rows(sql, args) if r["question"].strip()
+        ))
 
     def leave_topic(self):
         if not self.topic:

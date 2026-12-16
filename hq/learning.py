@@ -167,8 +167,9 @@ def context(turn):
     ][:16]
     previous = store.rows(
         """SELECT mode,question,answer FROM turns WHERE topic=? AND status='sent'
-           AND id<? ORDER BY id DESC LIMIT 10""",
-        (turn["topic"], turn["id"]),
+           AND id<? AND id>coalesce((SELECT max(id) FROM turns WHERE topic=? AND status='cleared'),0)
+           ORDER BY id DESC LIMIT 10""",
+        (turn["topic"], turn["id"], turn["topic"]),
     )
     packet["discussion"] = [
         (r["mode"], r["question"][:1200], r["answer"][:3000]) for r in reversed(previous)
@@ -226,4 +227,7 @@ async def run(turn, timeout):
             :500
         ]
     finally:
-        store.execute("UPDATE turns SET status=?,answer=? WHERE id=?", (status, answer, turn["id"]))
+        if store.rows("SELECT 1 FROM turns WHERE id=? AND status='stopping'", (turn["id"],)):
+            status, answer = "failed", "Stopped."
+        store.execute("UPDATE turns SET status=?,answer=?,replied=datetime('now') WHERE id=?",
+                      (status, answer, turn["id"]))
