@@ -60,6 +60,9 @@ PAGES = {
     "tasks": ("Operations", "task-table"),
     "context": ("Context", "context-table"),
 }
+# Context stays a working page but has no tab, number key or hint; reach it with /context.
+HIDDEN_PAGES = ("context",)
+TAB_PAGES = [page for page in PAGES if page not in HIDDEN_PAGES]
 
 LOGO = """
 [#888888]█                     █[/#888888][#eeeeee]                          ▄[/#eeeeee]
@@ -220,7 +223,6 @@ SHORTCUTS = [
         ("a", "HQ settings"),
         ("Operations", "p inbox · s stop · Delete trash · z trash · r restore · v history"),
         ("Inbox", "d decide · x dismiss / restore · v dismissed"),
-        ("Context", "x archive / restore · v switch list"),
         ("Work details", "f switch pane · y copy · s stop · r retry · d decide"),
         ("Forms", "Ctrl-J / Ctrl-K next / previous field · Ctrl-S save"),
     ]),
@@ -862,6 +864,8 @@ class HQ(App):
         self.subject = (None, None)
         self.latest_reply = ""
         self.query_one("#slash").display = False
+        for page in HIDDEN_PAGES:
+            self.query_one(TabbedContent).hide_tab(page)
         # Back from Ctrl+Z / fg or an editor: the terminal was cleared, so repaint everything.
         self.app_resume_signal.subscribe(self, self.redraw)
         self.briefing = False
@@ -949,11 +953,12 @@ class HQ(App):
             else:
                 await self.lesson(study.KEYS[key])
             return
-        if key in ("1", "2", "3", "4"):
-            tabs.active = list(PAGES)[int(key) - 1]
+        if key in [str(n) for n in range(1, len(TAB_PAGES) + 1)]:
+            tabs.active = TAB_PAGES[int(key) - 1]
         elif key in ("h", "l"):
-            pages = list(PAGES)
-            tabs.active = pages[(pages.index(page) + (1 if key == "l" else -1)) % len(pages)]
+            pages = TAB_PAGES
+            at = pages.index(page) if page in pages else 0
+            tabs.active = pages[(at + (1 if key == "l" else -1)) % len(pages)]
         elif row is not None and table.row_count:
             table.focus()
             table.move_cursor(row=row, animate=False)
@@ -1091,6 +1096,10 @@ class HQ(App):
         if not question:
             return
         word = question.split()[0]
+        if question == "/context":
+            prompt.load_text("")
+            self.action_goto("context")
+            return
         if word in COMMANDS and question == word:
             prompt.load_text("")
             await self.run_command(word)
@@ -1421,7 +1430,7 @@ class HQ(App):
         async def save(values):
             await self.write("context", category="Knowledge", **values)
 
-        self.form("Learning background · edit later in Context", [
+        self.form("Learning background · manage later through HQ chat", [
             ("body", "What do you know already? What should HQ explain?\nOnly used by Learn.", "", True)
         ], save)
 

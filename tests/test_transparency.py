@@ -135,7 +135,8 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         self.task()
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("4", "x")
+            app.action_goto("context")
+            await pilot.press("x")
             self.assertNotIn("Pricing", memory.prompt())
             await pilot.press("v", "x", "v", "enter")
             self.assertIn("Pricing", visible(app))

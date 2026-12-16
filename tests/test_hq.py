@@ -124,7 +124,7 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("ctrl+z")
                 suspend.assert_called_once()
             await pilot.press("escape", "4")
-            self.assertEqual(app.query_one(TabbedContent).active, "context")
+            self.assertNotEqual(app.query_one(TabbedContent).active, "context")
             self.assertFalse(store.rows("SELECT * FROM tasks"))
 
     async def test_long_prompt_wraps_and_grows_composer(self):
@@ -506,7 +506,8 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         self.assertIn("Surface feedback", memory.prompt())
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("4", "enter")
+            app.action_goto("context")
+            await pilot.press("enter")
             app.screen.query_one("#body", TextArea).load_text("Surface enterprise feedback")
             await pilot.press("ctrl+s", "enter")
             self.assertIn("Surface enterprise feedback", memory.prompt())

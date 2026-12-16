@@ -136,9 +136,9 @@ To change Inbox or Operations, use the UI; chat has no write path to them.
 **Up / Down** in an empty prompt recall your earlier messages in that thread. Each reply
 shows the model that answered and the local time.
 
-## The four views
+## The views
 
-Use the top bar or press **1–4** to switch views.
+Use the top bar or press **1–3** to switch views.
 
 1. **Chat:** press **b** for the active inbox and recent activity. Updates are
    silent. Press **u** to see recent notifications.
@@ -153,14 +153,14 @@ Use the top bar or press **1–4** to switch views.
    reported model is unknown. Changing HQ settings does not relabel a run.
    Press **v** for decision history. Enter inspects or overrides a recorded choice;
    an override changes future guidance, not past actions. **a** edits HQ settings.
-4. **Context:** company facts, objectives, instructions, preferences, your decisions
-   and optional **Knowledge** entries for Learn.
-   Press **o** to add an entry, Enter to edit it, see its source and history or
-   archive it. Archived entries can be restored. **Ctrl+S** saves a form.
+**Context** (no tab): company facts, objectives, instructions, preferences, your
+   decisions and optional **Knowledge** entries for Learn are managed through HQ chat.
+   The editor (add, edit, history, archive, restore) is still available through the
+   unadvertised `/context` chat command. **Ctrl+S** saves a form.
 
 Try “Keep me informed about customer objections, but involve me before changing
 pricing.” Look for a **Context #** receipt to see what the model saved. Chat updates
-must cite your message. Edit any interpretation in Context. **Handle it** delegates
+must cite your message. Correct any interpretation by telling HQ in chat. **Handle it** delegates
 routine choices, **Keep me informed** asks for updates and **Involve me** asks the
 worker to consult you before significant choices. These are model instructions;
 HQ stops the worker process group when it reports a Required decision. A linked
@@ -214,8 +214,8 @@ recent evidence, linked work, active objectives and up to ten previous replies
 on that item. Each turn starts a fresh OpenCode plan session with a tool policy
 limited to reading and searching project files. Learn replies cannot assign work,
 record decisions or edit Context. Press **b** inside Learn to add your background
-or preferred explanation level. Edit or archive these **Knowledge** notes in
-Context; HQ doesn't infer mastery from a conversation.
+or preferred explanation level. Manage these **Knowledge** notes through HQ chat;
+HQ doesn't infer mastery from a conversation.
 
 ### Keyboard
 
@@ -223,7 +223,7 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 
 | Keys | Action |
 | --- | --- |
-| `h` / `l`, `1`–`4` | Previous / next view, or jump directly |
+| `h` / `l`, `1`–`3` | Previous / next view, or jump directly |
 | `j` / `k`, `gg` / `G` | Down / up, first / last row or log line |
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
@@ -241,7 +241,6 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | Mouse | Click tabs, buttons and status counts; double-click opens a row; Shift+drag selects text |
 | `f` in work details | Switch scrolling between the summary and live log |
 | `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |
-| `x`, `v` in Context | Archive / restore the selection, switch active / archived list |
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
 | `Ctrl-T` | Choose model in chat, HQ settings or new task form |
