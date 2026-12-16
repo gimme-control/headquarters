@@ -250,6 +250,7 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
+| `?` | Open this shortcut sheet. The Chat view has no hint row under the composer; a dim `? keys` sits in the status bar after the Inbox, running and queued counts (clickable) |
 | `Ctrl-T` | Choose model in chat, HQ settings or new task form |
 | `b`, `m`, `u` | Toggle briefing, open Inbox, show notifications |
 | `Ctrl-C` | Copy selected text, or do nothing when nothing is selected. Use Esc then q to quit. |

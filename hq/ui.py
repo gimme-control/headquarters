@@ -1083,7 +1083,6 @@ class HQ(App):
                                     yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
                                     yield Static(id="slash", markup=False)
                                     yield Static(id="role")
-                                yield Static(id="hints")
                         yield Static("Inbox  [#888888]↵ open   e learn   x dismiss   2 all[/]", id="attention-title")
                     else:
                         yield Static(title, classes="heading")
@@ -1407,7 +1406,6 @@ class HQ(App):
         threaded = bool(self.topic)
         self.query_one("#thread-bar").display = threaded
         self.query_one("#learn-chips").display = threaded
-        self.query_one("#hints").display = not threaded
         if threaded:
             self._waiting = []
             self._sync_spinner()
@@ -1551,18 +1549,13 @@ class HQ(App):
             ]
             if n
         )
-        status = Text.from_markup(f"{summary}   {worker}")
+        status = Text.from_markup(f"{summary}   {worker}   [@click=app.shortcuts][#999999]? keys[/][/]")
         self.query_one("#stats", Static).update(status)
         folder = self.directory if self.cloud else self.directory.replace(str(Path.home()), "~", 1)
         room = self.size.width - status.cell_len - 25
         self.query_one("#directory-label", Static).update(
             Text(self.feedback, ACCENT) if self.feedback else
             "" if room < 5 else folder if len(folder) <= room else "…" + folder[1 - room :]
-        )
-        self.query_one("#hints", Static).update(
-            "[@click=app.prompt][#dddddd]i[/] chat[/]   [#dddddd]enter[/] send   [#dddddd]ctrl+j[/] newline   "
-            "[@click=app.briefing][#dddddd]b[/] briefing[/]   [@click=app.goto('decisions')][#dddddd]m[/] inbox[/]   "
-            "[@click=app.shortcuts][#dddddd]?[/] keys[/]"
         )
         headers = [("Priority", 0.13), ("Task", 0.23), ("Agent / model", 0.28),
                    ("State", 0.15), ("Activity / result", 0.21)]
