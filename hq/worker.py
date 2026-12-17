@@ -8,7 +8,7 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
-from . import backends, memory, routing, store
+from . import backends, memory, routing, store, usage
 from .session import session_path
 
 REPORT_PREFIXES = ("HQ_DECISION ", "HQ_RESULT ", "HQ_UPDATE ")
@@ -166,6 +166,8 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                               (task["model"], task["id"]))
 
             error = ""
+            source = "task" if log else ("learn" if task.get("topic") else "chat")
+            current_model = task.get("model") or ""
 
             last_line = ""
             gate_deadline = None
@@ -186,6 +188,9 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                     raw_log.write(line)
                 raw = parse_event(line)
                 if claude and raw:
+                    for name, spent in usage.from_claude(raw):
+                        usage.record(source, task["id"], task["directory"],
+                                     name or current_model, spent)
                     # Log the translated events so evidence() and the UI read one format.
                     events = backends.translate_claude(raw)
                     if log:
@@ -200,6 +205,9 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                             denials.append(denied)
                             events = [{"type": "permission_denied", "part": {"tool": denied}}]
                 for data in events:
+                    current_model = reported_model(data) or current_model
+                    if not claude and (spent := usage.from_opencode(data)):
+                        usage.record(source, task["id"], task["directory"], current_model, spent)
                     if data.get("type") == "permission_denied":
                         if claude:
                             denials.append(data["part"]["tool"])

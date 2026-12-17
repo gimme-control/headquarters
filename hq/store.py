@@ -86,6 +86,13 @@ def initialize(db):
         mode TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '',
         created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     CREATE INDEX IF NOT EXISTS relay_task ON relays(task_id,status);
+    CREATE TABLE IF NOT EXISTS usage (
+        id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        source TEXT NOT NULL, ref INTEGER NOT NULL, directory TEXT NOT NULL,
+        model TEXT NOT NULL, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+        reasoning INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0,
+        cache_write INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS usage_at ON usage(at);
     """)
     db.execute("BEGIN IMMEDIATE")
     columns = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
@@ -138,6 +145,13 @@ def initialize(db):
     for name in ("replied", "reported_model"):
         if name not in turn_columns:
             db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    # Running usage totals, kept beside the per-call rows in `usage`.
+    for table in ("tasks", "turns"):
+        existing = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+        if "tokens" not in existing:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0")
+        if "cost" not in existing:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN cost REAL NOT NULL DEFAULT 0")
     from .memory import remember
 
     for goal in db.execute(

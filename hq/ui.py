@@ -35,7 +35,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import backends, bridge, chat, inbox, learning, memory, session, store
+from . import backends, bridge, chat, inbox, learning, memory, session, store, usage
 from .cli import ensure_worker
 from .routing import available_models
 from . import study
@@ -215,6 +215,7 @@ SHORTCUTS = [
         ("y", "Copy the latest reply"), ("b / m / u", "Briefing / Inbox / updates"),
         ("/clear /stop /retry", "Fresh session, stop, resend failed"),
         ("/model /task /inbox /help", "Picker, new task, Inbox, this sheet"),
+        ("/usage", "Tokens and cost · t/w/m/a period · p this project / all"),
     ]),
     ("Learn thread", [
         ("i", "Ask, or tell the agent what to do (relayed)"),
@@ -256,6 +257,79 @@ class Shortcuts(ModalScreen):
         with VerticalScroll(classes="panel"):
             yield Static("Keyboard shortcuts", classes="heading")
             yield Static(shortcut_sheet(), markup=False)
+
+
+def usage_tables(data, scope):
+    """Rich renderables for a usage.summary() result."""
+
+    def table(title, first, rows, label):
+        grid = Table(title=title, title_justify="left", title_style="bold " + ACCENT,
+                     box=None, pad_edge=False, expand=False)
+        grid.add_column(first, style="default", no_wrap=True, max_width=48)
+        for name in ("Calls", "Input", "Cache read", "Output", "Total", "Cost"):
+            grid.add_column(name, justify="right", style="dim" if name != "Cost" else "default")
+        for row in rows:
+            grid.add_row(label(row), str(row["calls"] or 0),
+                         *(usage.tokens_label(row[k]) for k in
+                           ("input", "cache_read", "output", "tokens")),
+                         usage.cost_label(row["cost"]))
+        if not rows or not any(r["calls"] for r in rows):
+            grid.add_row("Nothing recorded", "", "", "", "", "", "")
+        return grid
+
+    names = {"chat": "HQ chat", "learn": "Learn", "task": "Task agents"}
+    periods = [{**row, "name": name} for name, row in data["periods"].items()]
+    return Group(
+        Text(f"Usage · {scope} · breakdowns for {data['period']}", "bold default"),
+        Text("Costs are what OpenCode / Claude Code report; subscription or free models "
+             "can show $0. Input excludes cache reads.\n", "dim"),
+        table("Totals", "Period", periods, lambda r: r["name"]),
+        Text(""),
+        table("By source", "Source", data["sources"], lambda r: names.get(r["source"], r["source"])),
+        Text(""),
+        table("By model", "Model", data["models"], lambda r: r["model"]),
+        Text(""),
+        table("Most expensive tasks", "Task", data["tasks"],
+              lambda r: f"#{r['id']} {memory.neutral(r['title'], 'Work')}"[:48]),
+    )
+
+
+class Usage(ModalScreen):
+    BINDINGS: ClassVar = [("escape,q", "dismiss", "Back")]
+    KEYS: ClassVar = {"t": "today", "w": "7 days", "m": "30 days", "a": "all time"}
+
+    def __init__(self):
+        super().__init__()
+        self.period = "30 days"
+        self.project = False
+
+    def compose(self):
+        with VerticalScroll(classes="panel"):
+            yield Static("Usage    ·    t today · w 7 days · m 30 days · a all · p project/all · q back",
+                         classes="heading")
+            yield Static("Loading…", id="usage-body", markup=False)
+
+    async def on_mount(self):
+        await self.load()
+
+    async def load(self):
+        body = self.query_one("#usage-body", Static)
+        try:
+            data = await self.app.write("usage", period=self.period, project=self.project)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            body.update(Text(str(exc), "red"))
+            return
+        body.update(usage_tables(data, "this project" if self.project else "all projects"))
+
+    async def on_key(self, event):
+        if event.key in self.KEYS:
+            self.period = self.KEYS[event.key]
+        elif event.key == "p":
+            self.project = not self.project
+        else:
+            return
+        event.stop()
+        await self.load()
 
 
 class Find(ModalScreen):
@@ -383,6 +457,7 @@ COMMANDS = {
     "/model": "Choose the chat model",
     "/task": "New task form",
     "/inbox": "Open Inbox",
+    "/usage": "Tokens and cost by model, chat and task",
     "/help": "Keyboard shortcuts",
 }
 
@@ -398,7 +473,8 @@ def when(timestamp):
 
 def reply_meta(turn):
     model = turn.get("reported_model") or turn.get("chosen_model") or "OpenCode default"
-    return " · ".join(filter(None, [model, when(turn.get("replied"))]))
+    spent = usage.brief(turn.get("tokens"), turn.get("cost"))
+    return " · ".join(filter(None, [model, when(turn.get("replied")), spent]))
 
 
 class Prompt(TextArea):
@@ -917,6 +993,8 @@ class Detail(ModalScreen):
         if t["launch_model"] is not None:
             summary.append(f"Attempt {t['attempt']} · CLI: {t['launch_model'] or 'default'}"
                            f" · Reported: {t['reported_model'] or 'unknown'}\n")
+        if spent := usage.brief(t["tokens"], t["cost"]):
+            summary.append(f"Usage: {spent} (all attempts)\n")
         summary.append(f"{t['directory']} · {t['updated']} UTC\n", "dim")
         if parents:
             summary.append("Depends on: " + ", ".join(f"#{p['id']} {p['status']}" for p in parents) + "\n")
@@ -1428,7 +1506,7 @@ class HQ(App):
         self.query_one("#latest").display = False
         turns = self.rows(*chat.visible(
             "", self.role_id, self.directory,
-            "question,answer,status,chosen_model,reported_model,replied",
+            "question,answer,status,chosen_model,reported_model,replied,tokens,cost",
         ))
         area = self.query_one("#conversation", VerticalScroll)
         visible = bool(turns) and not self.briefing
@@ -1925,6 +2003,8 @@ class HQ(App):
             self.action_goto("decisions")
         elif command == "/help":
             self.action_shortcuts()
+        elif command == "/usage":
+            await self.show_usage()
         else:
             action = {"/clear": "clear", "/stop": "stop_turn", "/retry": "retry"}[command]
             try:
@@ -1938,6 +2018,9 @@ class HQ(App):
                 self.start_chat_worker()
             else:
                 self.status_message(result)
+
+    async def show_usage(self):
+        self.push_screen(Usage())
 
     async def action_stop_reply(self):
         await self.run_command("/stop")

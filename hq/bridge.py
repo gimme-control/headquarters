@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import chat, inbox, learning, memory, routing, session, store, worker
+from . import chat, inbox, learning, memory, routing, session, store, usage, worker
 
 # Only these records are needed for navigation. Logs are requested on demand.
 VIEWS = {
@@ -35,6 +35,10 @@ def perform(action, v):
     if action in ("clear", "stop_turn", "retry"):
         command = {"clear": chat.clear, "stop_turn": chat.stop, "retry": chat.retry}[action]
         return command(v.get("topic", ""), v["agent"], os.getcwd())
+    if action == "usage":
+        if v.get("period") not in usage.PERIODS:
+            raise ValueError("Unknown usage period.")
+        return usage.summary(store.rows, v["period"], os.getcwd() if v.get("project") else None)
     if action == "learn":
         return learning.send(v["subject"], v.get("question", ""), v.get("finding"))
     if action == "cancel_relay":
