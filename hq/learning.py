@@ -205,10 +205,6 @@ async def run(turn, timeout):
         reply = "\n".join(parts).strip()
         if not reply:
             raise ValueError("No explanation returned. Try again.")
-        if re.search(r"\bHQ_[A-Z]+\s", reply) or not memory.neutral(reply):
-            raise ValueError(
-                "Reply withheld to keep this discussion neutral. Ask for facts or a specific comparison."
-            )
         status, answer = "sent", reply
     except asyncio.CancelledError:
         raise

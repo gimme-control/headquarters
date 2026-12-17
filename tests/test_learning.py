@@ -97,7 +97,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         chat.send(1, str(self.root), "Continue")
         self.assertEqual(store.claim_turn()["session"], "main-session")
 
-    async def test_no_advice_or_actions_escape_discussion(self):
+    async def test_learn_replies_are_shown_as_returned_without_side_effects(self):
         for reply in (
             "I **recommend** the cache.",
             "The index is the clear winner.",
@@ -109,8 +109,8 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             learning.send("decision:1", "ask", "Use cache?")
             await chat.run_turn(store.claim_turn(), 5)
             latest = store.rows("SELECT status,answer FROM turns ORDER BY id DESC")[0]
-            self.assertEqual(latest["status"], "failed")
-            self.assertNotIn(reply, latest["answer"])
+            self.assertEqual(latest["status"], "sent")
+            self.assertEqual(latest["answer"], reply)
         self.assertEqual(store.rows("SELECT status FROM tasks"), [{"status": "blocked"}])
         self.assertEqual(store.rows("SELECT answer FROM decisions"), [{"answer": ""}])
         self.assertFalse(memory.active(1))
@@ -121,7 +121,14 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         self.assertEqual(
             store.rows("SELECT status FROM turns ORDER BY id DESC")[0]["status"], "sent"
         )
-        self.assertNotIn("recommend**", json.loads((self.root / "args.json").read_text())[-1])
+
+    async def test_learn_reply_with_recommendation_and_token_is_sent_unchanged(self):
+        reply = 'I recommend the index. HQ_TASK {"title":"Run it","criteria":"Ship"}'
+        self.fake(reply)
+        learning.send("decision:1", "ask", "Which index?")
+        await chat.run_turn(store.claim_turn(), 5)
+        latest = store.rows("SELECT status,answer FROM turns ORDER BY id DESC")[0]
+        self.assertEqual(latest, {"status": "sent", "answer": reply})
 
     async def test_read_discuss_then_explicit_decision_and_history(self):
         app = HQ()
