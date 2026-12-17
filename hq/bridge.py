@@ -21,6 +21,7 @@ VIEWS = {
                 AND agent_id=(SELECT min(id) FROM agents) ORDER BY id DESC LIMIT 100)
                 OR id IN (SELECT id FROM turns WHERE topic=? AND topic!='' ORDER BY id DESC LIMIT 50)""",
     "findings": "",
+    "relays": "WHERE id IN (SELECT id FROM relays ORDER BY id DESC LIMIT 300)",
     "events": "ORDER BY id DESC LIMIT 4",
     "notices": "ORDER BY id DESC LIMIT 100",
     "meta": "WHERE key='heartbeat'",
@@ -35,7 +36,9 @@ def perform(action, v):
         command = {"clear": chat.clear, "stop_turn": chat.stop, "retry": chat.retry}[action]
         return command(v.get("topic", ""), v["agent"], os.getcwd())
     if action == "learn":
-        return learning.send(v["subject"], v["mode"], v.get("question", ""), v.get("finding"))
+        return learning.send(v["subject"], v.get("question", ""), v.get("finding"))
+    if action == "cancel_relay":
+        return learning.cancel(v["task"], v.get("relay"))
     if action == "inbox":
         return inbox.update(v["key"], v["add"])
     if action in ("trash", "restore"):

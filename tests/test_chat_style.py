@@ -248,7 +248,7 @@ class LearnStyle(unittest.IsolatedAsyncioTestCase):
         self.assertIn("48;5;236", sgr_before(styled, "Use cache?"))
         self.assertEqual(sgr_before(styled, "Use cache?"), sgr_before(chat_styled, "Use cache?"))
         # HQ's lesson label is not highlighted.
-        label = next(l for l in styled.splitlines() if learning.LESSONS["ask"][0] in l)
+        label = next(l for l in styled.splitlines() if "Learn" in l and "Use cache?" not in l)
         self.assertNotIn("48;", label)
 
     def test_learn_question_and_reply_stay_distinct(self):
@@ -282,7 +282,7 @@ class LearnStyle(unittest.IsolatedAsyncioTestCase):
                             (os.environ["HQ_HOME"],),
                         )
                     store.execute("UPDATE turns SET status='sent' WHERE status IN ('queued','running','stopping')")
-                    learning.send("task:1", "ask", "Use cache?")
+                    learning.send("task:1", "Use cache?")
                     app.learn("task:1")
                     await pilot.pause()
                     text = visible(app)

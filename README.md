@@ -192,36 +192,49 @@ one you want to delete, remove those dependents first. **z** opens Trash;
 **r** restores a task without restarting it. Deleting a task preserves logs,
 files and saved Context.
 
-### Learn before deciding
+### Learn: chat about one task
 
-From **Inbox**, press Enter on a question. Or press **e** on any item in
-Inbox or Operations, including completed work. Learn opens in the **Chat** tab as
-a thread about that item: its evidence at the top, your discussion below, and the
-same prompt box. It only calls the model when you ask. **Esc** (or click **× HQ**)
-returns to the main HQ chat; each thread keeps its own draft.
+From **Inbox**, press Enter on a question, or press **e** on any item in Inbox or
+Operations, including completed work. Learn opens in the **Chat** tab as a chat about
+that item (a task, or a finding or decision linked to one): its evidence at the top,
+the conversation below, and the same prompt box. **Esc** (or click **× HQ**) returns to
+the main HQ chat; each thread keeps its own draft.
 
-1. Choose **B** Brief, **U** Explain (worked example) or **D** Deep dive, or click the
-   buttons above the prompt.
-2. Use **T** to compare the alternatives on the same criteria. Type in the prompt to
-   ask a follow-up, or press **w** to inspect the linked work and its log.
-3. Press **p** My take and describe your tentative view. HQ tests it against
-   counterexamples. Discussion never answers a question or authorizes work.
-4. To commit a choice, press **d**, write your answer and save with **Ctrl+S**.
-   Esc cancels the form and returns to your discussion. You can also decide
-   directly from Inbox. No lesson is required.
+Learn is answered by a separate model (the HQ chat model), not the agent doing the
+work. It runs read-only (plan mode; OpenCode tools limited to read, glob and grep,
+Claude Code to Read, Glob and Grep) and cannot run commands or change files. Each turn it
+sees the task's criteria, result note, a log excerpt, the latest session events, open
+questions, findings and a bounded history of the thread (the last ten turns with their
+receipts). A thread resumes its own Learn session for up to five turns, then starts a
+fresh one with that bounded history.
 
-HQ asks for evidence, alternatives and unknowns without a preferred option.
-Open questions use a separate evidence field, excluding older agent rationales
-that could include a preferred choice. Explicit endorsements are filtered; this
-cannot detect every form of bias. The original raw execution log remains on disk.
+- **Questions** are answered directly. The working agent is untouched.
+- **Instructions** ("also cover the error path", "stop and switch to the index now")
+  are relayed. The Learn model adds one hidden line,
+  `LEARN_RELAY {"task":12,"instruction":"...","mode":"wait"|"interrupt"}`, choosing
+  `wait` for additions and `interrupt` for stop, now or redirect wording. HQ strips the
+  line from the reply and delivers the instruction:
 
-Each task and decision has a separate discussion. Learn uses the HQ chat model,
-recent evidence, linked work, active objectives and up to ten previous replies
-on that item. Each turn starts a fresh OpenCode plan session with a tool policy
-limited to reading and searching project files. Learn replies cannot assign work,
-record decisions or edit Context. Press **b** inside Learn to add your background
-or preferred explanation level. Manage these **Knowledge** notes through HQ chat;
-HQ doesn't infer mastery from a conversation.
+  | Task state | Delivery | Receipt in the thread |
+  | --- | --- | --- |
+  | review, done, blocked | Re-queued now with the instruction, resuming the same session (the `HQ_RETRY` path) | Sent · #id resumed |
+  | running, `wait` | Held; delivered when the task leaves running (review, done or blocked). Several are delivered together, in order | Waiting until #id finishes → Sent · delivered after #id finished |
+  | running, `interrupt` | The task is stopped (same as Stop), then resumed with the instruction once it has stopped | Interrupting #id → Interrupted and resumed #id |
+  | queued | Saved as task-scoped Context, so the first run sees it | Sent · added to #id's task Context |
+  | waiting on a Required decision, or deleted | Not delivered | Not sent · reason |
+
+  Findings and decisions with no linked task can only be answered. Malformed relay
+  lines, a relay naming another task and any second relay in one reply are not
+  delivered and show a "Not sent" receipt. If a task stops on a Required decision while
+  instructions are held, they are not sent; answer the decision and ask again.
+- Held instructions appear in work details as **Pending from Learn**; press **c** (or
+  **Cancel relay**) to cancel them. Note that a held instruction also resumes a task
+  you stop yourself, because stopping leaves it blocked.
+
+Press **w** to inspect the linked work and its log, **d** to answer the open decision
+(only the decision form records a choice), and **K** to add learning background
+(**Knowledge** notes, managed through HQ chat, used only by Learn). Learn replies are
+shown as returned; `HQ_TASK`, `HQ_DECISION` and `HQ_CONTEXT` lines in them have no effect.
 
 ### Keyboard
 
@@ -239,15 +252,14 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `p`, `s`, `Delete` in Operations | Add to Inbox, stop, move to Trash |
 | `z`, `r` in Operations | Toggle Trash, restore selected trashed task |
 | `d`, `x`, `v` in Inbox | Decide, dismiss / restore, toggle dismissed list |
-| `B`, `U`, `D`, `T` in a Learn thread | Brief, explain, deep dive, compare tradeoffs |
-| `i`, `p`, `K` in a Learn thread | Ask, challenge my take, add learning background |
-| `w`, `d`, `Esc` in a Learn thread | Inspect linked work, open the decision form, back to HQ |
+| `i` in a Learn thread | Ask a question, or tell the task's agent what to do (relayed) |
+| `w`, `d`, `K`, `Esc` in a Learn thread | Inspect linked work, decision form, learning background, back to HQ |
 | `y` | Copy the latest reply (Chat) or the summary / log (work details) |
 | `Up` / `Down`, `Tab`, `Ctrl-X` in chat | Recall messages, complete a `/command`, stop the reply |
 | Mouse | Click tabs, buttons and status counts; double-click opens a row; Shift+drag selects text |
 | `f` in work details | Switch scrolling between the summary and live log |
 | `l` in work details | Watch the agent's full session live, read only (`x` expand results, `G` follow, `q` back) |
-| `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |
+| `s`, `r`, `d`, `c` in work details | Stop, guide / retry, answer a linked Required decision, cancel instructions pending from Learn |
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
 | `?` | Open this shortcut sheet. The Chat view has no hint row under the composer; a dim `? keys` sits in the status bar after the Inbox, running and queued counts (clickable) |
@@ -440,7 +452,7 @@ Back up the data directory with the worker stopped. OpenCode owns its own sessio
 
 Code map: `store.py` persistence; `memory.py` context and decisions; `worker.py` execution;
 `backends.py` OpenCode / Claude Code commands and event translation; `chat.py` delegation; `ui.py` views/forms;
-`learning.py` and `study.py` tutor and discussion UI; `cloud.py` and `bridge.py` SSH transport;
+`learning.py` and `study.py` Learn chat, instruction relay and its UI; `cloud.py` and `bridge.py` SSH transport;
 `cli.py` startup; `deploy/hq.service` hosting.
 
 ## Verify

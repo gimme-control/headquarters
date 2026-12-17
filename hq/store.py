@@ -80,6 +80,12 @@ def initialize(db):
     CREATE TABLE IF NOT EXISTS findings (
         id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
         message TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS relays (
+        id INTEGER PRIMARY KEY, turn_id INTEGER REFERENCES turns(id),
+        task_id INTEGER REFERENCES tasks(id), instruction TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '',
+        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    CREATE INDEX IF NOT EXISTS relay_task ON relays(task_id,status);
     """)
     db.execute("BEGIN IMMEDIATE")
     columns = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
@@ -257,6 +263,12 @@ def apply_transition(db, task_id, status, note="", *, report=None, share=False):
         (status, note, task_id),
     )
     db.execute("INSERT INTO events(message) VALUES (?)", (f"{task['title']} → {status}",))
+    if status in ("review", "done", "blocked"):
+        from .learning import deliver_pending
+
+        # Instructions relayed from Learn while the task ran resume it now, together.
+        if deliver_pending(db, task_id, status):
+            return
     if status in ("review", "blocked") and note != "Awaiting decision":
         label = {"review": "Ready for review", "blocked": "Blocked"}[status]
         db.execute(
@@ -287,11 +299,32 @@ def claim_turn():
         ).fetchone()
         if previous and previous["status"] != "cleared" and not turn["topic"]:
             result["session"] = previous["session"]
+        if turn["topic"]:
+            result["session"] = learn_session(db, turn)
         db.execute(
             "UPDATE turns SET status='running',session=? WHERE id=?",
             (result["session"], turn["id"]),
         )
         return result
+
+
+def learn_session(db, turn):
+    """A Learn thread resumes its own read-only session for a bounded number of turns,
+    then starts afresh (the prompt always carries the bounded thread history)."""
+    from .learning import SESSION_TURNS
+
+    previous = db.execute(
+        """SELECT session FROM turns WHERE topic=? AND status='sent' AND session!=''
+           AND id>coalesce((SELECT max(id) FROM turns WHERE topic=? AND status='cleared'),0)
+           AND (coalesce(chosen_model,'') LIKE 'claude-code/%')=(? LIKE 'claude-code/%')
+           ORDER BY id DESC LIMIT 1""",
+        (turn["topic"], turn["topic"], turn["model"] or ""),
+    ).fetchone()
+    if not previous:
+        return ""
+    used = db.execute("SELECT count(*) FROM turns WHERE topic=? AND session=?",
+                      (turn["topic"], previous["session"])).fetchone()[0]
+    return previous["session"] if used < SESSION_TURNS else ""
 
 
 def request_decision(question, options, task_id, kind="Required", answer=""):

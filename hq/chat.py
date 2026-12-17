@@ -73,7 +73,7 @@ def retry(topic, agent_id, directory):
     if not rows or rows[0]["status"] != "failed":
         raise ValueError("Nothing to retry: the last message didn't fail.")
     if topic:
-        return learning.send(topic, rows[0]["mode"], rows[0]["question"])
+        return learning.send(topic, rows[0]["question"])
     return send(agent_id, directory, rows[0]["question"])
 
 

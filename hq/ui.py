@@ -217,8 +217,8 @@ SHORTCUTS = [
         ("/model /task /inbox /help", "Picker, new task, Inbox, this sheet"),
     ]),
     ("Learn thread", [
-        ("B / U / D / T", "Brief, explain, deep dive, compare"),
-        ("p / K", "My take, learning background"), ("d / w", "Decide, inspect work"),
+        ("i", "Ask, or tell the agent what to do (relayed)"),
+        ("d / w / K", "Decide, inspect work, learning background"),
         ("Esc", "Back to the HQ chat"),
     ]),
     ("Views", [
@@ -226,7 +226,7 @@ SHORTCUTS = [
         ("a", "HQ settings"),
         ("Operations", "p inbox · s stop · Delete trash · z trash · r restore · v history"),
         ("Inbox", "d decide · x dismiss / restore · v dismissed"),
-        ("Work details", "f switch pane · l watch session · y copy · s stop · r retry · d decide"),
+        ("Work details", "f pane · l watch session · y copy · s stop · r retry · d decide · c cancel relay"),
         ("Watch session", "Read only · j/k scroll · G follow · x expand results · q back"),
         ("Forms", "Ctrl-J / Ctrl-K next / previous field · Ctrl-S save"),
     ]),
@@ -831,7 +831,8 @@ class Detail(ModalScreen):
             summary = str(self.query_one("#summary", Static).renderable)
             self.app.copy_text(summary if overview.has_focus else self.output or "")
             return
-        action = {"s": "stop", "r": "retry", "d": "decide", "e": "learn"}.get(event.key)
+        action = {"s": "stop", "r": "retry", "d": "decide", "e": "learn",
+                  "c": "cancel-relay"}.get(event.key)
         if action:
             button = self.query_one("#" + action, Button)
             if button.display:
@@ -861,6 +862,7 @@ class Detail(ModalScreen):
                     ("accept", "Accept"),
                     ("stop", "Stop s"),
                     ("retry", "Retry r"),
+                    ("cancel-relay", "Cancel relay c"),
                     ("decide", "Decide d"),
                     ("watch", "Watch l"),
                     ("open", "Session"),
@@ -899,6 +901,12 @@ class Detail(ModalScreen):
             summary.append(f"Result · {memory.neutral_lines(t['note'])}\n", "bright_yellow")
         elif t["activity"]:
             summary.append(f"Activity · {memory.neutral_lines(t['activity'])}\n", "green")
+        self.relays = self.app.rows(
+            "SELECT * FROM relays WHERE task_id=? AND status='pending' ORDER BY id", (self.tid,)
+        )
+        for item in self.relays:
+            summary.append(f"Pending from Learn #{item['id']} · {item['mode']} · "
+                           f"{' '.join(item['instruction'].split())[:300]}  (c cancels)\n", "yellow")
         summary.append(memory.neutral(t["title"], "Work") + "\n", "bold default")
         parents = self.app.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
                                 WHERE d.task_id=? ORDER BY p.id""", (self.tid,))
@@ -943,6 +951,7 @@ class Detail(ModalScreen):
         self.query_one("#stop").display = state in ("queued", "running")
         self.query_one("#retry").display = not paused and state in ("review", "blocked", "done")
         self.query_one("#decide").display = bool(self.pending)
+        self.query_one("#cancel-relay").display = bool(self.relays)
         self.query_one("#watch").display = t["launch_model"] is not None or state in (
             "running", "stopping")
         self.query_one("#open").display = bool(t["session"]) and state not in (
@@ -969,6 +978,11 @@ class Detail(ModalScreen):
                 return
             if action == "decide":
                 self.dismiss(-self.pending["id"])
+                return
+            if action == "cancel-relay":
+                count = await self.app.write("cancel_relay", task=self.tid)
+                self.reload_task()
+                self.notify(f"Cancelled {count} pending instruction(s) for #{self.tid}", timeout=3)
                 return
             if action == "retry":
                 self.dismiss(self.tid)
@@ -1134,7 +1148,6 @@ class HQ(App):
         self.thread = None
         self.topic = ""
         self.topic_finding = None
-        self.learn_mode = "ask"
         self.subject = (None, None)
         self.latest_reply = ""
         self.query_one("#slash").display = False
@@ -1225,7 +1238,7 @@ class HQ(App):
             elif key == "escape":
                 self.leave_topic()
             else:
-                await self.lesson(study.KEYS[key])
+                await self.thread_action(study.KEYS[key])
             return
         if key in [str(n) for n in range(1, len(TAB_PAGES) + 1)]:
             tabs.active = TAB_PAGES[int(key) - 1]
@@ -1333,7 +1346,8 @@ class HQ(App):
     def show_role(self):
         agent = self.roles[self.role_id]
         if self.topic:
-            label = "My take" if self.learn_mode == "challenge" else "Ask about this item"
+            _, task = self.subject
+            label = f"Ask, or tell #{task['id']}'s agent what to do" if task else "Ask about this item"
             line = Text(label, style="bold cyan")
             self.query_one("#role", Static).update(line)
             return
@@ -1382,11 +1396,9 @@ class HQ(App):
             return
         prompt.recalled = -1
         if self.topic:
-            if await self.lesson(self.learn_mode, question):
+            if await self.thread_action("ask", question):
                 prompt.load_text("")
                 self.drafts.pop(self.topic, None)
-                self.learn_mode = "ask"
-                self.show_role()
             return
         try:
             await self.write("chat", agent=self.role_id, question=question)
@@ -1952,20 +1964,17 @@ class HQ(App):
     def keep_draft(self):
         text = self.query_one("#prompt", Prompt).text
         if text:
-            self.drafts[self.topic] = self.learn_mode, text
+            self.drafts[self.topic] = text
         else:
             self.drafts.pop(self.topic, None)
 
     def restore_draft(self):
-        self.learn_mode, text = self.drafts.get(self.topic, ("ask", ""))
-        self.query_one("#prompt", Prompt).load_text(text)
+        self.query_one("#prompt", Prompt).load_text(self.drafts.get(self.topic, ""))
 
-    async def lesson(self, mode, question=""):
+    async def thread_action(self, mode, question=""):
         """Run a Learn action in the open item thread. Returns True when a turn was queued."""
         decision, task = self.subject
-        if mode in ("ask", "challenge") and not question:
-            self.learn_mode = mode
-            self.show_role()
+        if mode == "ask" and not question:
             self.action_prompt()
             return False
         if mode == "choose":
@@ -1983,7 +1992,7 @@ class HQ(App):
             return False
         try:
             await self.write(
-                "learn", subject=self.topic, mode=mode, question=question,
+                "learn", subject=self.topic, question=question,
                 finding=self.topic_finding["id"] if self.topic_finding else None,
             )
         except (ValueError, OSError, sqlite3.Error) as exc:
@@ -2017,13 +2026,15 @@ class HQ(App):
         at_end = area.scroll_y >= area.max_scroll_y
         self.thread = snapshot
         chosen = decision or (questions[0] if questions else None)
-        self.subject = chosen, task
+        if self.subject != (chosen, task):
+            self.subject = chosen, task
+            self.show_role()
         self.query_one("#lesson-work").display = bool(task)
         self.query_one("#lesson-choose").display = bool(chosen)
         self.query_one("#lesson-choose", Button).label = (
             "d override" if decision and decision["answer"] else "d decide"
         )
-        info = "discussion only" if connected else "reconnecting · cached"
+        info = study.scope(task) if connected else "reconnecting · cached"
         self.query_one("#thread-title", Static).update(Text(
             f"LEARN · {study.title(decision, task, self.topic_finding)} · {info}", "bold " + ACCENT
         ))
@@ -2082,7 +2093,7 @@ class HQ(App):
         if action == "leave":
             self.leave_topic()
         elif action == "lesson":
-            await self.lesson(page)
+            await self.thread_action(page)
         elif action in ("history", "bin", "past"):
             self.switch_list(page, "trash" if action == "bin" else action)
         elif action in ("seen", "pin", "stop", "trash", "restore"):

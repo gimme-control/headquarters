@@ -76,10 +76,10 @@ class Commands(unittest.IsolatedAsyncioTestCase):
 
     def test_learn_clear_resets_discussion_context(self):
         store.request_decision("Which cache?", "Two options", None)
-        learning.send("decision:1", "ask", "First question")
+        learning.send("decision:1", "First question")
         store.execute("UPDATE turns SET status='sent',answer='First answer'")
         chat.clear("decision:1", 1, str(self.root))
-        learning.send("decision:1", "ask", "Second question")
+        learning.send("decision:1", "Second question")
         turn = store.claim_turn()
         self.assertNotIn("First answer", learning.context(turn))
 
