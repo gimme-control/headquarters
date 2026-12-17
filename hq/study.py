@@ -77,6 +77,8 @@ def meta(turn):
 def discussion(turns):
     """Earlier turns, oldest first, plus the newest reply rendered separately so a
     long new lesson can open at its beginning. `turns` is newest first."""
+    from .ui import user_block
+
     content = []
     if not turns:
         content.append(Text("\nPick a depth below or ask your own question.", "#999999"))
@@ -88,7 +90,9 @@ def discussion(turns):
             label.append("  " + meta(turn), "#6f6f6f")
         content.append(label)
         if turn["question"]:
-            content.append(Text(turn["question"] + "\n"))
+            # Same block as Chat user messages: "> " marker on the user highlight.
+            content.append(user_block(turn["question"]))
+            content.append(Text(""))
         if index:
             content.append(reply(turn))
     return content, reply(turns[0])
