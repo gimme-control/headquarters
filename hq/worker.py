@@ -7,7 +7,7 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
-from . import coordinator, workspaces, backends, memory, routing, store, usage
+from . import memos, coordinator, workspaces, backends, memory, routing, store, usage
 from .session import session_path
 
 REPORT_PREFIXES = ("HQ_DECISION ", "HQ_RESULT ", "HQ_UPDATE ")
@@ -301,8 +301,8 @@ Human guidance / previous result: {task["note"]}
 Work on this assigned task. Finish with evidence for each acceptance criterion,
 changed files or artifact paths, verification results, and any blockers or decisions
 requiring human judgment. Do not claim success without evidence.
-For Keep me informed subjects and important findings, append HQ_UPDATE {{"message":"One sentence conclusion","memo":"Short narrative: evidence, implications and uncertainty. Cite concrete sources. Max 100 words."}}
-on its own line. Finish with exactly one plain JSON line (no fences):
+{memos.INSTRUCTIONS}
+Finish with exactly one plain JSON line (no fences):
 HQ_RESULT {{"status":"done","summary":"Specific evidence that the criteria are met","evidence":["path or source"],"reasoning":"why","verification":"checks and results","uncertainty":"limits"}}
 Keep routine reports brief. Flag conflicting evidence and untested assumptions. Pause for
 material architectural or product tradeoffs with HQ_DECISION before implementing them.
@@ -326,6 +326,7 @@ def resume_prompt(task):
         parts.append("No longer applies: " + json.dumps(gone, ensure_ascii=False))
     if task["note"]:
         parts.append(f"Human guidance / previous result: {task['note']}")
+    parts.append(memos.INSTRUCTIONS)
     parts.append("""Continue the task. Finish with evidence and exactly one plain JSON line:
 HQ_RESULT {"status":"done","summary":"Specific evidence that the criteria are met"}
 Use status blocked if incomplete, unverified or awaiting a decision. HQ_DECISION and
@@ -432,6 +433,9 @@ async def serve(concurrency=3, auto=False, timeout=3600):
         )
     store.execute("""UPDATE turns SET status='failed',answer=answer || ' [Interrupted. Please resend.]'
                      WHERE status IN ('running','stopping')""")
+    store.execute("""UPDATE findings SET memo_state='failed' WHERE memo_state='queued'
+                     AND NOT EXISTS (SELECT 1 FROM turns WHERE topic='memo:'||findings.id
+                                     AND status IN ('queued','running'))""")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

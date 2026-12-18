@@ -93,3 +93,21 @@ TextArea > .text-area--cursor-line { background: ansi_default; }
 TextArea > .text-area--selection { background: ansi_default; text-style: reverse; }
 TextArea > .text-area--gutter, TextArea > .text-area--cursor-gutter { background: ansi_default; color: ansi_default; }
 * { link-color: ansi_default; link-background: ansi_default; link-color-hover: ansi_yellow; link-background-hover: ansi_default; link-style: underline; }
+
+/* Keep long evidence out of the navigation list. */
+TabPane > Horizontal.split { height: 1fr; margin-top: 0; }
+.split DataTable.grouped > .datatable--cursor, .split DataTable.grouped:focus > .datatable--cursor {
+    background: ansi_default; color: ansi_default; text-style: none;
+}
+.split DataTable { width: 2fr; height: 1fr; }
+.split .reader {
+    width: 3fr; height: 1fr; padding: 0 2; border-left: solid ansi_bright_black;
+    background: ansi_default; overflow-x: hidden; scrollbar-size: 1 1;
+}
+.reader Static { height: auto; max-width: 86; }
+.split.stacked { layout: vertical; }
+.split.stacked DataTable { width: 100%; height: 2fr; }
+.split.stacked .reader {
+    width: 100%; height: 3fr; padding: 0 1; border-left: none;
+    border-top: solid ansi_bright_black;
+}

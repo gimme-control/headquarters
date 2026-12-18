@@ -158,6 +158,11 @@ def initialize(db):
             db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
     if not any(r["name"] == "memo" for r in db.execute("PRAGMA table_info(findings)")):
         db.execute("ALTER TABLE findings ADD COLUMN memo TEXT NOT NULL DEFAULT ''")
+    finding_columns = {r["name"] for r in db.execute("PRAGMA table_info(findings)")}
+    if "routine" not in finding_columns:
+        db.execute("ALTER TABLE findings ADD COLUMN routine INTEGER NOT NULL DEFAULT 0")
+    if "memo_state" not in finding_columns:
+        db.execute("ALTER TABLE findings ADD COLUMN memo_state TEXT NOT NULL DEFAULT ''")
     if "recovered" not in turn_columns:
         db.execute("ALTER TABLE turns ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0")
     if "origin" not in turn_columns:

@@ -212,6 +212,27 @@ turn or worker run. Linked answers and retry guidance default to that task only;
 choose the shared option to make them apply more broadly. Archiving removes an
 entry from active context, not historical conversations, logs or the decision ledger.
 
+### Reading Inbox and Operations
+
+Select an item with **j/k**, arrows or a click. Its full text appears beside
+the list, or below it in terminals narrower than 94 columns. Use **J/K** to
+scroll the reading pane. **Enter** still opens the original discussion or work
+details. **f** switches between focused and full lists. Search includes memo
+text and expands the list if needed. Filtering never dismisses or stops work.
+
+Inbox keeps required decisions, blockers, reviews and pinned items visible.
+The default view includes four recent proposals and six substantive findings.
+Routine updates and older entries are available in the full list. Operations
+groups tasks by state and hides finished work while active tasks remain. When
+everything is finished, it shows the eight most recent task IDs first.
+
+Workers write a headline and a short narrative explaining the evidence, impact,
+tradeoffs and remaining uncertainty. If a memo is missing, HQ can supply it
+during the normal review. Select an older finding and press **w** to request
+one read-only model call using the original finding, task information and a log
+excerpt. Browsing does not trigger inference. Inside Learn, **w** still opens
+the linked work.
+
 ### Manage work and your inbox
 
 In Operations, press **p** on a task or historical decision to add it to Inbox.

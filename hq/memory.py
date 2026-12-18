@@ -276,8 +276,10 @@ def record_report(db, tid, lines, *, failure=None):
                 required |= data["kind"].strip() == "Required"
             elif prefix == "HQ_UPDATE":
                 message = neutral(text(data, "message"), f"New findings · Work #{tid}")
-                memo = text(data, "memo")[:1200] if data.get("memo") else ""
-                db.execute("INSERT INTO findings(message,task_id,memo) VALUES(?,?,?)", (message, tid, memo))
+                memo = data.get("memo")
+                memo = memo.strip() if isinstance(memo, str) else ""
+                db.execute("INSERT INTO findings(message,task_id,memo,routine) VALUES(?,?,?,?)",
+                           (message, tid, memo, data.get("routine") is True))
                 db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
                 db.execute("INSERT INTO events(message) VALUES(?)", (message,))
             elif prefix == "HQ_DENIED":

@@ -14,7 +14,7 @@ import os
 import re
 import time
 
-from . import coordinator, backends, memory, session, store, worker
+from . import memos, coordinator, backends, memory, session, store, worker
 
 MAX_QUESTION = 16000
 HISTORY_TURNS = 10
@@ -145,7 +145,7 @@ def agent_prompt(turn, task):
 
 Reply to them directly. {note} If you changed anything or the task's state changed,
 end with one line: HQ_RESULT {{"status":"done","summary":"evidence"}} (status blocked if
-incomplete). HQ_DECISION and HQ_UPDATE lines work as before.{background(task["id"])}"""
+incomplete). HQ_DECISION lines work as before.\n{memos.INSTRUCTIONS}{background(task["id"])}"""
 
 
 def item_prompt(turn, decision):

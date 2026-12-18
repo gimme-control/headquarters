@@ -41,6 +41,9 @@ def perform(action, v):
         return usage.summary(store.rows, v["period"], os.getcwd() if v.get("project") else None)
     if action == "learn":
         return learning.send(v["subject"], v.get("question", ""), v.get("finding"))
+    if action == "memo":
+        from . import memos
+        return memos.request(int(v["finding"]))
     if action == "inbox":
         return inbox.update(v["key"], v["add"])
     if action in ("trash", "restore"):

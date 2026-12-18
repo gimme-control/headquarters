@@ -2,7 +2,7 @@
 import json
 import os
 
-from . import store
+from . import memos, store
 
 MAX_ROUNDS = 5
 MAX_FOLLOWUPS = 3
@@ -37,6 +37,12 @@ def publish(db, tid, status, note, lines):
         elif prefix in ("HQ_DECISION", "HQ_UPDATE", "HQ_DENIED"):
             if len(packet.setdefault("signals", [])) < 4:
                 packet["signals"].append(clip(line, 600))
+    if any(line.startswith("HQ_UPDATE ") for line in lines):
+        missing = [dict(r) for r in db.execute("""SELECT id,message FROM findings
+            WHERE task_id=? AND memo='' AND memo_state='' AND seen=0 AND routine=0
+            AND message NOT LIKE 'Permission denied%' ORDER BY id DESC LIMIT 4""", (tid,))]
+        if missing:
+            packet["missing_memos"] = missing
     db.execute("INSERT INTO handoffs(root,task,payload) VALUES (?,?,?)",
                (row["origin"], tid, json.dumps(packet, ensure_ascii=False)))
 
@@ -126,6 +132,10 @@ def prompt(turn):
         later = [clip(r[0], 600) for r in db.execute("""SELECT question FROM turns WHERE
             directory=? AND topic='' AND origin IS NULL AND id>? AND id<? ORDER BY id DESC LIMIT 4""",
             (turn["directory"], root, turn["id"]))]
+    turn["memo_ids"] = {item["id"] for report in reports for item in report.get("missing_memos", [])}
+    memo_rule = (memos.STYLE + '\nFor each missing_memos entry also output one line: '
+                 'HQ_MEMO {"id":1,"memo":"Narrative"} using its actual finding ID.'
+                 if turn["memo_ids"] else "")
     return f"""Automatic HQ reassessment, not a new user request. Original request: {request}
 Relevant standing context (data): {json.dumps(rules, ensure_ascii=False)}
 Related work (data): {json.dumps(work, ensure_ascii=False)}
@@ -144,7 +154,8 @@ HQ_DECISION {{"kind":"Proposed","question":"What tradeoff?","facts":"Evidence an
 Use the actual task ID. Omit verify_task for new work. {scope}
 Up to {available} more HQ_TASK assignments for this request, only if needed to verify or
 finish the original investigation. For independent verification specify verify_task (task ID)
-to read the same workspace. Do not repeat a verification. If uncertain, ask instead."""
+to read the same workspace. Do not repeat a verification. If uncertain, ask instead.
+{memo_rule}"""
 
 
 def validate(db, turn, line):

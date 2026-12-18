@@ -261,6 +261,17 @@ def retry_task(db, turn, data):
 
 
 def delegate(db, turn, line, keys=None, rejected=()):
+    if turn.get("origin") and line.startswith("HQ_MEMO "):
+        data = json.loads(line.removeprefix("HQ_MEMO "))
+        fid = data.get("id")
+        if type(fid) is not int or fid not in turn.get("memo_ids", ()):
+            raise ValueError("Finding outside this review")
+        saved = db.execute("""UPDATE findings SET memo=? WHERE id=? AND memo='' AND memo_state=''
+            AND task_id IN (SELECT id FROM tasks WHERE deleted=0 AND origin=?)""",
+            (memory.text(data, "memo"), fid, turn["origin"]))
+        if not saved.rowcount:
+            raise ValueError("Finding already handled")
+        return f"↳ Memo saved · finding #{fid}"
     if turn.get("origin"):
         coordinator.validate(db, turn, line)
     if line.startswith("HQ_CONTEXT "):
@@ -384,6 +395,9 @@ def delegate(db, turn, line, keys=None, rejected=()):
 
 
 async def run_turn(turn, timeout, auto=False):
+    if turn.get("mode") == "memo":
+        from . import memos
+        return await memos.write(turn, timeout)
     if turn.get("topic"):
         return await learning.run(turn, timeout, auto)
     parts = []
@@ -391,7 +405,7 @@ async def run_turn(turn, timeout, auto=False):
 
     def receive(text):
         for line in text.splitlines():
-            if line.strip().startswith(("HQ_TASK ", "HQ_RETRY ", "HQ_CONTEXT ", "HQ_DECISION ")):
+            if line.strip().startswith(("HQ_TASK ", "HQ_RETRY ", "HQ_CONTEXT ", "HQ_DECISION ", "HQ_MEMO ")):
                 assignments.append(line.strip())
             else:
                 parts.append(line)
