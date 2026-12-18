@@ -162,9 +162,9 @@ Type `/` in the prompt to see the commands; **Tab** completes one.
 HQ can read, but not change, your Inbox and Operations state. Each chat turn includes a
 compact snapshot labelled as reference data (not instructions): active Inbox items (id,
 kind such as Required/Proposed question, blocked, review, finding or pinned, linked task or
-decision, title), a count plus the latest few dismissed items, and every non-deleted task in
-the project with status, note, model and dependencies, with trashed tasks listed separately.
-It is bounded (25 Inbox items, 40 tasks, 10 trashed); omitted items are reported as counts.
+decision, title), a count plus the latest few archived items, and every non-archived task in
+the project with status, note, model and dependencies, with archived tasks listed separately.
+It is bounded (25 Inbox items, 40 tasks, 10 archived); omitted items are reported as counts.
 To change Inbox or Operations, use the UI; chat has no write path to them.
 
 **Up / Down** in an empty prompt recall your earlier messages in that thread. Each reply
@@ -172,14 +172,14 @@ shows the model that answered and the local time.
 
 ## The views
 
-Use the top bar or press **1–3** to switch views.
+Use the top bar or press **1–4** to switch views.
 
 1. **Chat:** press **b** for the active inbox and recent activity. Updates are
    silent. Press **u** to see recent notifications.
 2. **Inbox:** open questions, blocked work, reviews, findings and items you
-   added. Press **x** to dismiss an item without acting on it. **v** shows
-   dismissed items; **x** restores one. A **Required** question still pauses
-   linked work after dismissal. A **Proposed** question never pauses work.
+   added. Press **x** to archive an item without acting on it. A **Required**
+   question still pauses linked work after archiving. A **Proposed** question
+   never pauses work.
    Press **m** to open the active inbox or run `hq inbox` from the shell.
 3. **Operations:** see every assignment, state and latest activity or result. Enter opens
    work details: the summary and live log (**f** switches between them). The summary distinguishes the model sent to the CLI
@@ -193,6 +193,9 @@ Use the top bar or press **1–3** to switch views.
    **G** resumes following. **q**, **Esc** or **l** go back.
    Press **v** for decision history. Enter inspects or overrides a recorded choice;
    an override changes future guidance, not past actions. **a** edits HQ settings.
+4. **Archive:** everything you archived from Inbox or Operations, grouped as work,
+   decisions and findings. **r** restores the selected item to where it came from.
+   Nothing in the Archive is deleted.
 **Context** (no tab): company facts, objectives, instructions, preferences, your
    decisions and optional **Knowledge** entries for Learn are managed through HQ chat.
    The editor (add, edit, history, archive, restore) is still available through the
@@ -212,20 +215,12 @@ turn or worker run. Linked answers and retry guidance default to that task only;
 choose the shared option to make them apply more broadly. Archiving removes an
 entry from active context, not historical conversations, logs or the decision ledger.
 
-### Reading Inbox and Operations
+### Reading Inbox, Operations and Archive
 
 Select an item with **j/k**, arrows or a click. Its full text appears beside
-the list, or below it in terminals narrower than 94 columns. Use **J/K** to
-scroll the reading pane. **Enter** still opens the original discussion or work
-details. **f** switches between focused and full lists. Search includes memo
-text and expands the list if needed. Filtering never dismisses or stops work.
-
-Inbox keeps required decisions, blockers, reviews and pinned items visible.
-The default view includes four recent proposals and six substantive findings.
-Routine updates and older entries are available in the full list. Operations
-groups tasks by state and hides finished work while active tasks remain. When
-everything is finished, it shows the eight most recent task IDs first.
-
+the list, or below it in terminals narrower than 94 columns. Use **J/K** or the
+mouse wheel to scroll the reading pane. The line under the list shows only the keys
+the selected item accepts; click one to use it. **Enter** still opens the original discussion or work
 Workers write a headline and a short narrative explaining the evidence, impact,
 tradeoffs and remaining uncertainty. If a memo is missing, HQ can supply it
 during the normal review. Select an older finding and press **w** to request
@@ -238,14 +233,15 @@ the linked work.
 In Operations, press **p** on a task or historical decision to add it to Inbox.
 It remains in Operations. Adding the same item twice won't duplicate it.
 If a required question is holding up a task, adding the task brings its questions
-back. Dismissals survive reconnects; a new blocker or review can surface again.
+back. Archived inbox items stay archived across reconnects; a new blocker or review
+can surface again.
 
-Use **s** to stop queued or running work. **Delete** moves an inactive or queued
-task to Trash, including its linked inbox items. For running work, stop it first
+Use **s** to stop queued or running work. **x** (or **Delete**) archives an inactive
+or queued task, including its linked inbox items. For running work, stop it first
 and wait for the worker to finish stopping. If unfinished tasks depend on the
-one you want to delete, remove those dependents first. **z** opens Trash;
-**r** restores a task without restarting it. Deleting a task preserves logs,
-files and saved Context.
+one you want to archive, archive those dependents first. In **Archive**, **r**
+restores a task without restarting it. Archiving preserves logs, files and saved
+Context.
 
 ### Learn: chat about one task
 
@@ -273,21 +269,21 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 
 | Keys | Action |
 | --- | --- |
-| `h` / `l`, `1`–`3` | Previous / next view, or jump directly |
+| `h` / `l`, `1`–`4` | Previous / next view, or jump directly |
 | `j` / `k`, `gg` / `G` | Down / up, first / last row or log line |
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
 | `e` | Learn about selected work, a finding or a decision |
 | `v` in Operations | Toggle work / decision history |
-| `p`, `s`, `Delete` in Operations | Add to Inbox, stop, move to Trash |
-| `z`, `r` in Operations | Toggle Trash, restore selected trashed task |
-| `d`, `x`, `v` in Inbox | Decide, dismiss / restore, toggle dismissed list |
+| `p`, `s`, `x` in Operations | Add to Inbox, stop, archive |
+| `d`, `x` in Inbox | Decide, archive |
+| `r` in Archive | Restore to Inbox or Operations |
 | `i` in a Learn thread | Ask a question, or tell the task's agent what to do (relayed) |
 | `w`, `d`, `K`, `Esc` in a Learn thread | Inspect linked work, decision form, learning background, back to HQ |
 | `y` | Copy the latest reply (Chat) or the summary / log (work details) |
 | `Up` / `Down`, `Tab`, `Ctrl-X` in chat | Recall messages, complete a `/command`, stop the reply |
-| Mouse | Click tabs, buttons and status counts; double-click opens a row; Shift+drag selects text |
+| Mouse | Click tabs, key hints and status counts; double-click opens a row; Shift+drag selects text |
 | `f` in work details | Switch scrolling between the summary and live log |
 | `l` in work details | Watch the agent's full session live, read only (`x` expand results, `G` follow, `q` back) |
 | `s`, `r`, `d`, `c` in work details | Stop, guide / retry, answer a linked Required decision, cancel instructions pending from Learn |

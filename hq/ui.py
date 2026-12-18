@@ -60,8 +60,11 @@ PAGES = {
     "briefing": ("Chat", "attention"),
     "decisions": ("Inbox", "decision-table"),
     "tasks": ("Operations", "task-table"),
+    "archive": ("Archive", "archive-table"),
     "context": ("Context", "context-table"),
 }
+# Pages drawn as a list on the left and a reading pane on the right.
+SPLIT_PAGES = ("decisions", "tasks", "archive")
 # Context stays a working page but has no tab, number key or hint; reach it with /context.
 HIDDEN_PAGES = ("context",)
 TAB_PAGES = [page for page in PAGES if page not in HIDDEN_PAGES]
@@ -196,19 +199,36 @@ def work_model(task):
     return "Auto at dispatch" if task["complexity"] else task["model"] or "OpenCode default"
 
 
-class Rows(DataTable):
+class PaneWheel:
+    """Scroll the pane under the pointer without moving keyboard selection."""
+    def wheel(self, event, distance):
+        if event.ctrl or event.shift or not self.max_scroll_y:
+            return
+        event.prevent_default()
+        event.stop()
+        self.scroll_relative(y=distance, animate=False, immediate=True)
+
+    def on_mouse_scroll_up(self, event):
+        self.wheel(event, -3)
+
+    def on_mouse_scroll_down(self, event):
+        self.wheel(event, 3)
+
+
+class ReadingPane(PaneWheel, VerticalScroll):
+    pass
+
+
+class Rows(PaneWheel, DataTable):
     """Single click highlights a row, double click opens it."""
 
     def mark_item(self, key):
-        """Highlight just the title. Section labels belong to the first row in each group."""
+        """Accent bar beside the selected title. Section labels belong to the first row in each group."""
         if key == self.marked:
             return
-        if self.marked:
+        if self.marked in self.labels:
             self.update_cell(self.marked, "item", self.labels[self.marked])
-        title = self.labels[key].copy()
-        start = title.plain.rfind("\n") + 1
-        title.stylize("bold black on yellow", start)
-        self.update_cell(key, "item", title)
+        self.update_cell(key, "item", reader.mark(self.labels[key]))
         self.marked = key
 
     def on_click(self, event):
@@ -241,10 +261,11 @@ SHORTCUTS = [
     ("Views", [
         ("e", "Learn about the selected item"), ("o / n", "Create here / new task"),
         ("a", "HQ settings"),
-        ("Inbox / Operations", "f show all or focus · J/K scroll reading pane"),
+        ("Inbox / Operations / Archive", "Mouse wheel over either pane · J/K scroll reading pane"),
         ("Finding", "w write a missing memo · Enter discuss"),
-        ("Operations", "p inbox · s stop · Delete trash · z trash · r restore · v history"),
-        ("Inbox", "d decide · x dismiss / restore · v dismissed"),
+        ("Operations", "p add to inbox · s stop · x archive · v history"),
+        ("Inbox", "d decide · x archive"),
+        ("Archive", "r restore to Inbox or Operations · e learn"),
         ("Work details", "f pane · l watch session · y copy · s stop · r retry · d decide"),
         ("Watch session", "Read only · j/k scroll · G follow · x expand results · q back"),
         ("Forms", "Ctrl-J / Ctrl-K next / previous field · Ctrl-S save"),
@@ -1189,50 +1210,27 @@ class HQ(App):
                                         yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
                                     yield Static(id="slash", markup=False)
                                     yield Static(id="role")
-                        yield Static("Inbox  [dim]↵ open   e learn   x dismiss   2 all[/]", id="attention-title")
+                        yield Static("Inbox  [dim]↵ open   e learn   x archive   2 all[/]", id="attention-title")
                     else:
-                        yield Static(title, classes="heading")
-                    if page in ("tasks", "decisions"):
+                        yield Static(title, classes="heading", id=f"head-{page}")
+                    if page in SPLIT_PAGES:
                         with Horizontal(classes="split", id=f"split-{page}"):
                             yield Rows(id=table, cursor_type="row", show_header=False)
                             yield Static(id=f"empty-{page}", classes="empty")
-                            with VerticalScroll(id=f"reader-{page}", classes="reader", can_focus=False):
+                            with ReadingPane(id=f"reader-{page}", classes="reader", can_focus=False):
                                 yield Static(id=f"copy-{page}", markup=False)
-                    else:
-                        yield Rows(id=table, cursor_type="row", show_header=page != "briefing")
-                        yield Static(id=f"empty-{page}", classes="empty")
+                        yield Static(id=f"hints-{page}", classes="hints")
+                        continue
+                    yield Rows(id=table, cursor_type="row", show_header=page != "briefing")
+                    yield Static(id=f"empty-{page}", classes="empty")
                     if page == "briefing":
                         yield Static("Recent activity", id="recent")
                         yield Static(id="feed", markup=False)
                     else:
                         with Horizontal():
-                            yield Button(
-                                {
-                                    "tasks": "New",
-                                    "decisions": "New",
-                                    "context": "Add context",
-                                }[page],
-                                id=f"new-{page}",
-                                variant="primary",
-                            )
-                            if page == "context":
-                                yield Button("Edit ↵", id=f"edit-{page}")
-                            if page in ("tasks", "decisions"):
-                                yield Button("Learn e", id=f"learn-{page}")
-                            if page == "context":
-                                yield Button("Archived", id="toggle-context")
-                            if page == "tasks":
-                                yield Button("+ Inbox p", id="pin-tasks")
-                                yield Button("Stop s", id="stop-tasks")
-                                yield Button("Delete", id="trash-tasks")
-                                yield Button("Restore r", id="restore-tasks")
-                                yield Button("History v", id="history-tasks")
-                                yield Button("Trash z", id="bin-tasks")
-                                yield Button("HQ a", id="settings-tasks")
-                            if page == "decisions":
-                                yield Button("Decide d", id="decide-decisions")
-                                yield Button("Dismiss x", id="seen-decisions")
-                                yield Button("Dismissed v", id="past-decisions")
+                            yield Button("Add context", id="new-context", variant="primary")
+                            yield Button("Edit ↵", id="edit-context")
+                            yield Button("Archived", id="toggle-context")
         with Horizontal(id="statusline"):
             yield Static("NORMAL", id="mode", markup=False)
             yield Static(id="directory-label", markup=False)
@@ -1254,12 +1252,10 @@ class HQ(App):
         self.briefing = False
         self.archived = False
         self.history = False
-        self.trash = False
-        self.dismissed = False
-        self.show_all = {"tasks": False, "decisions": False}
         self.previews = {}
+        self.ages = {}
+        self.archived_tasks = {}
         self.board = self.screen
-        self.board.query_one("#tasks").set_class(self.size.width < 76, "narrow")
         self.action_refresh_data()
         self.focus_page("briefing")
         if self.cloud:
@@ -1301,7 +1297,6 @@ class HQ(App):
 
     def on_resize(self, event):
         if hasattr(self, "board"):
-            self.board.query_one("#tasks").set_class(event.size.width < 76, "narrow")
             self.call_after_refresh(self.action_refresh_data)
 
     async def on_key(self, event):
@@ -1319,14 +1314,9 @@ class HQ(App):
         self.previous = key
         row = motion(key, previous, table.cursor_row, table.size.height, table.row_count - 1)
         conversation = self.query_one("#conversation")
-        if page in self.show_all and key in ("J", "K"):
+        if page in SPLIT_PAGES and key in ("J", "K"):
             pane = self.query_one("#reader-" + page, VerticalScroll)
             pane.scroll_relative(y=(1 if key == "J" else -1) * max(1, pane.size.height // 2), animate=False)
-            return
-        if page in self.show_all and key == "f" and self.reading(page):
-            self.show_all[page] = not self.show_all[page]
-            self.action_refresh_data()
-            self.focus_page(page)
             return
         if page == "decisions" and key == "w":
             finding = self.findings.get(self.selected_key(page))
@@ -1368,8 +1358,6 @@ class HQ(App):
             table.focus()
             table.move_cursor(row=row, animate=False)
         elif key == "m":
-            self.dismissed = False
-            self.action_refresh_data()
             tabs.active = "decisions"
             self.focus_page("decisions")
         elif key == "u":
@@ -1386,16 +1374,16 @@ class HQ(App):
             self.push_screen(Shortcuts())
         elif key == "o":
             self.forms.get(page, self.action_new_task)()
-        elif page == "tasks" and key in ("v", "z"):
-            self.switch_list(page, "history" if key == "v" else "trash")
-        elif page == "decisions" and key == "v":
-            self.switch_list(page, "dismissed")
-        elif page == "tasks" and key in ("p", "s", "delete", "r"):
-            await self.manage(page, {"p":"pin", "s":"stop", "delete":"trash", "r":"restore"}[key])
+        elif page == "tasks" and key == "v":
+            self.switch_list(page)
+        elif page == "tasks" and key in ("p", "s"):
+            await self.manage(page, "pin" if key == "p" else "stop")
+        elif key in ("x", "delete") and page in ("briefing", "decisions", "tasks") and table.display:
+            await self.manage(page, "archive")
+        elif key == "r" and page == "archive":
+            await self.manage(page, "restore")
         elif key in ("e", "d") and page != "context" and table.display:
             self.inspect_row(page, "learn" if key == "e" else "decide")
-        elif key == "x" and page in ("briefing", "decisions") and table.display:
-            await self.manage(page, "seen")
         elif page == "context" and key == "v":
             self.toggle_context()
         elif page == "context" and key == "x" and table.row_count:
@@ -1443,16 +1431,6 @@ class HQ(App):
                 table.focus()
                 table.move_cursor(row=index, animate=False)
                 return
-        if page in self.show_all and self.reading(page) and not self.show_all[page] and (
-                page != "decisions" or not self.dismissed):
-            self.show_all[page] = True
-            self.action_refresh_data()
-            if len(self.cache[page][1]) > len(rows):
-                self.find(query, reverse)
-                if self.search:
-                    return
-            self.show_all[page] = False
-            self.action_refresh_data()
         self.status_message("No matches")
 
     def on_tabbed_content_tab_activated(self, event):
@@ -1625,21 +1603,62 @@ class HQ(App):
             self._sync_spinner()
 
     def reading(self, page):
-        return page == "decisions" or (page == "tasks" and not self.history and not self.trash)
+        return page in SPLIT_PAGES and not (page == "tasks" and self.history)
 
     @on(DataTable.RowHighlighted, "#decision-table")
     @on(DataTable.RowHighlighted, "#task-table")
+    @on(DataTable.RowHighlighted, "#archive-table")
     def highlighted(self, event):
         if self.screen_stack and self.screen is self.board:
-            self.preview("tasks" if event.data_table.id == "task-table" else "decisions")
+            page = {"task-table": "tasks", "archive-table": "archive"}.get(event.data_table.id, "decisions")
+            self.preview(page)
+            self.hints(page)
+
+    def hints(self, page):
+        """One dim, clickable hint line under the list: only the keys the selected row accepts."""
+        key = self.selected_key(page)
+        pairs = []
+        if page == "decisions" and key:
+            finding = self.findings.get(key)
+            decidable = key in self.by_decision or key.isdigit() and int(key) in self.open_questions
+            pairs = [("enter", "open"), ("e", "learn")]
+            pairs += [("d", "decide")] if decidable else []
+            pairs += [("w", "write memo")] if finding and not finding.get("memo") else []
+            pairs += [("x", "archive")]
+        elif page == "tasks" and self.history:
+            pairs = [("enter", "inspect or override"), ("e", "learn"), ("v", "work")]
+        elif page == "tasks":
+            state = self.task_states.get(key)
+            pairs = [("enter", "inspect"), ("e", "learn"), ("p", "add to inbox")] if key else []
+            pairs += [("s", "stop")] if state in ("running", "queued") else []
+            pairs += [("x", "archive")] if state and state not in ("running", "stopping") else []
+            pairs += [("n", "new"), ("v", "history")]
+        elif page == "archive" and key:
+            pairs = [("r", "restore")] + ([] if key.startswith("t") else [("e", "learn")])
+        # Narrow terminals drop the secondary keys first; ? keys still lists everything.
+        while pairs and sum(len(n) + len(lbl) + 6 for n, lbl in pairs) > self.size.width - 8:
+            secondary = [p for p in pairs if p[0] in ("n", "v", "p", "e", "w")]
+            pairs.remove(secondary[-1] if secondary else pairs[-1])
+        line = Text()
+        for i, (name, label) in enumerate(pairs):
+            if i:
+                line.append("  ·  ", "dim")
+            line.append(Text.from_markup(f"[@click=app.hint('{name}')]{'↵' if name == 'enter' else name}[/]"))
+            line.append(" " + label, "dim")
+        self.query_one("#hints-" + page, Static).update(line)
+
+    async def action_hint(self, name):
+        page = self.query_one(TabbedContent).active
+        self.focus_page(page)
+        if name == "enter":
+            self.inspect_row(page)
+        else:
+            self.simulate_key(name)
 
     def preview(self, page):
         pane = self.query_one("#reader-" + page, VerticalScroll)
         key = self.selected_key(page) if self.reading(page) else None
         pane.display = bool(key)
-        if page == "decisions":
-            self.query_one("#decide-decisions").display = bool(
-                key and (key in self.by_decision or key.isdigit() and int(key) in self.open_questions))
         if not key:
             self.previews.pop(page, None)
             return
@@ -1647,8 +1666,11 @@ class HQ(App):
         table.mark_item(key)
         finding = self.findings.get(key)
         decision = self.by_decision.get(key)
-        tid = finding["task_id"] if finding else decision["task_id"] if decision else int(key)
-        task = self.by_task.get(tid)
+        if key.startswith("t"):
+            task = self.archived_tasks.get(int(key[1:]))
+        else:
+            tid = finding["task_id"] if finding else decision["task_id"] if decision else int(key)
+            task = self.by_task.get(tid)
         content = reader.preview(key, task, decision, finding, self.open_questions,
                                  work_model(task) if task else "")
         previous = self.previews.get(page)
@@ -1661,8 +1683,8 @@ class HQ(App):
     def fill(self, page, headers, rows, empty):
         table = self.query_one("#" + PAGES[page][1], DataTable)
         width = max(36, self.size.width - 8 - 2 * len(headers))
-        split = page in self.show_all and self.reading(page)
-        if page in self.show_all:
+        split = self.reading(page)
+        if page in SPLIT_PAGES:
             narrow = self.size.width < 94
             self.query_one("#split-" + page).set_class(narrow, "stacked")
             table.cursor_foreground_priority = "renderable" if split else "css"
@@ -1671,9 +1693,10 @@ class HQ(App):
             if split:
                 width = self.size.width - 10 if narrow else int((self.size.width - 6) * .4) - 4
                 headers = []
-        if self.cache.get(page) == (width, rows, headers, empty):
+        ages = {str(r[0]): self.ages.get(str(r[0]), "") for r in rows} if split else {}
+        if self.cache.get(page) == (width, rows, headers, empty, ages):
             return
-        self.cache[page] = width, rows, headers, empty
+        self.cache[page] = width, rows, headers, empty, ages
         selected = (
             table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
             if table.row_count
@@ -1684,7 +1707,7 @@ class HQ(App):
             table.labels = {}
             table.marked = None
             table.add_column("", key="item", width=max(12, width))
-            for i, (key, line, height) in enumerate(reader.lines(rows)):
+            for i, (key, line, height) in enumerate(reader.lines(rows, max(12, width), ages)):
                 table.labels[key] = line
                 table.add_row(line, key=key, height=height)
                 if key == selected:
@@ -1728,12 +1751,21 @@ class HQ(App):
         )
         self.by_task = {t["id"]: t for t in tasks}
         self.by_decision = {str(-d["id"]): d for d in decisions}
+        archived_tasks = self.rows("""SELECT t.*,a.name,a.model,NULL AS waiting FROM tasks t
+                                      JOIN agents a ON a.id=t.agent_id WHERE t.deleted=1 ORDER BY t.id DESC""")
+        self.archived_tasks = {t["id"]: t for t in archived_tasks}
+        archive = [(f"t{t['id']}", "work", memory.neutral(t["title"], f"Work #{t['id']}"), t["status"])
+                   for t in archived_tasks]
+        for group in ("work", "decision", "finding"):
+            archive += [(key, group, title, detail) for key, _, title, detail in dismissed
+                        if group == ("finding" if isinstance(key, str) else "decision" if key < 0 else "work")]
         active = reader.inbox_rows(active, self.findings)
-        dismissed = reader.inbox_rows(dismissed, self.findings)
-        pinned = {-d["id"] for d in decisions if d["inbox"] > 0}
-        focused = list(reader.focus(active, pinned))
         pending = sum(not d["answer"] for d in decisions)
         counts = Counter(t["status"] for t in tasks)
+        self.ages = {str(t["id"]): reader.ago(t["updated"]) for t in tasks}
+        self.ages.update({f"t{t['id']}": reader.ago(t["updated"]) for t in archived_tasks})
+        self.ages.update({k: reader.ago(f["created"]) for k, f in self.findings.items()})
+        self.ages.update({str(-d["id"]): self.ages.get(str(d["task_id"]), "") for d in decisions})
         heartbeat = self.rows("SELECT value FROM meta WHERE key='heartbeat'")
         online = heartbeat and time.time() - float(heartbeat[0]["value"]) < 8
         worker = "[green]●[/] online" if online else "[bright_yellow]○[/] offline  ·  hq start"
@@ -1742,13 +1774,14 @@ class HQ(App):
             if not self.cloud.connected:
                 worker = "[bright_yellow]○[/] reconnecting · cached"
         summary = "   ".join(
-            f"[@click=app.goto('{page}')]{n} {label}[/]"
-            for n, label, page in [
-                (len(active), "inbox", "decisions"),
-                (counts["running"], "running", "tasks"),
-                (counts["queued"], "queued", "tasks"),
-                (counts["review"], "review", "tasks"),
-                (counts["blocked"], "blocked", "tasks"),
+            f"[@click=app.goto('{page}')]"
+            + (f"[{reader.STATUS[state][2]}]{reader.STATUS[state][0]}[/] " if state else "") + f"{n} {label}[/]"
+            for n, label, page, state in [
+                (len(active), "inbox", "decisions", ""),
+                (counts["running"], "running", "tasks", "running"),
+                (counts["queued"], "queued", "tasks", "queued"),
+                (counts["review"], "review", "tasks", "review"),
+                (counts["blocked"], "blocked", "tasks", "blocked"),
             ]
             if n
         )
@@ -1766,60 +1799,30 @@ class HQ(App):
             t["priority"], -t["id"] if t["status"] == "done" else t["id"]))
         rows = [
             (t["id"], "waiting" if t["waiting"] and t["status"] == "queued" else t["status"],
-             f"#{t['id']} " + ("! " if t["priority"] == 1 else "") + memory.neutral(t["title"], "Work"),
+             ("! " if t["priority"] == 1 else "") + memory.neutral(t["title"], f"Work #{t['id']}"),
              "Needs #" + t["waiting"].replace(",", ", #") if t["waiting"] and t["status"] == "queued"
              else memory.neutral_lines(t["activity"] if t["status"] in ("running", "stopping") else t["note"]),
              work_model(t))
             for t in tasks
         ]
         columns = [("Type", .16), ("Decision / finding", .49), ("Evidence / next step", .35)]
-        self.fill("briefing", columns, focused, "")
-        shown = dismissed if self.dismissed else active if self.show_all["decisions"] else focused
-        hidden = len(active) - len(focused)
-        toggle = "f  Focus" if self.show_all["decisions"] else f"f  Show all (+{hidden})"
-        self.fill("decisions", columns, shown, "No dismissed items." if self.dismissed else
-                  "No open items. Press f for routine updates." if hidden else "Inbox clear.")
-        self.query_one("#decisions .heading", Static).update(
-            f"Dismissed · {len(shown)}    [dim]x restore   v inbox[/]" if self.dismissed else
-            f"Inbox · {len(shown)}    [dim]{toggle if hidden else ''}    J/K scroll[/]"
-        )
-        self.query_one("#learn-decisions").display = bool(shown)
-        self.query_one("#seen-decisions").display = bool(shown)
-        self.query_one("#seen-decisions", Button).label = "Restore x" if self.dismissed else "Dismiss x"
-        self.query_one("#past-decisions", Button).label = "Inbox v" if self.dismissed else "Dismissed v"
-        for action in ("learn", "pin"):
-            self.query_one(f"#{action}-tasks").display = not self.trash
-        self.query_one("#restore-tasks").display = self.trash
-        self.query_one("#bin-tasks", Button).label = "Work z" if self.trash else "Trash z"
-        self.query_one("#history-tasks", Button).label = "Work v" if self.history else "History v"
-        ops_toggle = ""
-        keep_done = 8 if counts["done"] == len(tasks) else 0
-        if counts["done"] > keep_done:
-            if self.show_all["tasks"]:
-                ops_toggle = "f  Focus"
-            else:
-                ops_toggle = f"f  Show all (+{counts['done'] - keep_done} completed)"
-                rows = rows[:keep_done] if keep_done else [r for r in rows if r[1] != "done"]
-        self.query_one("#tasks .heading", Static).update(
-            "Trash    [dim]r restore   z back to work[/]" if self.trash else
-            "Decision history    [dim]↵ inspect or override   e learn   v work[/]" if self.history
-            else f"Operations    [dim]{ops_toggle}    J/K scroll[/]"
-        )
-        if self.trash:
-            deleted = self.rows("SELECT * FROM tasks WHERE deleted=1 ORDER BY id DESC")
-            self.fill("tasks", [("Task", .55), ("State", .2), ("Last updated", .25)],
-                      [(t["id"], t["title"], t["status"], t["updated"]) for t in deleted], "Trash is empty.")
-        elif self.history:
+        self.fill("briefing", columns, active, "")
+        self.fill("decisions", columns, active, "Nothing needs you.")
+        self.heading("decisions", "Inbox", len(active))
+        if self.history:
             self.fill("tasks", [("Source", .17), ("Decision", .4), ("Choice", .43)],
                       [(-d["id"], d["source"], d["question"], d["answer"])
                        for d in sorted(decisions, key=lambda d: -d["id"]) if d["answer"]],
-                      "No decisions made yet. Press v to see work.")
+                      "No decisions made yet.")
         else:
-            self.fill("tasks", [], rows, "No tasks yet.  Press N to assign one.")
+            self.fill("tasks", [], rows, "No work yet  ·  n to assign some")
+        self.heading("tasks", "Operations", len(rows), ("work", "history"), "history" if self.history else "work")
+        self.fill("archive", [], archive, "Archive is empty  ·  x archives an item from Inbox or Operations")
+        self.heading("archive", "Archive", len(archive))
         self.task_states = {str(t["id"]): t["status"] for t in tasks}
-        self.task_controls()
-        self.preview("tasks")
-        self.preview("decisions")
+        for page in SPLIT_PAGES:
+            self.preview(page)
+            self.hints(page)
         agents = self.rows("SELECT * FROM agents ORDER BY id LIMIT 1")
         self.roles = {a["id"]: a for a in agents}
         if self.role_id not in self.roles:
@@ -2039,50 +2042,57 @@ class HQ(App):
         if table.row_count:
             return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
 
-    @on(DataTable.RowHighlighted, "#task-table")
-    def task_controls(self):
-        if not self.screen_stack or self.screen is not self.board:
-            return
-        state = self.task_states.get(self.selected_key("tasks")) if not self.history and not self.trash else None
-        self.query_one("#stop-tasks").display = state in ("running", "queued")
-        self.query_one("#trash-tasks").display = state in ("queued", "blocked", "done", "review")
+    def heading(self, page, title, count, views=(), active=""):
+        """`Title  count` on the left; sub-views as dim words on the right, the active one plain."""
+        line = Text(title, "bold")
+        line.append(f"  {count}", "dim")
+        if views:
+            right = Text()
+            for i, view in enumerate(views):
+                right.append("  ·  " if i else "", "dim")
+                right.append(view, ACCENT if view == active else "dim")
+            gap = max(2, self.size.width - 6 - line.cell_len - right.cell_len)
+            line.append(" " * gap)
+            line.append(right)
+        self.query_one("#head-" + page, Static).update(line)
 
     async def manage(self, page, action):
         key = self.selected_key(page)
-        if not key:
-            return
-        if page == "tasks" and (self.trash != (action == "restore") or
-                                (self.history and action != "pin")):
+        if not key or (page == "tasks" and self.history):
             return
         try:
-            if action in ("pin", "seen"):
-                add = action == "pin" or (page == "decisions" and self.dismissed)
-                await self.write("inbox", key=key, add=add)
-                self.status_message("Added to Inbox." if add else "Dismissed. Work unchanged.")
+            if action == "pin":
+                await self.write("inbox", key=key, add=True)
+                self.status_message("Added to Inbox.")
             elif action == "stop":
                 await self.write("transition", id=int(key), status="stop", note="Paused by operator.")
                 self.status_message("Stop requested.")
-            else:
-                await self.write(action, id=int(key))
-                self.status_message("Restored." if self.trash else "Moved to Trash · z to view.")
+            elif action == "archive":
+                if page == "tasks":
+                    await self.write("trash", id=int(key))
+                else:
+                    await self.write("inbox", key=key, add=False)
+                self.status_message("Archived  ·  4 to view, r to restore.")
+            elif action == "restore":
+                if key.startswith("t"):
+                    await self.write("restore", id=int(key[1:]))
+                else:
+                    await self.write("inbox", key=key, add=True)
+                self.status_message("Restored.")
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.status_message(str(exc))
         self.action_refresh_data()
         self.focus_page(page)
 
-    def switch_list(self, page, view):
-        if page == "decisions":
-            self.dismissed = not self.dismissed
-        else:
-            self.history = view == "history" and not self.history
-            self.trash = view == "trash" and not self.trash
+    def switch_list(self, page):
+        self.history = not self.history
         self.clear_search()
         self.action_refresh_data()
         self.focus_page(page)
 
     def inspect_row(self, page, action="open"):
         key = self.selected_key(page)
-        if not key or (page == "tasks" and self.trash):
+        if not key or key.startswith("t"):
             return
         if page == "context":
             self.edit_context(self.rows("SELECT * FROM context WHERE id=?", (int(key),))[0])
@@ -2305,14 +2315,6 @@ class HQ(App):
             self.leave_topic()
         elif action == "lesson":
             await self.thread_action(page)
-        elif action in ("history", "bin", "past"):
-            self.switch_list(page, "trash" if action == "bin" else action)
-        elif action in ("seen", "pin", "stop", "trash", "restore"):
-            await self.manage(page, action)
-        elif action in ("learn", "decide"):
-            self.inspect_row(page, action)
-        elif action == "settings":
-            self.action_settings()
         elif action == "toggle":
             self.toggle_context()
         elif action == "new":

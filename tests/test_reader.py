@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from hq import bridge, chat, coordinator, reader, store, worker
 from hq.ui import HQ
+from textual.events import MouseScrollDown, MouseScrollUp
 
 
 class ReaderTests(unittest.IsolatedAsyncioTestCase):
@@ -22,17 +23,6 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
     def finding(self, message, memo="", routine=False):
         return store.execute("INSERT INTO findings(task_id,message,memo,routine) VALUES(1,?,?,?)",
                              (message, memo, routine))
-
-    def test_focus_keeps_holds_and_limits_nonblocking_history(self):
-        rows = [(i, kind, "Headline", "") for kind in
-                ("Required", "blocked", "review", "pinned", "Finding", "Proposed", "routine")
-                for i in range(12)]
-        kinds = [row[1] for row in reader.focus(rows)]
-        for kind in ("Required", "blocked", "review", "pinned"):
-            self.assertEqual(kinds.count(kind), 12)
-        self.assertEqual(kinds.count("Proposed"), 4)
-        self.assertEqual(kinds.count("Finding"), 6)
-        self.assertNotIn("routine", kinds)
 
     def test_worker_memo_persists_all_paragraphs(self):
         memo = "The trial covered wired clients only.\n\n" + "Evidence. " * 135 + "Cellular remains untested."
@@ -81,7 +71,7 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["memo"] for r in store.rows("SELECT memo FROM findings ORDER BY id")],
                          ["Only two devices were tested.", ""])
 
-    async def test_panes_filters_and_selection(self):
+    async def test_panes_and_selection(self):
         self.finding("Deploy completed", "Copied the package.", True)
         self.finding("Limited coverage", "Measured wired clients only.\n\n" + "Evidence\n" * 45)
         store.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,status)
@@ -92,24 +82,29 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             table = app.query_one("#decision-table")
             pane = app.query_one("#reader-decisions")
-            self.assertEqual(table.row_count, 1)
+            self.assertEqual(table.row_count, 2)
             self.assertGreater(pane.region.x, table.region.x)
             self.assertIn("Measured wired", str(app.query_one("#copy-decisions").renderable))
+            for event, expected in ((MouseScrollDown, 3), (MouseScrollUp, 0)):
+                target = app.query_one("#copy-decisions")
+                target.post_message(event(target, 1, 1, 0, 0, 0, False, False, False))
+                await pilot.pause()
+                self.assertEqual(pane.scroll_y, expected)
             await pilot.press("J")
             await pilot.pause()
             self.assertGreater(pane.scroll_y, 0)
-            await pilot.press("f", "j")
+            await pilot.press("j")
             await pilot.pause()
             self.assertEqual(table.row_count, 2)
             self.assertIn("Copied the package", str(app.query_one("#copy-decisions").renderable))
             self.assertEqual(pane.scroll_y, 0)
-            await pilot.press("f")
+            await pilot.press("k")
             app.find("Copied the package")
             await pilot.pause()
             self.assertEqual(app.selected_key("decisions"), "u1")
             await pilot.press("3")
-            self.assertEqual(app.query_one("#task-table").row_count, 1)
-            await pilot.press("f", "j")
+            self.assertEqual(app.query_one("#task-table").row_count, 2)
+            await pilot.press("j")
             await pilot.pause()
             self.assertIn("Old work", str(app.query_one("#copy-tasks").renderable))
             await pilot.resize_terminal(78, 24)
@@ -118,3 +113,67 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.selected_key("tasks"), "2")
             self.assertFalse(store.rows("SELECT * FROM turns"))
 
+
+    async def test_full_lists_scroll_without_changing_selection(self):
+        for i in range(30):
+            self.finding(f"Update {i}", routine=True)
+            store.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,status)
+                             VALUES (?,1,?,'Audit','done')""", (f"Result {i}", self.directory))
+        app = HQ()
+        async with app.run_test(size=(110, 23)) as pilot:
+            for key, selector, count in (("2", "#decision-table", 30), ("3", "#task-table", 31)):
+                await pilot.press(key)
+                await pilot.pause()
+                table = app.query_one(selector)
+                self.assertEqual(table.row_count, count)
+                table.post_message(MouseScrollDown(table, 1, 1, 0, 0, 0, False, False, False))
+                await pilot.pause()
+                self.assertEqual(table.scroll_y, 3)
+                self.assertEqual(table.cursor_row, 0)
+
+    def test_ago_is_short_and_relative(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(reader.ago("2026-12-18 11:59:30", now), "now")
+        self.assertEqual(reader.ago("2026-12-18 11:55:00", now), "5m")
+        self.assertEqual(reader.ago("2026-12-18 09:00:00", now), "3h")
+        self.assertEqual(reader.ago("2026-12-16 12:00:00", now), "2d")
+        self.assertEqual(reader.ago("2026-10-01 12:00:00", now), "Oct 1")
+        self.assertEqual(reader.ago("", now), "")
+
+    async def test_archive_moves_items_out_and_back(self):
+        self.finding("Limited coverage", "Measured wired clients only.")
+        store.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,status)
+                         VALUES ('Old work',1,?,'Check results','done')""", (self.directory,))
+        app = HQ()
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.press("3")
+            await pilot.pause()
+            tasks = app.query_one("#task-table")
+            self.assertEqual(app.selected_key("tasks"), "1")
+            hints = str(app.query_one("#hints-tasks").renderable)
+            self.assertIn("s stop", hints)
+            self.assertNotIn("x archive", hints)
+            await pilot.press("x")  # running work cannot be archived
+            await pilot.pause()
+            self.assertEqual(tasks.row_count, 2)
+            await pilot.press("j", "x")
+            await pilot.pause()
+            self.assertEqual(tasks.row_count, 1)
+            await pilot.press("2", "x")
+            await pilot.pause()
+            self.assertFalse(app.query_one("#decision-table").display)
+            await pilot.press("4")
+            await pilot.pause()
+            archive = app.query_one("#archive-table")
+            self.assertEqual(archive.row_count, 2)
+            self.assertIn("Old work", str(app.query_one("#copy-archive").renderable))
+            await pilot.press("r")
+            await pilot.pause()
+            self.assertEqual(archive.row_count, 1)
+            self.assertIn("Limited coverage", str(app.query_one("#copy-archive").renderable))
+            await pilot.press("r")
+            await pilot.pause()
+            self.assertFalse(archive.display)
+        self.assertEqual(store.rows("SELECT deleted FROM tasks WHERE id=2")[0]["deleted"], 0)
+        self.assertEqual(store.rows("SELECT seen FROM findings")[0]["seen"], 0)

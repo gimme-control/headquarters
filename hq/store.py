@@ -242,7 +242,7 @@ def trash(task_id, restore=False):
         if not task or bool(task["deleted"]) != restore:
             raise ValueError("Task changed. Refresh Operations.")
         if task["status"] in ("running", "stopping"):
-            raise ValueError("Stop the task before deleting it.")
+            raise ValueError("Stop the task before archiving it.")
         if restore:
             conflict = db.execute(
                 """SELECT t.id FROM dependencies d JOIN tasks t ON d.parent=t.id
@@ -256,7 +256,7 @@ def trash(task_id, restore=False):
                    WHERE d.parent=? AND NOT t.deleted AND t.status!='done'""", (task_id,)
             ).fetchone()
             if conflict:
-                raise ValueError(f"Delete dependent task #{conflict['id']} first.")
+                raise ValueError(f"Archive dependent task #{conflict['id']} first.")
         db.execute(
             """UPDATE tasks SET deleted=?,inbox=0,
                note=CASE WHEN status='queued' THEN 'Paused by operator.' ELSE note END,

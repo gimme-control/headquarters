@@ -63,10 +63,6 @@ Shortcuts VerticalScroll { height: auto; max-height: 80vh; }
 #overview:focus { border-left: thick ansi_yellow; }
 #detail Button, TabPane > Horizontal Button { min-width: 0; margin-right: 0; }
 TabPane > Horizontal Button { padding: 0 1; margin-right: 0; }
-#tasks Button { width: auto; }
-#tasks.narrow #settings-tasks { display: none; }
-#tasks.narrow #new-tasks { display: none; }
-#trash-tasks { color: ansi_red; }
 Label { color: ansi_default; text-style: dim; }
 .history { color: ansi_default; text-style: dim; height: auto; margin-top: 1; }
 Input, Input:focus, SelectCurrent, Select:focus SelectCurrent { border: none; border-left: thick ansi_bright_black; height: 1; padding: 0 1; background: ansi_default; color: ansi_default; }
@@ -99,7 +95,9 @@ TabPane > Horizontal.split { height: 1fr; margin-top: 0; }
 .split DataTable.grouped > .datatable--cursor, .split DataTable.grouped:focus > .datatable--cursor {
     background: ansi_default; color: ansi_default; text-style: none;
 }
-.split DataTable { width: 2fr; height: 1fr; }
+.split DataTable { width: 2fr; height: 1fr; scrollbar-size: 0 0; }
+/* One dim line of keys under each list; the keys themselves stay plain so they read first. */
+.hints { height: 1; margin-top: 1; color: ansi_default; }
 .split .reader {
     width: 3fr; height: 1fr; padding: 0 2; border-left: solid ansi_bright_black;
     background: ansi_default; overflow-x: hidden; scrollbar-size: 1 1;

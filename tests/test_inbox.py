@@ -26,23 +26,23 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
     def active(self):
         return [row[0] for row in inbox.items(store.rows)[0]]
 
-    async def test_top_tabs_dismiss_pin_stop_trash_restore(self):
+    async def test_top_tabs_archive_pin_stop_restore(self):
         app = HQ()
         async with app.run_test(size=(64, 20)) as pilot:
             await pilot.press("3", "p", "p", "2")
             self.assertLess(app.query_one(Tabs).region.y, app.query_one("#decision-table").region.y)
             self.assertEqual(self.active(), [1])
-            await pilot.press("x", "v")
+            await pilot.press("x", "4")
             self.assertEqual(self.active(), [])
-            self.assertEqual(app.query_one("#decision-table").row_count, 1)
+            self.assertEqual(app.query_one("#archive-table").row_count, 1)
             self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "queued")
             await pilot.press("3", "s")
             self.assertEqual(self.active(), [1])
             self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "blocked")
-            await pilot.press("delete")
+            await pilot.press("x")
             self.assertEqual(app.query_one("#task-table").row_count, 0)
             self.assertEqual(self.active(), [])
-            await pilot.press("z", "r", "z")
+            await pilot.press("4", "r", "3")
             self.assertEqual(app.query_one("#task-table").row_count, 1)
             self.assertIsNone(store.claim())
 
