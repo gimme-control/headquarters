@@ -16,10 +16,6 @@ def visible(app):
     return "\n".join(strip.text for strip in app.screen._compositor.render_strips())
 
 
-def relay_line(instruction, mode="wait", task=1):
-    return "LEARN_RELAY " + json.dumps({"task": task, "instruction": instruction, "mode": mode})
-
-
 class LearningTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -53,7 +49,7 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
 import json, os, sys
 from pathlib import Path
 Path('args.json').write_text(json.dumps(sys.argv))
-Path('policy.json').write_text(os.environ['OPENCODE_CONFIG_CONTENT'])
+Path('policy.json').write_text(os.environ.get('OPENCODE_CONFIG_CONTENT', '{{}}'))
 print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{reply!r}}}}}))
 """)
         self.exe.chmod(0o755)
@@ -77,194 +73,91 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         return store.rows("SELECT * FROM tasks WHERE id=1")[0]
 
     # (1)(2) Questions are answered directly; the working agent is untouched.
-    async def test_question_without_relay_uses_task_context_and_leaves_work_alone(self):
-        self.unblock("running")
-        with store.connect() as db:
-            db.execute("INSERT INTO findings(task_id,message) VALUES(1,'Memory cost doubled')")
-        session_path(1).write_text(json.dumps({"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}}]}})
-            + "\n")
-        store.execute("UPDATE tasks SET launch_model='claude-code/opus' WHERE id=1")
+    def args(self):
+        return json.loads((self.root / "args.json").read_text())
+
+    # A message resumes the task's own session: no second model, no evidence packet.
+    async def test_message_goes_to_the_task_agent_session(self):
+        self.unblock("done")
         before = self.task()
         turn = await self.ask("p95 is the 95th percentile.", "What does p95 mean?")
         self.assertEqual((turn["status"], turn["answer"]), ("sent", "p95 is the 95th percentile."))
-        self.assertEqual(self.relays(), [])
-        self.assertEqual(self.task(), before)
-        args = json.loads((self.root / "args.json").read_text())
-        self.assertEqual(args[args.index("--agent") + 1], "plan")
-        self.assertNotIn("--auto", args)
-        config = json.loads((self.root / "policy.json").read_text())
-        self.assertEqual(config["policies"][0], {"action": "tool.use", "effect": "deny", "resource": "*"})
+        self.assertEqual(self.task(), before)  # no report lines: the task is untouched
+        args = self.args()
+        self.assertEqual(args[args.index("--session") + 1], "execution-session")
+        self.assertNotIn("--agent", args)
+        self.assertNotIn("--archived", args)
+        self.assertEqual(json.loads((self.root / "policy.json").read_text()), {})
         prompt = args[-1]
-        for evidence in ("Measure p95", "Benchmarked 8 clients", "Run 42", "pytest -q",
-                         "Memory cost doubled", "Cold starts", "LEARN_RELAY", "not the\nworking agent"):
-            self.assertIn(evidence, prompt)
-        self.assertNotIn("secret option", prompt)
-        # The thread is carried into the next turn, bounded, with the same Learn session.
-        self.fake("Second answer")
-        learning.send("task:1", "And p99?")
-        followup = store.claim_turn()
-        self.assertEqual(followup["session"], "tutor-session")
-        self.assertIn("p95 is the 95th percentile.", learning.context(followup))
-        await chat.run_turn(followup, 5)
-        self.assertEqual(json.loads((self.root / "args.json").read_text())[
-            json.loads((self.root / "args.json").read_text()).index("--session") + 1], "tutor-session")
+        self.assertIn("What does p95 mean?", prompt)
+        for packet in ("Run 42", "Measure p95", "Cold starts"):
+            self.assertNotIn(packet, prompt)  # the agent already has its own context
+        self.assertIn("Message from you", worker.log_path(1).read_text())
 
-    def test_learn_session_rolls_over_after_bounded_turns(self):
-        for n in range(learning.SESSION_TURNS):
-            learning.send("task:1", f"Q{n}")
-            turn = store.claim_turn()
-            self.assertEqual(turn["session"], "" if n == 0 else "learn-a")
-            store.execute("UPDATE turns SET status='sent',session='learn-a' WHERE id=?", (turn["id"],))
-        learning.send("task:1", "One more")
-        fresh = store.claim_turn()
-        self.assertEqual(fresh["session"], "")
-        # The fresh session still gets the bounded thread history in its prompt.
-        self.assertEqual(len(learning.history("task:1", fresh["id"])),
-                         min(learning.SESSION_TURNS, learning.HISTORY_TURNS))
-        chat.send(1, str(self.root), "Main chat")
-        self.assertEqual(store.claim_turn()["session"], "")
-
-    # (3)(4) Relay to a finished task resumes the same session, like HQ_RETRY.
-    async def test_relay_to_done_task_resumes_its_session(self):
+    async def test_report_lines_update_the_task(self):
         self.unblock("done")
-        turn = await self.ask("I'll pass that on.\n" + relay_line("Also cover the error path"),
+        turn = await self.ask('Covered it.\nHQ_RESULT {"status":"done","summary":"error path tested"}',
                               "Also cover the error path")
-        self.assertEqual(turn["answer"], "I'll pass that on.")
-        self.assertNotIn("LEARN_RELAY", turn["answer"])
-        [relay] = self.relays()
-        self.assertEqual((relay["status"], relay["receipt"]),
-                         ("sent", "Sent · #1 resumed with this instruction"))
-        self.assertEqual(self.task()["status"], "queued")
-        task = store.claim()
-        self.assertEqual(task["session"], "execution-session")
-        task["model"] = "claude-code/opus"
-        command = backends.claude_command(task, "t", auto=False, plan=False, read_tools=False)
-        self.assertEqual(command[command.index("--resume") + 1], "execution-session")
-        self.assertIn("Also cover the error path", worker.task_prompt(task))
+        self.assertEqual(turn["answer"], "Covered it.\n\n↳ #1 is now done")
+        self.assertEqual((self.task()["status"], self.task()["note"]), ("done", "error path tested"))
+        self.assertIsNone(store.claim())  # answered in place, not re-queued
 
-    # (4) Wait on a running task: held until it leaves running, then delivered together, in order.
-    async def test_wait_on_running_task_delivers_after_it_finishes(self):
+    async def test_required_decision_keeps_the_task_paused(self):
+        turn = await self.ask('Done anyway.\nHQ_RESULT {"status":"done","summary":"x"}', "Why paused?")
+        self.assertEqual(turn["status"], "sent")
+        self.assertEqual((self.task()["status"], self.task()["note"]), ("blocked", "Awaiting decision"))
+
+    def test_waits_while_the_task_runs(self):
         self.unblock("running")
-        notices = len(store.rows("SELECT 1 FROM notices"))
-        first = await self.ask(relay_line("Add a cold-start benchmark"), "Also add cold starts")
-        await self.ask(relay_line("Then update the README"), "And the README")
-        self.assertEqual(first["answer"], "")
-        self.assertEqual([r["status"] for r in self.relays()], ["pending", "pending"])
-        self.assertEqual(self.relays()[0]["receipt"], "Waiting until #1 finishes")
-        self.assertEqual(self.task()["status"], "running")
-        self.assertIsNone(store.claim())
+        learning.send("task:1", "Also add cold starts")
+        self.assertIsNone(store.claim_turn())
         store.transition(1, "review", report=['HQ_RESULT {"status":"done","summary":"p95 12 ms"}'])
-        self.assertEqual(self.task()["status"], "queued")
-        self.assertEqual([r["status"] for r in self.relays()], ["sent", "sent"])
-        self.assertRegex(self.relays()[0]["receipt"], r"delivered after #1 finished \((review|done)\)")
-        prompt = worker.task_prompt(store.claim())
-        self.assertLess(prompt.index("1. Add a cold-start benchmark"), prompt.index("2. Then update the README"))
-        # Resumed straight away: no "Ready for review" notice for the intermediate state.
-        self.assertEqual(len(store.rows("SELECT 1 FROM notices")), notices)
+        turn = store.claim_turn()
+        self.assertEqual(turn["question"], "Also add cold starts")
+        store.execute("UPDATE tasks SET status='queued' WHERE id=1")
+        self.assertIsNone(store.claim())  # the agent is answering the message
 
-    # (4) Interrupt uses the Stop path, then resumes as soon as the task has stopped.
-    async def test_interrupt_stops_then_resumes(self):
-        self.unblock("running")
-        await self.ask("Stopping it now.\n" + relay_line("Switch to the index layout", "interrupt"),
-                       "Stop and switch to the index now")
-        self.assertEqual(self.task()["status"], "stopping")
-        [relay] = self.relays()
-        self.assertEqual(relay["status"], "pending")
-        self.assertIn("Interrupting #1", relay["receipt"])
-        # What run_task records once the worker has cancelled the stopping job.
-        store.transition(1, "blocked", "Worker stopped. Inspect session before retrying.", report=[])
-        self.assertEqual(self.task()["status"], "queued")
-        [relay] = self.relays()
-        self.assertEqual((relay["status"], relay["receipt"]),
-                         ("sent", "Interrupted and resumed #1 with this instruction"))
-        task = store.claim()
-        self.assertEqual(task["session"], "execution-session")
-        self.assertIn("Switch to the index layout", worker.task_prompt(task))
-
-    # (4) A queued task gets the instruction as task-scoped Context before its first run.
-    async def test_queued_task_gets_task_scoped_context(self):
+    async def test_task_that_never_ran_gets_an_instruction(self):
         self.unblock("queued")
         store.execute("UPDATE tasks SET session='' WHERE id=1")
-        await self.ask(relay_line("Use 16 clients"), "Use 16 clients")
-        [relay] = self.relays()
-        self.assertEqual(relay["receipt"], "Sent · added to #1's task Context for its first run")
+        turn = await self.ask("unused", "Use 16 clients")
+        self.assertEqual(turn["answer"], "Added to #1's instructions for its first run.")
+        self.assertFalse((self.root / "args.json").exists())
         self.assertIn("Use 16 clients", [e["body"] for e in memory.active(1)])
         self.assertNotIn("Use 16 clients", [e["body"] for e in memory.active(None)])
-        self.assertEqual(self.task()["status"], "queued")
         self.assertIn("Use 16 clients", worker.task_prompt(store.claim()))
 
-    # (4)(5) Required-paused and deleted tasks are refused, with a receipt.
-    async def test_required_paused_and_deleted_tasks_are_refused(self):
-        before = self.task()
-        await self.ask(relay_line("Do it anyway"), "Do it anyway")
-        [relay] = self.relays()
-        self.assertEqual(relay["status"], "refused")
-        self.assertIn("waiting on Required decision #1", relay["receipt"])
-        self.assertEqual(self.task(), before)
+    async def test_deleted_task_is_not_messaged(self):
         self.unblock("done")
         store.trash(1)
-        before = self.task()
-        await self.ask(relay_line("Do it anyway"), "Do it anyway")
-        self.assertEqual(self.relays()[-1]["receipt"], "Not sent · #1 is deleted")
-        self.assertEqual(self.task(), before)
-        self.assertIsNone(store.claim())
+        turn = await self.ask("unused", "Do it anyway")
+        self.assertEqual(turn["answer"], "#1 is deleted. Nothing was sent.")
+        self.assertFalse((self.root / "args.json").exists())
 
-    async def test_pending_refused_if_task_stops_on_required_decision(self):
-        self.unblock("running")
-        await self.ask(relay_line("Add tests"), "Add tests")
-        store.transition(1, "review", report=[
-            'HQ_DECISION {"kind":"Required","question":"Which DB?","facts":"A or B"}'])
-        self.assertNotIn(self.task()["status"], ("queued", "running"))
-        self.assertEqual(self.relays()[0]["status"], "refused")
-        self.assertIn("Required decision #2", self.relays()[0]["receipt"])
-
-    # (3) Malformed relay lines are stripped and never delivered.
-    async def test_malformed_relay_lines_are_ignored_safely(self):
-        self.unblock("done")
-        before = self.task()
-        for bad in ("LEARN_RELAY {not json", "LEARN_RELAY []", "LEARN_RELAY null",
-                    'LEARN_RELAY {"task":"1","instruction":"x","mode":"wait"}',
-                    'LEARN_RELAY {"task":1,"instruction":"x","mode":"later"}',
-                    'LEARN_RELAY {"task":1,"instruction":"  ","mode":"wait"}',
-                    "LEARN_RELAYX {}", relay_line("Wrong task", task=99)):
-            turn = await self.ask("Answer text\n" + bad)
-            self.assertEqual((turn["status"], turn["answer"]), ("sent", "Answer text"))
-            self.assertEqual(self.relays()[-1]["status"], "refused")
-        self.assertIn("this thread is about #1", self.relays()[-1]["receipt"])
-        self.assertEqual(self.task(), before)
-        self.assertEqual(len(self.relays()), 8)
-        # Only one relay per reply is delivered.
-        turn = await self.ask(relay_line("First") + "\n" + relay_line("Second"))
-        self.assertEqual([r["receipt"].split(" · ")[0] for r in self.relays()[-2:]], ["Sent", "Not sent"])
-        self.assertIn("only one relay per reply", self.relays()[-1]["receipt"])
-
-    async def test_unlinked_decision_can_only_be_answered(self):
+    async def test_unlinked_decision_uses_a_small_read_only_answerer(self):
         # Unlinked items run Learn in the current directory; keep its files in the temp dir.
         self.enterContext(contextlib.chdir(self.root))
         store.request_decision("Standalone?", "A or B", None)
-        turn = await self.ask("Here is the answer.\n" + relay_line("Do X"), topic="decision:2")
+        turn = await self.ask("Here is the answer.", topic="decision:2")
         self.assertEqual(turn["answer"], "Here is the answer.")
-        self.assertIn("no linked work", self.relays()[-1]["receipt"])
-        self.assertIn("never emit LEARN_RELAY", learning.context(
-            {"id": 99, "topic": "decision:2", "question": "q"}))
-
-    async def test_cancel_pending_instruction(self):
-        self.unblock("running")
-        await self.ask(relay_line("Add tests"), "Add tests")
-        self.assertEqual(learning.cancel(1), 1)
-        self.assertEqual(self.relays()[0]["receipt"], "Not sent · cancelled by you")
-        store.transition(1, "review", report=['HQ_RESULT {"status":"done","summary":"ok"}'])
-        self.assertIn(self.task()["status"], ("review", "done"))
-        with self.assertRaisesRegex(ValueError, "No pending"):
-            learning.cancel(1)
+        args = self.args()
+        self.assertEqual(args[args.index("--agent") + 1], "plan")
+        self.assertNotIn("--session", args)
+        config = json.loads((self.root / "policy.json").read_text())
+        self.assertEqual(config["policies"][0], {"action": "tool.use", "effect": "deny", "resource": "*"})
+        self.assertIn("Standalone?", args[-1])
+        self.fake("Second answer")
+        learning.send("decision:2", "And then?")
+        followup = store.claim_turn()
+        self.assertEqual(followup["session"], "")
+        decision, _ = learning.subject(store.rows, followup["topic"])
+        self.assertIn("Here is the answer.", learning.item_prompt(followup, decision))
 
     async def test_learn_replies_are_shown_as_returned_without_side_effects(self):
         for reply in (
             "I **recommend** the cache.",
             "The index is the clear winner.",
             'HQ_TASK {"title":"Run it","criteria":"Ship"}',
-            'HQ_DECISION {"kind":"Made","question":"Which?","reason":"Fast","answer":"A"}',
             'HQ_CONTEXT {"category":"Instruction","body":"Always use cache","quote":"cache"}',
         ):
             latest = await self.ask(reply, "Use cache?", topic="decision:1")
@@ -279,9 +172,9 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         latest = await self.ask(reply, "Which index?", topic="decision:1")
         self.assertEqual((latest["status"], latest["answer"]), ("sent", reply))
 
-    async def test_thread_ui_receipts_and_pending_in_work_details_at_sizes(self):
+    async def test_thread_ui_waiting_message_and_work_details_at_sizes(self):
         self.unblock("running")
-        await self.ask("Queued for later.\n" + relay_line("Add a cold-start benchmark"), "Also cold starts")
+        learning.send("task:1", "Also cold starts")
         for size in ((64, 20), (80, 24), (140, 45)):
             app = HQ()
             async with app.run_test(size=size) as pilot:
@@ -291,9 +184,8 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
                 await pilot.pause()
                 text = visible(app)
                 self.assertIn("> Also cold starts", text, size)
-                self.assertIn("Waiting until #1 finishes", text, size)
-                self.assertIn("relays instructions to #1", str(app.query_one("#thread-title").renderable))
-                self.assertNotIn("LEARN_RELAY", text)
+                self.assertIn("sent when the task is not running", text, size)
+                self.assertIn("talks to #1's agent", str(app.query_one("#thread-title").renderable))
                 for old in ("brief", "explain", "deep", "my take"):
                     self.assertNotIn(old, text)
                 strips = app.screen._compositor.render_strips()
@@ -301,15 +193,8 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
                 await pilot.press("w")
                 self.assertIsInstance(app.screen, Detail)
                 await pilot.pause()
-                self.assertIn("Pending from Learn", visible(app), size)
-                self.assertTrue(app.screen.query_one("#cancel-relay").display)
                 strips = app.screen._compositor.render_strips()
                 self.assertTrue(all(s.cell_length <= size[0] for s in strips), size)
-                if size == (140, 45):
-                    await pilot.press("c")
-                    await pilot.pause()
-                    self.assertEqual(self.relays()[0]["status"], "cancelled")
-                    self.assertFalse(app.screen.query_one("#cancel-relay").display)
 
     async def test_ask_from_thread_and_decide_explicitly(self):
         app = HQ()
@@ -328,7 +213,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             self.fake("Compare both at the same load.")
             turn = store.claim_turn()
             self.assertEqual(turn["question"], "Compare them")
-            self.assertIn("I know SQL", learning.context(turn))
+            self.assertIn("I know SQL", learning.agent_prompt(turn, self.task()))
             await chat.run_turn(turn, 5)
             app.refresh_chat()
             await pilot.pause()
@@ -360,7 +245,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
                 await pilot.press("2", "enter")
                 self.assertIn("Cold starts", visible(app))
                 self.assertEqual(app.topic, "task:1")
-                for label in ("w work", "HQ", "relays", "tell #1's agent"):
+                for label in ("w work", "HQ", "talks to", "tell #1's agent"):
                     self.assertIn(label, visible(app))
                 # Drafts belong to their thread.
                 await pilot.press("i", "a", "ctrl+j", "b", "escape", "escape")
@@ -420,7 +305,8 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         chat.send(1, str(self.root), "Compare replication costs.")
         with patch("hq.chat.invoke", reply):
             await chat.run_turn(store.claim_turn(), 5)
-        self.assertNotIn("pick one replica", store.rows("SELECT answer FROM turns")[0]["answer"])
+        # Chat replies are shown as returned; open-question facts stay evidence only.
+        self.assertIn("pick one replica", store.rows("SELECT answer FROM turns")[0]["answer"])
         self.assertIn("$20", store.rows("SELECT facts FROM decisions WHERE id=2")[0]["facts"])
         with store.connect() as db:
             db.execute("INSERT INTO findings(task_id,message) VALUES(1,'Memory cost doubled')")

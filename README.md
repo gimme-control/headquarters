@@ -78,6 +78,38 @@ look for **↳ #number** as the actual receipt. Execution uses the current direc
 selected task model and a separate session. Chat receives recent task results and
 objectives on the next turn. Task runs cannot recursively enqueue work through chat.
 
+## Background coordination
+
+Try “Compare the two latency measurements independently. Check whether the
+samples support our launch criterion and flag any assumptions.” Completed,
+blocked and review outcomes wake HQ even with the UI closed. Chat labels the
+reply **Worker update**. A two-second delay groups nearby results for the same
+request. Each request has its own review session. Workers cannot delegate.
+
+- Ordinary chat can assign edits directly. Automatic follow-ups default to
+  read-only checks and questions. To authorize follow-up edits, start a new main
+  chat message with `/run <goal>`. Follow-up edits use a separate Git
+  checkout and do not inherit the worker's automatic approval flag.
+- HQ can request an independent reviewer with `verify: true` on an assignment.
+  Downstream assignments wait for the reviewer too. A review is a model check,
+  not a guarantee. Ask for concrete test output. For stronger isolation configure
+  permissions on the underlying CLIs. Worktrees are not security sandboxes.
+- To run independent writers concurrently, ask for isolated worktrees. Start
+  from a clean committed project. Inspect the path in Operations, check the
+  diff, commit the desired changes there and integrate the branch `hq/task-ID`
+  into your checkout before accepting the task. HQ doesn't commit, merge or
+  remove these checkouts. Non-isolated work still uses one writer per repo.
+- Reports include evidence, checks and limits when supplied. In Inbox open a
+  finding to read the memo or press **w** in Learn to inspect the original work.
+- Each request allows five automatic reviews and three extra assignments.
+  `HQ_FOLLOWUP_TOKENS` defaults to 150000 reported tokens for these extra
+  calls. This is a soft limit checked between batches. Already queued work,
+  initial assignments and missing usage reports can exceed it. Set
+  `HQ_COORDINATE=0` on the worker to suppress new reassessments.
+  A newer main-chat message prevents expansion of earlier requests. Clearing
+  chat retires unclaimed reports. Neither action cancels existing tasks.
+  Stop those individually in Operations. Retry a failed latest review with `/retry`.
+
 ## OpenCode or Claude Code
 
 Tasks run through OpenCode by default. To run one through the Claude Code CLI
@@ -89,7 +121,8 @@ refactor”. Setting HQ's chat model to one also runs chat through Claude Code (
 
 Claude Code runs headless: `claude -p --output-format stream-json --permission-prompts none`.
 Its permission mode is `acceptEdits` (or `auto` with `--auto`). Read-only work and chat use
-`plan`, and Learn is limited to Read, Glob and Grep. Override the modes with `HQ_CLAUDE_MODE` and
+`plan`. Automatic reviews and read-only Learn discussions use Read, Glob and Grep.
+Linked Learn messages to an unpaused editing worker can edit. Override the modes with `HQ_CLAUDE_MODE` and
 `HQ_CLAUDE_AUTO_MODE`. Your `~/.claude` and project settings, including `permissions.allow`,
 apply. Automatic routing only picks OpenCode models; Claude Code runs only when you name it.
 
@@ -120,6 +153,7 @@ Type `/` in the prompt to see the commands; **Tab** completes one.
 
 | Command | What it does |
 | --- | --- |
+| `/run <goal>` | Allow bounded, isolated follow-up edits for this request. |
 | `/clear` | Start fresh: hides the thread and HQ starts a new session. Nothing is deleted. In a Learn thread it resets that discussion. |
 | `/stop` (or **Ctrl+X**) | Stop the reply in progress. |
 | `/retry` | Resend your last message if it failed. |
@@ -200,36 +234,12 @@ that item (a task, or a finding or decision linked to one): its evidence at the 
 the conversation below, and the same prompt box. **Esc** (or click **× HQ**) returns to
 the main HQ chat; each thread keeps its own draft.
 
-Learn is answered by a separate model (the HQ chat model), not the agent doing the
-work. It runs read-only (plan mode; OpenCode tools limited to read, glob and grep,
-Claude Code to Read, Glob and Grep) and cannot run commands or change files. Each turn it
-sees the task's criteria, result note, a log excerpt, the latest session events, open
-questions, findings and a bounded history of the thread (the last ten turns with their
-receipts). A thread resumes its own Learn session for up to five turns, then starts a
-fresh one with that bounded history.
-
-- **Questions** are answered directly. The working agent is untouched.
-- **Instructions** ("also cover the error path", "stop and switch to the index now")
-  are relayed. The Learn model adds one hidden line,
-  `LEARN_RELAY {"task":12,"instruction":"...","mode":"wait"|"interrupt"}`, choosing
-  `wait` for additions and `interrupt` for stop, now or redirect wording. HQ strips the
-  line from the reply and delivers the instruction:
-
-  | Task state | Delivery | Receipt in the thread |
-  | --- | --- | --- |
-  | review, done, blocked | Re-queued now with the instruction, resuming the same session (the `HQ_RETRY` path) | Sent · #id resumed |
-  | running, `wait` | Held; delivered when the task leaves running (review, done or blocked). Several are delivered together, in order | Waiting until #id finishes → Sent · delivered after #id finished |
-  | running, `interrupt` | The task is stopped (same as Stop), then resumed with the instruction once it has stopped | Interrupting #id → Interrupted and resumed #id |
-  | queued | Saved as task-scoped Context, so the first run sees it | Sent · added to #id's task Context |
-  | waiting on a Required decision, or deleted | Not delivered | Not sent · reason |
-
-  Findings and decisions with no linked task can only be answered. Malformed relay
-  lines, a relay naming another task and any second relay in one reply are not
-  delivered and show a "Not sent" receipt. If a task stops on a Required decision while
-  instructions are held, they are not sent; answer the decision and ask again.
-- Held instructions appear in work details as **Pending from Learn**; press **c** (or
-  **Cancel relay**) to cancel them. Note that a held instruction also resumes a task
-  you stop yourself, because stopping leaves it blocked.
+For work that already has a session, Learn talks directly to that worker. A message
+waits for a running task to finish. Instructions can modify the checkout and the
+worker can update its result. For work that hasn't started, messages become
+instructions for the first run. A required question instead opens a separate,
+read-only discussion. Only Decide can release the hold. Standalone decisions
+also use a read-only conversation.
 
 Press **w** to inspect the linked work and its log, **d** to answer the open decision
 (only the decision form records a choice), and **K** to add learning background
@@ -463,6 +473,13 @@ Code map: `store.py` persistence; `memory.py` context and decisions; `worker.py`
 
 Tests use a fake OpenCode executable and isolated data directories, so they do not
 spend model credits.
+
+Run the paired audit benchmark with `python -m hq.benchmark`. The default
+uses scripted responses and a temporary database. For a paid comparison on
+the same three synthetic documents, add `--live provider/model`. Review the
+answers for unsupported conclusions, missing evidence, and whether the launch
+criterion is actually met. Keyword presence alone is not a quality score.
+Simulated timings and empty usage counters do not predict live performance.
 
 ## License
 

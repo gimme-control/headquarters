@@ -1,4 +1,4 @@
-"""Renders a Learn thread inside the Chat tab: the item card, the chat and relay receipts."""
+"""Renders a Learn thread inside the Chat tab: the item card and the conversation."""
 
 from rich.console import Group
 from rich.markdown import Markdown
@@ -37,7 +37,9 @@ def scope(task):
     """What Learn can do with a message in this thread."""
     if not task:
         return "answers only · no linked work"
-    return f"answers · relays instructions to #{task['id']}"
+    if task.get("note") == "Awaiting decision":
+        return "read-only · use Decide to resume"
+    return f"talks to #{task['id']}'s agent"
 
 
 def card(decision, task, findings):
@@ -66,6 +68,8 @@ def card(decision, task, findings):
             content.append(Text(
                 f"Finding #{finding['id']} · {memory.neutral(finding['message'])}", "#b9d5cd"
             ))
+            if "memo" in finding.keys() and finding["memo"]:
+                content.extend([Text(finding["memo"]), Text("")])
     return content
 
 
@@ -84,8 +88,8 @@ def reply(turn):
         return Group(*parts)
     if turn["status"] == "failed":
         return Text(turn["answer"], "#ff8585")
-    return Text({"queued": "Queued…", "stopping": "Stopping…"}.get(
-        turn["status"], "Reading the evidence…   Ctrl+X or /stop to stop"), "dim")
+    return Text({"queued": "Queued · sent when the task is not running…", "stopping": "Stopping…"}.get(
+        turn["status"], "Working…   Ctrl+X or /stop to stop"), "dim")
 
 
 def meta(turn):

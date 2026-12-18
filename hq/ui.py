@@ -160,7 +160,11 @@ def conversation(turns, agent, waiting=None):
     """Renderables for the chat transcript, oldest turn first."""
     content = []
     for turn in reversed(turns):
-        content += [user_block(turn["question"]), Text(""), hq_block(turn, waiting), Text("")]
+        if turn["question"]:
+            content += [user_block(turn["question"]), Text("")]
+        else:
+            content.append(Text("HQ  ·  Worker update", "dim"))
+        content += [hq_block(turn, waiting), Text("")]
     return content
 
 
@@ -218,7 +222,7 @@ SHORTCUTS = [
         ("/usage", "Tokens and cost · t/w/m/a period · p this project / all"),
     ]),
     ("Learn thread", [
-        ("i", "Ask, or tell the agent what to do (relayed)"),
+        ("i", "Message the task's own agent (waits while it runs)"),
         ("d / w / K", "Decide, inspect work, learning background"),
         ("Esc", "Back to the HQ chat"),
     ]),
@@ -227,7 +231,7 @@ SHORTCUTS = [
         ("a", "HQ settings"),
         ("Operations", "p inbox · s stop · Delete trash · z trash · r restore · v history"),
         ("Inbox", "d decide · x dismiss / restore · v dismissed"),
-        ("Work details", "f pane · l watch session · y copy · s stop · r retry · d decide · c cancel relay"),
+        ("Work details", "f pane · l watch session · y copy · s stop · r retry · d decide"),
         ("Watch session", "Read only · j/k scroll · G follow · x expand results · q back"),
         ("Forms", "Ctrl-J / Ctrl-K next / previous field · Ctrl-S save"),
     ]),
@@ -451,6 +455,7 @@ class ModelPicker(ModalScreen):
 
 
 COMMANDS = {
+    "/run": "Follow up with isolated edits · /run <goal>",
     "/clear": "Start fresh: hide this thread and begin a new session",
     "/stop": "Stop the reply in progress",
     "/retry": "Resend your last failed message",
@@ -907,8 +912,7 @@ class Detail(ModalScreen):
             summary = str(self.query_one("#summary", Static).renderable)
             self.app.copy_text(summary if overview.has_focus else self.output or "")
             return
-        action = {"s": "stop", "r": "retry", "d": "decide", "e": "learn",
-                  "c": "cancel-relay"}.get(event.key)
+        action = {"s": "stop", "r": "retry", "d": "decide", "e": "learn"}.get(event.key)
         if action:
             button = self.query_one("#" + action, Button)
             if button.display:
@@ -938,7 +942,6 @@ class Detail(ModalScreen):
                     ("accept", "Accept"),
                     ("stop", "Stop s"),
                     ("retry", "Retry r"),
-                    ("cancel-relay", "Cancel relay c"),
                     ("decide", "Decide d"),
                     ("watch", "Watch l"),
                     ("open", "Session"),
@@ -958,6 +961,8 @@ class Detail(ModalScreen):
                JOIN agents a ON a.id=t.agent_id WHERE t.id=?""",
             (self.tid,),
         )[0]
+        if t["worktree"]:
+            t = dict(t, directory=t["worktree"])
         self.record = t
         state = t["status"]
         decisions = self.app.rows(
@@ -977,12 +982,6 @@ class Detail(ModalScreen):
             summary.append(f"Result · {memory.neutral_lines(t['note'])}\n", "bright_yellow")
         elif t["activity"]:
             summary.append(f"Activity · {memory.neutral_lines(t['activity'])}\n", "green")
-        self.relays = self.app.rows(
-            "SELECT * FROM relays WHERE task_id=? AND status='pending' ORDER BY id", (self.tid,)
-        )
-        for item in self.relays:
-            summary.append(f"Pending from Learn #{item['id']} · {item['mode']} · "
-                           f"{' '.join(item['instruction'].split())[:300]}  (c cancels)\n", "yellow")
         summary.append(memory.neutral(t["title"], "Work") + "\n", "bold default")
         parents = self.app.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
                                 WHERE d.task_id=? ORDER BY p.id""", (self.tid,))
@@ -993,6 +992,8 @@ class Detail(ModalScreen):
         if t["launch_model"] is not None:
             summary.append(f"Attempt {t['attempt']} · CLI: {t['launch_model'] or 'default'}"
                            f" · Reported: {t['reported_model'] or 'unknown'}\n")
+        if t["worktree"]:
+            summary.append(f"Isolated branch  hq/task-{t['verify_task'] or self.tid}\n", ACCENT)
         if spent := usage.brief(t["tokens"], t["cost"]):
             summary.append(f"Usage: {spent} (all attempts)\n")
         summary.append(f"{t['directory']} · {t['updated']} UTC\n", "dim")
@@ -1012,6 +1013,8 @@ class Detail(ModalScreen):
             summary.append(label, COLORS.get(row["kind"], "default"))
         for item in self.app.rows("SELECT * FROM findings WHERE task_id=? ORDER BY id DESC", (self.tid,)):
             summary.append(f"\nFinding #{item['id']} · {memory.neutral(item['message'])}", "cyan")
+            if item.get("memo"):
+                summary.append("\n" + item["memo"])
         self.query_one("#summary", Static).update(summary)
         self.query_one("#summary").tooltip = str(path)
         area = self.query_one("#log", VerticalScroll)
@@ -1029,7 +1032,6 @@ class Detail(ModalScreen):
         self.query_one("#stop").display = state in ("queued", "running")
         self.query_one("#retry").display = not paused and state in ("review", "blocked", "done")
         self.query_one("#decide").display = bool(self.pending)
-        self.query_one("#cancel-relay").display = bool(self.relays)
         self.query_one("#watch").display = t["launch_model"] is not None or state in (
             "running", "stopping")
         self.query_one("#open").display = bool(t["session"]) and state not in (
@@ -1056,11 +1058,6 @@ class Detail(ModalScreen):
                 return
             if action == "decide":
                 self.dismiss(-self.pending["id"])
-                return
-            if action == "cancel-relay":
-                count = await self.app.write("cancel_relay", task=self.tid)
-                self.reload_task()
-                self.notify(f"Cancelled {count} pending instruction(s) for #{self.tid}", timeout=3)
                 return
             if action == "retry":
                 self.dismiss(self.tid)
@@ -1649,16 +1646,22 @@ class HQ(App):
             Text(self.feedback, ACCENT) if self.feedback else
             "" if room < 5 else folder if len(folder) <= room else "…" + folder[1 - room :]
         )
-        headers = [("Priority", 0.13), ("Task", 0.23), ("Agent / model", 0.28),
-                   ("State", 0.15), ("Activity / result", 0.21)]
+        order = {"running": 0, "stopping": 1, "blocked": 2, "review": 3, "queued": 4, "done": 6}
+        tasks = sorted(tasks, key=lambda t: (
+            5 if t["status"] == "queued" and t["waiting"] else order.get(t["status"], 6),
+            t["priority"], -t["id"] if t["status"] == "done" else t["id"]))
+        headers = [("State", .16), ("Work", .34), ("Progress / result", .32), ("Model", .18)]
         rows = [
-            (t["id"], PRIORITY[t["priority"]], memory.neutral(t["title"], f"Work #{t['id']}"),
-             f"{t['assigned'] or ('#'+str(t['id']) if t['complexity'] else t['name'])} · {work_model(t)}",
-             f"wait #{t['waiting']}" if t['waiting'] and t['status'] == 'queued' else t['status'],
-             memory.neutral_lines(t["activity"] if t["status"] in ("running", "stopping") else t["note"]))
+            (t["id"], "waiting" if t["waiting"] and t["status"] == "queued" else t["status"],
+             f"#{t['id']} " + ("! " if t["priority"] == 1 else "") + memory.neutral(t["title"], "Work"),
+             "Needs #" + t["waiting"].replace(",", ", #") if t["waiting"] and t["status"] == "queued"
+             else memory.neutral_lines(t["activity"] if t["status"] in ("running", "stopping") else t["note"]),
+             work_model(t))
             for t in tasks
         ]
-        columns = [("State", .16), ("Question / work", .47), ("Evidence / status", .37)]
+        rank = {"Required": 0, "blocked": 1, "review": 2, "Proposed": 3, "Finding": 4}
+        active.sort(key=lambda row: rank.get(row[1], 5))
+        columns = [("Type", .16), ("Decision / finding", .49), ("Evidence / next step", .35)]
         self.fill("briefing", columns, active, "")
         shown = dismissed if self.dismissed else active
         self.fill("decisions", columns, shown, "No dismissed items." if self.dismissed else
@@ -1916,7 +1919,7 @@ class HQ(App):
 
     @on(DataTable.RowHighlighted, "#task-table")
     def task_controls(self):
-        if self.screen is not self.board:
+        if not self.screen_stack or self.screen is not self.board:
             return
         state = self.task_states.get(self.selected_key("tasks")) if not self.history and not self.trash else None
         self.query_one("#stop-tasks").display = state in ("running", "queued")
@@ -1995,7 +1998,10 @@ class HQ(App):
         self.screen.set_focus(None)
 
     async def run_command(self, command):
-        if command == "/model":
+        if command == "/run":
+            self.query_one("#prompt", Prompt).load_text("/run ")
+            self.status_message("Add a goal. Allows up to three follow-ups including isolated edits.")
+        elif command == "/model":
             self.action_model()
         elif command == "/task":
             self.action_new_task()

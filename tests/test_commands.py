@@ -81,7 +81,8 @@ class Commands(unittest.IsolatedAsyncioTestCase):
         chat.clear("decision:1", 1, str(self.root))
         learning.send("decision:1", "Second question")
         turn = store.claim_turn()
-        self.assertNotIn("First answer", learning.context(turn))
+        decision, _ = learning.subject(store.rows, turn["topic"])
+        self.assertNotIn("First answer", learning.item_prompt(turn, decision))
 
     async def test_slash_commands_history_and_metadata(self):
         chat.send(1, str(self.root), "Earlier message")

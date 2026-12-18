@@ -1,6 +1,7 @@
 import io
 import os
 import tempfile
+from datetime import datetime, timezone
 import unicodedata
 import unittest
 from pathlib import Path
@@ -27,7 +28,7 @@ def turn(**kw):
 
 
 def render(turns, width=80):
-    console = Console(width=width, record=True, force_terminal=True, color_system="truecolor", file=io.StringIO())
+    console = Console(width=width, height=25, legacy_windows=False, record=True, force_terminal=True, color_system="truecolor", file=io.StringIO())
     for item in conversation(turns, "HQ"):
         console.print(item)
     return console.export_text(clear=False), console.export_text(styles=True)
@@ -117,7 +118,8 @@ class ChatStyle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(receipts), 2)
         self.assertNotIn("↳", body)
         _, styled = render([turn()])
-        for marker in ("↳ #3", "Rejected context", "m · 10:00"):
+        local_time = datetime(2026, 1, 1, 10, tzinfo=timezone.utc).astimezone().strftime("%H:%M")
+        for marker in ("↳ #3", "Rejected context", f"m · {local_time}"):
             line = next(l for l in styled.splitlines() if marker in l)
             self.assertIn("\x1b[2m", line, marker)  # SGR 2 = dim
 

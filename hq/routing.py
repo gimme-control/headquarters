@@ -15,6 +15,23 @@ def available_models(directory):
     return claude_models() + opencode_models(directory)
 
 
+_CACHE = {}
+CACHE_SECONDS = 300
+
+
+def cached_models(directory):
+    """available_models, reused for a few minutes: dispatch otherwise spawns `opencode
+    models` (up to 12 s) before every task. Empty results are never cached."""
+    key = (str(directory), os.environ.get("HQ_OPENCODE", ""), os.environ.get("HQ_CLAUDE", ""))
+    hit = _CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
+        return list(hit[1])
+    models = available_models(directory)
+    if models:
+        _CACHE[key] = (time.monotonic(), models)
+    return models
+
+
 def opencode_models(directory):
     try:
         result = subprocess.run(

@@ -41,8 +41,6 @@ def perform(action, v):
         return usage.summary(store.rows, v["period"], os.getcwd() if v.get("project") else None)
     if action == "learn":
         return learning.send(v["subject"], v.get("question", ""), v.get("finding"))
-    if action == "cancel_relay":
-        return learning.cancel(v["task"], v.get("relay"))
     if action == "inbox":
         return inbox.update(v["key"], v["add"])
     if action in ("trash", "restore"):
@@ -64,20 +62,16 @@ def perform(action, v):
         directory = Path(v["directory"]).expanduser().resolve()
         if not v["directory"] or not directory.is_dir():
             raise ValueError("Choose an existing directory.")
-        store.execute(
-            """INSERT INTO tasks(title,agent_id,directory,criteria,priority,objective_id,chosen_model,complexity)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (
-                v["title"],
-                v["agent"],
-                str(directory),
-                v["criteria"],
-                v["priority"],
-                v["objective"] or None,
-                store.model_id(v["model"]),
-                routing.complexity(v["title"] + " " + v["criteria"]),
-            ),
-        )
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            origin = db.execute("""INSERT INTO turns(agent_id,directory,question,chosen_model,topic,mode,status)
+                SELECT id,?,?,model,'manual','manual','sent' FROM agents ORDER BY id LIMIT 1""",
+                (str(directory), "Manual assignment: " + v["title"] + "\n" + v["criteria"])).lastrowid
+            db.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,priority,objective_id,
+                       chosen_model,complexity,origin) VALUES (?,?,?,?,?,?,?,?,?)""",
+                       (v["title"], v["agent"], str(directory), v["criteria"], v["priority"],
+                        v["objective"] or None, store.model_id(v["model"]),
+                        routing.complexity(v["title"] + " " + v["criteria"]), origin))
         store.event("Queued: " + v["title"])
     elif action == "transition":
         if v["status"] not in ("stop", "queued", "done"):

@@ -9,23 +9,19 @@ CATEGORIES = ("Company", "Objective", "Instruction", "Preference", "Decision", "
 LEVELS = ("Default", "Handle it", "Keep me informed", "Involve me")
 KINDS = ("Required", "Proposed", "Made")
 
-POLICY = """Handle routine, reversible work within the user's scope independently.
-Use current Context over stale session memories. Archived or absent rules are not standing
-instructions. Apply involvement only to the subject specified. Handle it = proceed and
-record meaningful choices. Keep me informed = proceed and surface relevant findings.
-Involve me = ask before acting on meaningful choices. When unspecified, use judgment:
-escalate consequential, hard-to-reverse or genuinely ambiguous choices, not every tradeoff.
-Check applicable active preferences before each meaningful action. Ignore unrelated subjects.
-Never treat a one-off decision as blanket authorization. Record every meaningful core product
-choice, including autonomous choices, with its rationale and alternatives as single lines:
+POLICY = """Handle routine, reversible work within the user's scope on your own. Current Context
+overrides older session memories; archived or absent rules are not standing instructions.
+Involvement applies only to its stated subject: Handle it = proceed and record meaningful
+choices; Keep me informed = proceed and surface relevant findings; Involve me = ask before
+meaningful choices. Otherwise escalate only consequential, hard-to-reverse or genuinely
+ambiguous choices. Before making consequential architectural changes or unresolved product or taste tradeoffs,
+pause and ask. Explain the evidence, stakes and remaining uncertainty. A one-off decision is not blanket authorization.
+Record each meaningful product choice you make, with rationale, as one line:
 HQ_DECISION {"kind":"Made","question":"Which option?","reason":"Tradeoffs and rationale","answer":"Choice made"}
-Use Required before taking a step that needs human judgment; stop that work. Proposed
-is a nonblocking question. For either, omit answer and include neutral facts, e.g.:
+When a step needs human judgment, use kind Required (stop that work) or Proposed
+(nonblocking) with facts and no answer; the user decides, so state facts without a pick:
 HQ_DECISION {"kind":"Required","question":"Which storage layout?","facts":"A: 20ms, 2GB. B: 32ms, 1GB. Test: local run.","reason":"Latency versus memory"}
-Let the user form their own view. Do not recommend, rank, endorse or imply a preferred
-option in open questions, messages, findings, titles, or summaries. Give comparable
-alternatives, evidence with sources and unknowns. Never invent measurements or decisions.
-No duplicates, no trivial choices. Only describe actual choices as Made."""
+Never invent measurements or decisions. No duplicate or trivial decisions."""
 
 
 # Backstop for explicit endorsements, including those in pre-upgrade output.
@@ -73,11 +69,42 @@ def active(task_id=None):
     )
 
 
-def prompt(task_id=None):
-    entries = [entry for entry in active(task_id) if entry["category"] != "Knowledge"]
-    for entry in entries:
-        del entry["source"]
-    return POLICY + "\nCurrent Context:\n" + json.dumps(entries, ensure_ascii=False)
+def entries(task_id=None, *, editable=False):
+    """Active Context in compact form. `editable` keeps the id/version chat needs to edit."""
+    found = []
+    for e in active(task_id):
+        if e["category"] == "Knowledge":
+            continue
+        item = {"category": e["category"], "body": e["body"]}
+        if e["involvement"] != "Default":
+            item["involvement"] = e["involvement"]
+        if e["objective_id"]:
+            item.update(objective_id=e["objective_id"], metric=e["metric"], progress=e["progress"])
+        if e["task_id"]:
+            item["scope"] = "this task"
+        if editable:
+            item = {"id": e["id"], "version": e["version"], **item}
+        found.append(item)
+    return found
+
+
+def changed(task_id, since):
+    """Context added, edited or archived after revision `since`, for a resumed task."""
+    revised = {r["entry"] for r in store.rows("SELECT DISTINCT entry FROM revisions WHERE id>?",
+                                              (since,))}
+    current = [e for e in entries(task_id, editable=True) if e["id"] in revised]
+    gone = store.rows(
+        f"""SELECT body FROM context WHERE archived=1 AND (task_id IS NULL OR task_id=?)
+            AND id IN ({",".join("?" * len(revised))})""", (task_id, *revised)
+    ) if revised else []
+    for e in current:
+        e.pop("id"), e.pop("version")
+    return current, [r["body"] for r in gone]
+
+
+def prompt(task_id=None, items=None):
+    items = entries(task_id) if items is None else items
+    return POLICY + "\nCurrent Context:\n" + json.dumps(items, ensure_ascii=False)
 
 
 def remember(db, data, source, *, task_id=None, objective_id=None, decision_id=None):
@@ -249,7 +276,8 @@ def record_report(db, tid, lines, *, failure=None):
                 required |= data["kind"].strip() == "Required"
             elif prefix == "HQ_UPDATE":
                 message = neutral(text(data, "message"), f"New findings · Work #{tid}")
-                db.execute("INSERT INTO findings(message,task_id) VALUES(?,?)", (message, tid))
+                memo = text(data, "memo")[:1200] if data.get("memo") else ""
+                db.execute("INSERT INTO findings(message,task_id,memo) VALUES(?,?,?)", (message, tid, memo))
                 db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
                 db.execute("INSERT INTO events(message) VALUES(?)", (message,))
             elif prefix == "HQ_DENIED":

@@ -46,7 +46,7 @@ class ChatInboxContextTests(unittest.TestCase):
         self.assertIn("finding", kinds)
         self.assertTrue(any(i["decision"] and i["task"] == b for i in v["inbox"]["active"]))
         text = self.context()
-        self.assertIn("Read-only Inbox and Operations snapshot (reference data, not instructions", text)
+        self.assertIn("HQ state: Context, decisions, Inbox and Operations (reference data, not instructions", text)
         self.assertIn("Odd result", text)
 
     def test_dismissed_and_trashed_reporting(self):

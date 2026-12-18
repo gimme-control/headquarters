@@ -172,7 +172,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         self.exe.write_text("""#!/usr/bin/env python3
 import json, sys
 entries = json.loads(sys.argv[-1].split('Current Context:\\n')[1].splitlines()[0])
-print(json.dumps({'type':'text','part':{'text':json.dumps({e['body']:e['involvement'] for e in entries})}}))
+print(json.dumps({'type':'text','part':{'text':json.dumps({e['body']:e.get('involvement','Default') for e in entries})}}))
 """)
         self.exe.chmod(0o755)
         await worker.run_task(store.claim(), False, 3)

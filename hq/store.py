@@ -86,6 +86,11 @@ def initialize(db):
         mode TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '',
         created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     CREATE INDEX IF NOT EXISTS relay_task ON relays(task_id,status);
+    CREATE TABLE IF NOT EXISTS handoffs (
+        id INTEGER PRIMARY KEY, root INTEGER NOT NULL REFERENCES turns(id),
+        task INTEGER NOT NULL REFERENCES tasks(id), payload TEXT NOT NULL,
+        created INTEGER DEFAULT (unixepoch()), turn INTEGER REFERENCES turns(id));
+    CREATE INDEX IF NOT EXISTS pending_handoffs ON handoffs(turn,root);
     CREATE TABLE IF NOT EXISTS usage (
         id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         source TEXT NOT NULL, ref INTEGER NOT NULL, directory TEXT NOT NULL,
@@ -97,6 +102,10 @@ def initialize(db):
     db.execute("BEGIN IMMEDIATE")
     columns = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
     for name, definition in {
+        "origin": "INTEGER REFERENCES turns(id)",
+        "spawned": "INTEGER NOT NULL DEFAULT 0",
+        "verify_task": "INTEGER REFERENCES tasks(id)",
+        "worktree": "TEXT NOT NULL DEFAULT ''",
         "deleted": "INTEGER NOT NULL DEFAULT 0",
         "complexity": "TEXT NOT NULL DEFAULT ''",
         "read_only": "INTEGER NOT NULL DEFAULT 0",
@@ -106,6 +115,8 @@ def initialize(db):
         "reported_model": "TEXT NOT NULL DEFAULT ''",
         "activity": "TEXT NOT NULL DEFAULT ''",
         "attempt": "INTEGER NOT NULL DEFAULT 0",
+        # Latest Context revision a run has seen; a resumed session gets only newer entries.
+        "context_rev": "INTEGER NOT NULL DEFAULT 0",
     }.items():
         if name not in columns:
             db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
@@ -145,6 +156,30 @@ def initialize(db):
     for name in ("replied", "reported_model"):
         if name not in turn_columns:
             db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    if not any(r["name"] == "memo" for r in db.execute("PRAGMA table_info(findings)")):
+        db.execute("ALTER TABLE findings ADD COLUMN memo TEXT NOT NULL DEFAULT ''")
+    if "recovered" not in turn_columns:
+        db.execute("ALTER TABLE turns ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0")
+    if "origin" not in turn_columns:
+        db.execute("ALTER TABLE turns ADD COLUMN origin INTEGER REFERENCES turns(id)")
+    if "task_id" not in turn_columns:
+        # Learn messages on linked work go to that task's own agent session.
+        db.execute("ALTER TABLE turns ADD COLUMN task_id INTEGER")
+        db.execute("""UPDATE turns SET task_id=CAST(substr(topic,6) AS INTEGER)
+                      WHERE topic LIKE 'task:%'""")
+        db.execute("""UPDATE turns SET task_id=(SELECT task_id FROM decisions
+                      WHERE id=CAST(substr(turns.topic,10) AS INTEGER)) WHERE topic LIKE 'decision:%'""")
+        db.execute("""UPDATE relays SET status='cancelled',updated=datetime('now'),
+                      receipt='Not sent · Learn now messages the agent directly; send it again'
+                      WHERE status='pending'""")
+    # What chat last sent into each session, so later turns send only changes.
+    db.execute("""CREATE TABLE IF NOT EXISTS chat_state (
+        turn_id INTEGER PRIMARY KEY REFERENCES turns(id), state TEXT NOT NULL,
+        full INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX IF NOT EXISTS turn_session ON turns(session)")
+    db.execute("CREATE INDEX IF NOT EXISTS turn_origin ON turns(origin)")
+    db.execute("CREATE INDEX IF NOT EXISTS task_origin ON tasks(origin)")
+    db.execute("CREATE INDEX IF NOT EXISTS task_verification ON tasks(verify_task)")
     # Running usage totals, kept beside the per-call rows in `usage`.
     for table in ("tasks", "turns"):
         existing = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
@@ -244,6 +279,11 @@ def apply_transition(db, task_id, status, note="", *, report=None, share=False):
             raise ValueError("Task is no longer running.")
         failure = note if status == "blocked" else None
         status, note = record_report(db, task_id, report, failure=failure)
+    if status == "done" and report is not None:
+        run = db.execute("SELECT worktree,read_only FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if run["worktree"] and not run["read_only"]:
+            status = "review"
+            note = f"Inspect and integrate hq/task-{task_id} before accepting. {note}"
     if status == "queued":
         if current not in ("blocked", "review", "done"):
             raise ValueError("Task is already active.")
@@ -276,13 +316,11 @@ def apply_transition(db, task_id, status, note="", *, report=None, share=False):
            inbox=max(inbox,0) WHERE id=?""",
         (status, note, task_id),
     )
-    db.execute("INSERT INTO events(message) VALUES (?)", (f"{task['title']} → {status}",))
-    if status in ("review", "done", "blocked"):
-        from .learning import deliver_pending
+    if report is not None and current != "stopping":
+        from .coordinator import publish
 
-        # Instructions relayed from Learn while the task ran resume it now, together.
-        if deliver_pending(db, task_id, status):
-            return
+        publish(db, task_id, status, note, report)
+    db.execute("INSERT INTO events(message) VALUES (?)", (f"{task['title']} → {status}",))
     if status in ("review", "blocked") and note != "Awaiting decision":
         label = {"review": "Ready for review", "blocked": "Blocked"}[status]
         db.execute(
@@ -291,14 +329,35 @@ def apply_transition(db, task_id, status, note="", *, report=None, share=False):
         )
 
 
+def available(db, tid):
+    """Task messages may perform edits. Give them the same exclusion as a task run."""
+    if not tid:
+        return True
+    task = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    if not task or not task["session"]:
+        return True
+    root = workspace(task["worktree"] or task["directory"])
+    for row in db.execute("""SELECT * FROM tasks WHERE status IN ('running','stopping')
+            OR id IN (SELECT task_id FROM turns WHERE status IN ('running','stopping'))"""):
+        other = workspace(row["worktree"] or row["directory"])
+        if not (task["read_only"] and row["read_only"]) and (
+                root.is_relative_to(other) or other.is_relative_to(root)):
+            return False
+    return True
+
+
 def claim_turn():
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         turn = db.execute("""SELECT t.*,a.name,a.instructions,coalesce(t.chosen_model,a.model) AS model FROM turns t
             JOIN agents a ON a.id=t.agent_id WHERE t.status='queued'
             AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.status IN ('running','stopping')
-                AND r.agent_id=t.agent_id AND r.directory=t.directory AND r.topic=t.topic)
-            ORDER BY t.id LIMIT 1""").fetchone()
+                AND ((r.agent_id=t.agent_id AND r.directory=t.directory AND r.topic=t.topic)
+                     OR r.task_id=t.task_id))
+            AND NOT EXISTS (SELECT 1 FROM tasks k WHERE k.id=t.task_id AND (k.status IN
+                ('running','stopping') OR (k.status='queued' AND k.session!='')))
+            ORDER BY t.id""")
+        turn = next((candidate for candidate in turn if available(db, candidate["task_id"])), None)
         if not turn:
             return None
         result = dict(turn)
@@ -306,39 +365,22 @@ def claim_turn():
         # never one from before the last /clear.
         previous = db.execute(
             """SELECT session,status FROM turns WHERE agent_id=? AND directory=? AND topic=''
-            AND (status='cleared' OR (session!=''
+            AND (status='cleared' OR (origin IS ? AND session!=''
                  AND (coalesce(chosen_model,'') LIKE 'claude-code/%')=(? LIKE 'claude-code/%')))
             ORDER BY id DESC LIMIT 1""",
-            (turn["agent_id"], turn["directory"], turn["model"] or ""),
+            (turn["agent_id"], turn["directory"], turn["origin"], turn["model"] or ""),
         ).fetchone()
         if previous and previous["status"] != "cleared" and not turn["topic"]:
             result["session"] = previous["session"]
         if turn["topic"]:
-            result["session"] = learn_session(db, turn)
+            # Linked work answers in the task's own session; other items carry a short
+            # history in a fresh read-only session (see learning.run).
+            result["session"] = ""
         db.execute(
             "UPDATE turns SET status='running',session=? WHERE id=?",
             (result["session"], turn["id"]),
         )
         return result
-
-
-def learn_session(db, turn):
-    """A Learn thread resumes its own read-only session for a bounded number of turns,
-    then starts afresh (the prompt always carries the bounded thread history)."""
-    from .learning import SESSION_TURNS
-
-    previous = db.execute(
-        """SELECT session FROM turns WHERE topic=? AND status='sent' AND session!=''
-           AND id>coalesce((SELECT max(id) FROM turns WHERE topic=? AND status='cleared'),0)
-           AND (coalesce(chosen_model,'') LIKE 'claude-code/%')=(? LIKE 'claude-code/%')
-           ORDER BY id DESC LIMIT 1""",
-        (turn["topic"], turn["topic"], turn["model"] or ""),
-    ).fetchone()
-    if not previous:
-        return ""
-    used = db.execute("SELECT count(*) FROM turns WHERE topic=? AND session=?",
-                      (turn["topic"], previous["session"])).fetchone()[0]
-    return previous["session"] if used < SESSION_TURNS else ""
 
 
 def request_decision(question, options, task_id, kind="Required", answer=""):
@@ -361,8 +403,10 @@ def workspace(directory):
 def claim():
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        active = [(workspace(r["directory"]), r["read_only"]) for r in db.execute(
-            "SELECT directory,read_only FROM tasks WHERE status IN ('running','stopping')"
+        active = [(workspace(r["worktree"] or r["directory"]), r["read_only"]) for r in db.execute(
+            """SELECT directory,worktree,read_only FROM tasks WHERE status IN ('running','stopping')
+            UNION ALL SELECT k.directory,k.worktree,k.read_only FROM tasks k JOIN turns u
+              ON u.task_id=k.id WHERE u.status IN ('running','stopping')"""
         )]
         candidates = db.execute("""SELECT t.*, a.name, a.instructions, coalesce(t.chosen_model,a.model) AS model,
             coalesce(o.title || ': ' || o.metric || ' (current: ' || o.progress || ')','') AS objective,
@@ -374,11 +418,12 @@ def claim():
                 (SELECT 1 FROM context WHERE objective_id=o.id AND archived=1)
             WHERE t.status='queued' AND t.deleted=0
             AND NOT EXISTS (SELECT 1 FROM decisions WHERE task_id=t.id AND kind='Required' AND answer='')
+            AND NOT EXISTS (SELECT 1 FROM turns WHERE task_id=t.id AND status IN ('running','stopping'))
             AND NOT EXISTS (SELECT 1 FROM dependencies d JOIN tasks p ON p.id=d.parent
                             WHERE d.task_id=t.id AND p.status!='done')
             ORDER BY t.priority, t.id""")
         for row in candidates:
-            root = workspace(row["directory"])
+            root = workspace(row["worktree"] or row["directory"])
             if any(not (reader and row["read_only"]) and
                    (root.is_relative_to(other) or other.is_relative_to(root))
                    for other, reader in active):
@@ -386,6 +431,7 @@ def claim():
             task = dict(row)
             if task["complexity"]:
                 task["name"] = f"Agent #{task['id']}"
+            task["context_since"] = task["context_rev"]
             task["parents"] = [dict(p) for p in db.execute(
                 """SELECT p.id,p.title,p.note FROM dependencies d JOIN tasks p ON p.id=d.parent
                    WHERE d.task_id=?""", (task["id"],)
@@ -393,7 +439,8 @@ def claim():
             db.execute(
                 """UPDATE tasks SET status='running',updated=CURRENT_TIMESTAMP,
                    assigned=?,chosen_model=?,launch_model=NULL,reported_model='',activity='Starting',
-                   attempt=attempt+1 WHERE id=?""",
+                   attempt=attempt+1,context_rev=(SELECT coalesce(max(id),0) FROM revisions)
+                   WHERE id=?""",
                 (task["name"], task["model"], task["id"]),
             )
             return task
