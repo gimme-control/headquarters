@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hq import chat, learning, store, worker
+from hq import bridge, chat, store, worker
 from hq.ui import HQ
 
 
@@ -25,12 +25,12 @@ class Commands(unittest.IsolatedAsyncioTestCase):
         store.execute("UPDATE agents SET model='test/chat'")
 
     def thread(self):
-        return store.rows(*chat.visible("", 1, str(self.root), "question,status"))
+        return store.rows(*chat.visible(1, str(self.root), "question,status"))
 
     def test_clear_hides_history_and_starts_a_fresh_session(self):
         chat.send(1, str(self.root), "Old question")
         store.execute("UPDATE turns SET status='sent',session='old-session'")
-        chat.clear("", 1, str(self.root))
+        chat.clear(1, str(self.root))
         self.assertEqual(self.thread(), [])
         chat.send(1, str(self.root), "New question")
         self.assertEqual(store.claim_turn()["session"], "")
@@ -39,16 +39,16 @@ class Commands(unittest.IsolatedAsyncioTestCase):
     def test_clear_refuses_while_replying_and_stop_retry(self):
         chat.send(1, str(self.root), "Slow")
         with self.assertRaises(ValueError):
-            chat.clear("", 1, str(self.root))
-        chat.stop("", 1, str(self.root))
+            chat.clear(1, str(self.root))
+        chat.stop(1, str(self.root))
         self.assertEqual(self.thread()[0]["status"], "failed")
-        chat.retry("", 1, str(self.root))
+        chat.retry(1, str(self.root))
         self.assertEqual([t["status"] for t in self.thread()], ["queued", "failed"])
         store.claim_turn()
-        chat.stop("", 1, str(self.root))
+        chat.stop(1, str(self.root))
         self.assertEqual(self.thread()[0]["status"], "stopping")
         with self.assertRaises(ValueError):
-            chat.retry("", 1, str(self.root))
+            chat.retry(1, str(self.root))
 
     async def test_worker_cancels_a_stopped_reply(self):
         exe = self.root / "slow"
@@ -62,7 +62,7 @@ class Commands(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.1)
                 if self.thread()[0]["status"] == "running":
                     break
-            chat.stop("", 1, str(self.root))
+            chat.stop(1, str(self.root))
             for _ in range(50):
                 await asyncio.sleep(0.1)
                 if self.thread()[0]["status"] == "failed":
@@ -73,16 +73,6 @@ class Commands(unittest.IsolatedAsyncioTestCase):
         finally:
             server.cancel()
             await asyncio.gather(server, return_exceptions=True)
-
-    def test_learn_clear_resets_discussion_context(self):
-        store.request_decision("Which cache?", "Two options", None)
-        learning.send("decision:1", "First question")
-        store.execute("UPDATE turns SET status='sent',answer='First answer'")
-        chat.clear("decision:1", 1, str(self.root))
-        learning.send("decision:1", "Second question")
-        turn = store.claim_turn()
-        decision, _ = learning.subject(store.rows, turn["topic"])
-        self.assertNotIn("First answer", learning.item_prompt(turn, decision))
 
     async def test_slash_commands_history_and_metadata(self):
         chat.send(1, str(self.root), "Earlier message")
@@ -111,4 +101,41 @@ class Commands(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Unknown command", visible(app))
             app.query_one("#prompt").load_text("/help")
             await pilot.press("enter")
-            self.assertIn("Learn thread", visible(app))
+            self.assertIn("/recall", visible(app))
+
+    def test_upgrade_keeps_old_item_turns_out_of_chat_and_dispatch(self):
+        store.execute("""INSERT INTO turns(agent_id,directory,question,topic,session)
+                         VALUES(1,?,'Old instruction','task:1','old-session')""", (str(self.root),))
+        self.assertIsNone(store.claim_turn())
+        store.seed()
+        self.assertEqual(self.thread(), [])
+        self.assertEqual(store.rows("SELECT status FROM turns"), [{"status": "cancelled"}])
+        chat.send(1, str(self.root), "New question")
+        turn = store.claim_turn()
+        self.assertEqual((turn["question"], turn["session"]), ("New question", ""))
+        with self.assertRaises(ValueError):
+            bridge.perform("stop_turn", {"agent": 1, "topic": "task:1"})
+        self.assertEqual(self.thread()[0]["status"], "running")
+
+    async def test_inbox_opens_decision_without_starting_chat(self):
+        from hq.ui import Form
+        store.request_decision("Ship?", "Yes or no", None)
+        app = HQ()
+        async with app.run_test() as pilot:
+            await pilot.press("2", "e")
+            self.assertIs(app.screen, app.board)
+            await pilot.press("enter")
+            self.assertIsInstance(app.screen, Form)
+            self.assertEqual(self.thread(), [])
+
+    async def test_report_opens_task_with_session_button(self):
+        from hq.ui import Detail
+        store.execute("""INSERT INTO tasks(agent_id,directory,title,criteria,session,status)
+                         VALUES(1,?,'Check','Verify','existing','done')""", (str(self.root),))
+        store.execute("INSERT INTO findings(task_id,message) VALUES(1,'Result')")
+        app = HQ()
+        async with app.run_test() as pilot:
+            await pilot.press("2", "enter")
+            self.assertIsInstance(app.screen, Detail)
+            self.assertTrue(app.screen.query_one("#open").display)
+            self.assertEqual(self.thread(), [])

@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import chat, inbox, learning, memory, routing, session, store, usage, worker
+from . import chat, inbox, memory, routing, session, store, usage, worker, workspaces
 
 # Only these records are needed for navigation. Logs are requested on demand.
 VIEWS = {
@@ -15,13 +15,11 @@ VIEWS = {
     "dependencies": "",
     "decisions": "",
     "objectives": "",
-    "context": "",
-    "revisions": "",
+    "context": "WHERE category!='Knowledge'",
+    "revisions": "WHERE entry IN (SELECT id FROM context WHERE category!='Knowledge')",
     "turns": """WHERE id IN (SELECT id FROM turns WHERE directory=? AND topic=''
-                AND agent_id=(SELECT min(id) FROM agents) ORDER BY id DESC LIMIT 100)
-                OR id IN (SELECT id FROM turns WHERE topic=? AND topic!='' ORDER BY id DESC LIMIT 50)""",
+                AND agent_id=(SELECT min(id) FROM agents) ORDER BY id DESC LIMIT 100)""",
     "findings": "",
-    "relays": "WHERE id IN (SELECT id FROM relays ORDER BY id DESC LIMIT 300)",
     "events": "ORDER BY id DESC LIMIT 4",
     "notices": "ORDER BY id DESC LIMIT 100",
     "meta": "WHERE key='heartbeat'",
@@ -33,13 +31,16 @@ def perform(action, v):
     if action == "chat":
         return chat.send(v["agent"], os.getcwd(), v["question"])
     if action in ("clear", "stop_turn", "retry"):
+        if v.get("topic"):
+            raise ValueError("This conversation is no longer available. Update the HQ client.")
         command = {"clear": chat.clear, "stop_turn": chat.stop, "retry": chat.retry}[action]
-        return command(v.get("topic", ""), v["agent"], os.getcwd())
+        return command(v["agent"], os.getcwd())
+    if action == "git":
+        return workspaces.manage(v["id"], v.get("operation", "inspect"), v.get("preview"))
     if action == "usage":
+        usage.recover()
         return usage.summary(store.rows, v.get("period"), os.getcwd() if v.get("project") else None,
-                             day_start=v.get("today"))
-    if action == "learn":
-        return learning.send(v["subject"], v.get("question", ""), v.get("finding"))
+                             day_start=v.get("today")) | {"pending": len(usage.pending())}
     if action == "inbox":
         return inbox.update(v["key"], v["add"])
     if action in ("trash", "restore"):
@@ -55,23 +56,6 @@ def perform(action, v):
             )
         else:
             store.execute("UPDATE agents SET model=? WHERE id=?", (model, v["id"]))
-    elif action == "task":
-        if not v["title"] or not v["criteria"]:
-            raise ValueError("Add a task and describe what counts as success.")
-        directory = Path(v["directory"]).expanduser().resolve()
-        if not v["directory"] or not directory.is_dir():
-            raise ValueError("Choose an existing directory.")
-        with store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            origin = db.execute("""INSERT INTO turns(agent_id,directory,question,chosen_model,topic,mode,status)
-                SELECT id,?,?,model,'manual','manual','sent' FROM agents ORDER BY id LIMIT 1""",
-                (str(directory), "Manual assignment: " + v["title"] + "\n" + v["criteria"])).lastrowid
-            model = store.model_id(v["model"])  # Blank: the CLI's own default.
-            db.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,priority,objective_id,
-                       chosen_model,picked_by,origin) VALUES (?,?,?,?,?,?,?,?,?)""",
-                       (v["title"], v["agent"], str(directory), v["criteria"], v["priority"],
-                        v["objective"] or None, model, "you" if model else "", origin))
-        store.event("Queued: " + v["title"])
     elif action == "transition":
         if v["status"] not in ("stop", "queued", "done"):
             raise ValueError("Unknown work action.")
@@ -93,13 +77,13 @@ def perform(action, v):
         raise ValueError("Unknown HQ action.")
 
 
-def snapshot(previous, tid, topic=""):
+def snapshot(previous, tid):
     """Send only changed collections, from one consistent SQLite read."""
     current = {}
     with store.connect() as db:
         db.execute("BEGIN")
         for table, clause in VIEWS.items():
-            args = (os.getcwd(), topic) if table == "turns" else ()
+            args = (os.getcwd(),) if table == "turns" else ()
             current[table] = [dict(r) for r in db.execute(f"SELECT * FROM {table} {clause}", args)]
     result = {"directory": os.getcwd(), "home": str(store.home()), "tables": {}}
     for table, rows in current.items():
@@ -139,7 +123,7 @@ def main():
                 value = session_chunk(data)
             else:
                 value = perform(action, data)
-            response = snapshot(previous, request.get("tid"), request.get("topic", ""))
+            response = snapshot(previous, request.get("tid"))
             response["value"] = value
         except (ValueError, OSError, sqlite3.Error) as exc:
             response = {"error": str(exc)}

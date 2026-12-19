@@ -243,15 +243,26 @@ class Recording(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["tokens"], 1000 + 50 + 10 + 4000 + 200 + 100 + 5000 + 300)
         self.assertAlmostEqual(task["cost"], 0.03)
 
-    async def test_chat_and_learn_turns_are_attributed(self):
-        for topic, source in (("", "chat"), ("task:1", "learn")):
-            turn_id = self.add_turn(topic)
-            turn = dict(store.rows("SELECT * FROM turns WHERE id=?", (turn_id,))[0], model="")
-            await worker.invoke(turn, "t", "p", 10, on_text=lambda _: None)
-            self.assertEqual({r["source"] for r in store.rows(
-                "SELECT source FROM usage WHERE ref=? AND source!='task'", (turn_id,))}, {source})
-            self.assertGreater(store.rows("SELECT tokens FROM turns WHERE id=?",
-                                          (turn_id,))[0]["tokens"], 0)
+    async def test_replayed_steps_do_not_increment_task_twice(self):
+        tid = self.add_task("zen/big")
+        task = dict(store.rows("SELECT * FROM tasks WHERE id=?", (tid,))[0], model="zen/big")
+        (self.root / "opencode").write_text(FAKE_OPENCODE.replace(
+            '"reason": "tool-calls"', '"id": "p1", "reason": "tool-calls"').replace(
+            '"reason": "stop"', '"id": "p2", "reason": "stop"'))
+        with open(self.root / "log", "wb") as log:
+            for _ in range(2):
+                await worker.invoke(task, "t", "p", 10, log=log)
+        self.assertEqual(len(self.rows()), 2)
+        self.assertAlmostEqual(store.rows("SELECT cost FROM tasks")[0]["cost"], .03)
+
+    async def test_chat_turns_are_attributed(self):
+        turn_id = self.add_turn()
+        turn = dict(store.rows("SELECT * FROM turns WHERE id=?", (turn_id,))[0], model="")
+        await worker.invoke(turn, "t", "p", 10, on_text=lambda _: None)
+        self.assertEqual({r["source"] for r in store.rows(
+            "SELECT source FROM usage WHERE ref=? AND source!='task'", (turn_id,))}, {"chat"})
+        self.assertGreater(store.rows("SELECT tokens FROM turns WHERE id=?",
+                                      (turn_id,))[0]["tokens"], 0)
         self.assertEqual(store.rows("SELECT DISTINCT model FROM usage")[0]["model"], "zen/big")
 
     async def test_claude_records_per_model(self):
@@ -416,23 +427,23 @@ class Migration(unittest.TestCase):
         self.assertEqual(store.rows("SELECT basis,input FROM usage WHERE ref=?", (orphan,)),
                          [{"basis": "legacy", "input": 1}])
 
-    def test_learn_on_linked_work_shares_the_tasks_session(self):
+    def test_linked_on_linked_work_shares_the_tasks_session(self):
         store.seed()
         sonnet = "claude-code/claude-sonnet-5-5"
         tid = store.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,session)
                                VALUES ('T',1,'/p','c','sess-t')""")
         self.legacy(tid, sonnet, (10, 10, 100, 10, 0.1), source="task")
-        learn = self.turn("", task_id=tid, topic=f"task:{tid}")
-        self.legacy(learn, sonnet, (12, 15, 250, 11, 0.13))
+        linked = self.turn("", task_id=tid, topic=f"task:{tid}")
+        self.legacy(linked, sonnet, (12, 15, 250, 11, 0.13))
         restarted = self.turn("", task_id=tid, topic=f"task:{tid}")
         self.legacy(restarted, sonnet, (3, 3, 30, 3, 0.03))  # Lower total: counted afresh.
         store.seed()
         values = [(r["ref"], r["input"], r["output"], r["cache_read"], r["cache_write"], r["basis"])
                   for r in store.rows("SELECT * FROM usage ORDER BY id")]
         self.assertEqual(values, [(tid, 10, 10, 100, 10, "migrated"),
-                                  (learn, 2, 5, 150, 1, "migrated"),
+                                  (linked, 2, 5, 150, 1, "migrated"),
                                   (restarted, 3, 3, 30, 3, "migrated")])
-        self.assertAlmostEqual(store.rows("SELECT cost FROM turns WHERE id=?", (learn,))[0]["cost"], 0.03)
+        self.assertAlmostEqual(store.rows("SELECT cost FROM turns WHERE id=?", (linked,))[0]["cost"], 0.03)
 
     def test_handoffs_from_older_schema_accept_inserts(self):
         # unixepoch() needs SQLite 3.38; this host's Python may ship an older SQLite.

@@ -1,5 +1,4 @@
-"""Token efficiency: chat sends state changes only, resumed tasks get a short prompt, and
-Learn messages on linked work go to the task's own agent session."""
+"""Chat sends state changes only and resumed tasks get a short prompt."""
 
 import json
 import os
@@ -8,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hq import chat, learning, memory, store, worker
+from hq import chat, memory, store, worker
 
 # Echoes the prompt it received (last argv) so tests can inspect it.
 FAKE_OPENCODE = """#!/usr/bin/env python3
@@ -67,7 +66,7 @@ class ChatDelta(Base):
 
     async def test_full_resend_after_clear(self):
         await self.ask("hello")
-        chat.clear("", 1, self.dir)
+        chat.clear(1, self.dir)
         after = await self.ask("fresh")
         self.assertIn("HQ state:", after["answer"])
 
@@ -121,49 +120,32 @@ class TaskResume(Base):
         self.assertIn("Acceptance criteria", log)
         self.assertNotIn("ses_task", log.split("PROMPT")[0])
 
-
-class DirectLearn(Base):
-    async def answer(self, topic, question):
-        tid = learning.send(topic, question)
-        turn = store.claim_turn()
-        self.assertEqual(turn["id"], tid)
-        await learning.run(turn, 10)
-        return store.rows("SELECT * FROM turns WHERE id=?", (tid,))[0]
-
-    async def test_message_resumes_task_session(self):
+    async def test_failed_preflight_does_not_consume_guidance(self):
         tid = self.task()
-        turn = await self.answer(f"task:{tid}", "why did you pick SQLite?")
-        self.assertEqual(turn["status"], "sent")
-        self.assertIn('"--session", "ses_task"', turn["answer"])
-        self.assertNotIn('"plan"', turn["answer"])  # the working agent, not plan mode
-        self.assertIn("why did you pick SQLite?", turn["answer"])
-        self.assertIn(f"#{tid} is now done", turn["answer"])
-        self.assertEqual(store.rows("SELECT note FROM tasks WHERE id=?", (tid,))[0]["note"],
-                         "answered")
-        self.assertIn("Message from you", worker.log_path(tid).read_text())
+        store.transition(tid, "queued", "Use staging")
+        with patch("hq.routing.preflight", side_effect=ValueError("Model unavailable")):
+            await worker.run_task(store.claim(), False, 10)
+        store.transition(tid, "queued")
+        task = store.claim()
+        self.assertIn("Use staging", worker.resume_prompt(task))
+        await worker.run_task(task, False, 10)
+        self.assertIn("Use staging", worker.log_path(tid).read_text())
+        store.transition(tid, "queued")
+        self.assertNotIn("Use staging", worker.resume_prompt(store.claim()))
 
-    def test_waits_while_task_runs_and_blocks_dispatch(self):
-        tid = self.task(status="running")
-        learning.send(f"task:{tid}", "status?")
-        self.assertIsNone(store.claim_turn())
-        store.execute("UPDATE tasks SET status='review' WHERE id=?", (tid,))
-        self.assertIsNotNone(store.claim_turn())
-        store.execute("UPDATE tasks SET status='queued' WHERE id=?", (tid,))
-        self.assertIsNone(store.claim())  # its agent is answering the message
+    async def test_guidance_changed_during_run_stays_pending(self):
+        tid = self.task()
+        store.transition(tid, "queued", "First rule")
+        task = store.claim()
 
-    async def test_never_ran_becomes_instruction(self):
-        tid = self.task(status="queued", session="")
-        turn = await self.answer(f"task:{tid}", "use the staging bucket")
-        self.assertIn("instructions for its first run", turn["answer"])
-        self.assertIn("use the staging bucket", json.dumps(memory.entries(tid)))
+        async def invoke(*args, **kwargs):
+            with store.connect() as db:
+                memory.remember(db, {"category": "Instruction", "body": "Late rule"}, "You", task_id=tid)
+            kwargs["report"].append("HQ_REPORT done\nSubject: Checked")
 
-    async def test_standalone_decision_uses_small_read_only_answerer(self):
-        did = store.execute("INSERT INTO decisions(question,options,kind,source) "
-                            "VALUES ('Which DB?','',?,'You')", ("Proposed",))
-        turn = await self.answer(f"decision:{did}", "what are the options?")
-        self.assertIn('"plan"', turn["answer"])
-        self.assertIn("Which DB?", turn["answer"])
-
-
-if __name__ == "__main__":
-    unittest.main()
+        with patch("hq.worker.invoke", invoke):
+            await worker.run_task(task, False, 10)
+        store.transition(tid, "queued")
+        prompt = worker.resume_prompt(store.claim())
+        self.assertIn("Late rule", prompt)
+        self.assertNotIn("First rule", prompt)

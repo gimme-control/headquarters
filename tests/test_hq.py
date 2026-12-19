@@ -68,45 +68,22 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
                 store.rows("SELECT status FROM tasks WHERE id=?", (tid,))[0]["status"], "blocked"
             )
 
-    async def test_ui_forms_and_task_creation(self):
-        from textual.widgets import Input, TabbedContent, TextArea
+    async def test_tasks_only_from_chat(self):
+        from textual.widgets import TabbedContent
+        from hq import bridge
 
+        with self.assertRaises(ValueError):
+            bridge.perform("task", {})
         app = HQ()
-        async with app.run_test(size=(140, 45)) as pilot:
-            await pilot.press("n")
-            await pilot.pause()
-            self.assertIsInstance(app.screen, Form)
-            app.screen.query_one("#title", Input).value = "Validate UX"
-            app.screen.query_one("#directory", Input).value = self.temp.name
-            app.screen.query_one("#criteria", TextArea).load_text("All five tabs render")
-            app.screen.query_one("#save").press()
-            await pilot.pause()
-            self.assertEqual(len(store.rows("SELECT * FROM tasks")), 1)
+        async with app.run_test(size=(80, 24)) as pilot:
             tabs = app.query_one(TabbedContent)
             for name in ("tasks", "decisions", "context", "briefing"):
                 tabs.active = name
                 await pilot.pause()
-
-    async def test_small_terminal_assignment_and_validation(self):
-        from textual.widgets import Input, TextArea
-
-        app = HQ()
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("n")
-            visible = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
-            self.assertNotIn("Chief of Staff", visible)
-            self.assertIn("High", visible)
-            self.assertIn("Save", visible)
-            app.screen.query_one("#title", Input).value = "Measure latency"
-            await pilot.press("ctrl+s")
-            self.assertIsInstance(app.screen, Form)
-            self.assertFalse(app.screen.query("#agent"))
-            app.screen.query_one("#criteria", TextArea).load_text("Report p95")
-            await pilot.press("ctrl+s")
-            self.assertEqual(
-                store.rows("SELECT title,agent_id FROM tasks"),
-                [{"title": "Measure latency", "agent_id": 1}],
-            )
+                if name in ("tasks", "briefing"):
+                    await pilot.press("n", "o")
+                    self.assertNotIsInstance(app.screen, Form)
+            self.assertEqual(store.rows("SELECT * FROM tasks"), [])
 
     async def test_prompt_queues_chat_without_creating_task(self):
         from textual.widgets import TabbedContent, TextArea
@@ -224,7 +201,7 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("ctrl+t", "enter")
                 self.assertEqual(app.roles[1]["model"], "")
                 self.assertEqual(store.claim_turn()["model"], "test/deep")
-                await pilot.press("escape", "n", "ctrl+t", "f", "enter")
+                await pilot.press("escape", "a", "ctrl+t", "f", "enter")
                 self.assertEqual(app.screen.query_one("#model").value, "test/fast")
 
     async def test_chat_delegation_and_notification(self):

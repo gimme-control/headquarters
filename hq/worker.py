@@ -104,6 +104,21 @@ def evidence(task_id):
     return "\n".join(filter(None, output)) or "Waiting for output…"
 
 
+def restricted_env():
+    # Plan mode alone still permits shell commands. Restrict this standalone
+    # instance to project reads; OpenCode's own file permissions still apply.
+    config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}")
+    config["policies"] = [
+        *config.get("policies", []),
+        {"action": "tool.use", "resource": "*", "effect": "deny"},
+        *(
+            {"action": "tool.use", "resource": f"{tool}:*", "effect": "allow"}
+            for tool in ("read", "glob", "grep")
+        ),
+    ]
+    return dict(os.environ, OPENCODE_CONFIG_CONTENT=json.dumps(config))
+
+
 def opencode_command(task, title, prompt, auto, plan=False):
     command = [backends.opencode(), "run", "--standalone", "--format", "json", "--title", title]
     if task["model"]:
@@ -114,8 +129,6 @@ def opencode_command(task, title, prompt, auto, plan=False):
         command += ["--auto"]
     if plan or task.get("read_only"):
         command += ["--agent", "plan"]
-    if task.get("topic") and plan:  # Standalone Learn answers stay out of session lists.
-        command += ["--archived"]
     return command + [prompt]
 
 
@@ -159,24 +172,25 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
     `plan` defaults to plan mode for conversation turns (`on_text`).
     Usage is recorded per OpenCode step as it arrives, and per Claude Code run at the end,
     including runs stopped early (see usage.py)."""
+    if on_text:
+        await routing.preflight(task["model"], task["directory"], task.get("inventory"))
     claude = backends.is_claude(task["model"])
     plan = bool(on_text) if plan is None else plan
     restricted = bool(task.get("restricted") or task.get("verify_task") or (task.get("spawned") and task.get("read_only")))
     if restricted and not claude:
-        from .learning import tutor_env
-        env = tutor_env()
+        env = restricted_env()
     if claude:
         command = backends.claude_command(
             task, title, auto=auto and not task.get("read_only"),
             plan=plan or bool(task.get("read_only")),
-            read_tools=restricted or (bool(task.get("topic")) and plan),
+            read_tools=restricted,
         )
     else:
         command = opencode_command(task, title, prompt, auto, plan=plan)
     denials = [] if denials is None else denials
     collector = memos.Collector()
     process = None
-    source = "task" if log else ("learn" if task.get("topic") else "chat")
+    source = "task" if log else "chat"
     where = task.get("project") or task["directory"]  # A worktree's usage belongs to its project.
     current_model = task.get("model") or ""
     run = usage.ClaudeRun() if claude else None
@@ -186,8 +200,10 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
         if run:
             run.observe(data)
         elif spent := usage.from_opencode(data):
+            part = data.get("part") or {}
             usage.record(source, task["id"], where, current_model, spent,
-                         session=data.get("sessionID") or task["session"])
+                         session=data.get("sessionID") or part.get("sessionID") or task["session"],
+                         event_id=part.get("id") or data.get("id"))
 
     try:
         async with asyncio.timeout(timeout):
@@ -301,7 +317,9 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
             result = await process.wait()
             if error or result:
                 name = "Claude Code" if claude else "OpenCode"
-                raise RuntimeError(error or last_line or f"{name} exited {result}")
+                message = error or last_line or f"{name} exited {result}"
+                routing.provider_failure(task["model"] or current_model, message)
+                raise RuntimeError(message)
     finally:
         # Gate, stop, timeout or failure: keep reading so the final usage report counts.
         if process and process.returncode is None:
@@ -389,14 +407,11 @@ async def run_task(task, auto, timeout):
     store.event(f"Started #{task_id} · {task['name']}")
     task["project"] = task["directory"]  # prepare() may switch directory to a worktree.
     try:
-        await asyncio.to_thread(workspaces.prepare, task)
-        if not task["route_reason"]:
-            # Check the chosen OpenCode model against the live list before launching.
-            check = task.get("chosen_model") and not backends.is_claude(task["model"])
-            models = await asyncio.to_thread(routing.cached_models, task["directory"]) if check else []
-            task["model"], reason = routing.route(task["model"], models)
-            store.execute("UPDATE tasks SET chosen_model=?,route_reason=? WHERE id=?",
-                          (task["model"], reason, task_id))
+        if task.get("worktree"):
+            await asyncio.to_thread(workspaces.prepare, task)
+        task["model"], reason = await routing.preflight(task["model"], task["directory"])
+        store.execute("UPDATE tasks SET chosen_model=?,route_reason=? WHERE id=?",
+                      (task["model"], reason, task_id))
         claude = backends.is_claude(task["model"])
         if task["session"] and claude != backends.is_claude(task.get("launch_model") or ""):
             task["session"] = ""  # A session belongs to one CLI; start afresh on the other.
@@ -426,15 +441,17 @@ async def run_task(task, auto, timeout):
                 denials=denials,
                 raw_log=raw,
             )
-        store.transition(task_id, "review", report=report + denied(denials))
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if report:
+                db.execute("""UPDATE tasks SET context_rev=? WHERE id=? AND attempt=? AND status='running'""",
+                           (task["context_through"], task_id, task["attempt"] + 1))
+            store.apply_transition(db, task_id, "review", report=report + denied(denials))
     except asyncio.CancelledError:
         block(task_id, "Worker stopped. Inspect session before retrying.", report + denied(denials))
         raise
     except Exception as exc:  # noqa: BLE001 - isolate worker jobs
         message = str(exc) or type(exc).__name__
-        if task["model"] and "model is unavailable" in message.lower():
-            routing.record_unavailable(task["model"])
-            store.event(f"#{task_id} · {task['model']} unavailable; HQ chat won't pick it for a while")
         block(task_id, message, report + denied(denials))
 
 
@@ -498,6 +515,8 @@ async def serve(concurrency=3, auto=False, timeout=3600):
                 except BlockingIOError:
                     pass
                 else:
+                    if usage.pending():
+                        usage.recover()
                     coordinator.wake()
                     # Reserve chat capacity even when the task queue is full.
                     while sum(key < 0 for key in active) < 2 and (turn := store.claim_turn()):

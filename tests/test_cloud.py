@@ -1,3 +1,4 @@
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,12 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.cloud.disconnect)
         await self.cloud.request()
 
+    async def queued_task(self, title):
+        with sqlite3.connect(self.root / "server/hq.db") as db:
+            db.execute("INSERT INTO tasks(title,agent_id,directory,criteria) VALUES (?,1,?,?)",
+                       (title, str(self.root), "Measure"))
+        await self.cloud.request()
+
     async def test_remote_actions_and_reconnection(self):
         cloud = self.cloud
         pid = cloud.process.pid
@@ -34,16 +41,9 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             cloud.rows("SELECT chosen_model FROM turns"), [{"chosen_model": "test/model"}]
         )
-        await cloud.request(
-            "task",
-            agent=1,
-            title="Investigate",
-            criteria="Report",
-            priority=2,
-            objective=0,
-            model="",
-            directory=str(self.root),
-        )
+        with self.assertRaises(ValueError):
+            await cloud.request("task")
+        await self.queued_task("Investigate")
         await cloud.request(
             "decision", kind="Required", task=1, question="Where?", options="A or B", answer=""
         )
@@ -70,16 +70,7 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_remote_inbox_and_trash_survive_reconnection(self):
         cloud = self.cloud
-        await cloud.request(
-            "task",
-            agent=1,
-            title="Benchmark",
-            criteria="Measure",
-            priority=2,
-            objective=0,
-            model="",
-            directory=str(self.root),
-        )
+        await self.queued_task("Benchmark")
         await cloud.request("inbox", key="1", add=True)
         self.assertEqual(cloud.rows("SELECT inbox FROM tasks"), [{"inbox": 1}])
         await cloud.request("transition", id=1, status="stop", note="Paused")
@@ -114,39 +105,3 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
                 )
                 notify.assert_not_called()
                 bell.assert_not_called()
-
-    async def test_learning_follows_remote_topic_without_polluting_chat(self):
-        cloud = self.cloud
-        await cloud.request("chat", agent=1, question="Main thread")
-        await cloud.request(
-            "decision",
-            kind="Proposed",
-            task=0,
-            question="Metric?",
-            options="Cost and latency",
-            answer="",
-        )
-        app = HQ(cloud=cloud)
-        with patch("hq.store.connect", side_effect=AssertionError("local DB accessed")):
-            async with app.run_test(size=(90, 30)) as pilot:
-                await pilot.press("2", "enter", "i", *"why", "enter")
-                self.assertEqual(cloud.topic, "decision:1")
-                self.assertEqual(
-                    cloud.rows("SELECT question FROM turns WHERE topic!=''"), [{"question": "why"}]
-                )
-                await pilot.press("escape", "escape")
-                await cloud.request()
-                self.assertEqual(cloud.topic, "")
-                self.assertEqual(
-                    cloud.rows("SELECT question FROM turns"), [{"question": "Main thread"}]
-                )
-                await pilot.press("2", "enter")
-                await cloud.request()
-                app.refresh_chat()
-                await pilot.pause()
-                self.assertIn(
-                    "why", "\n".join(s.text for s in app.screen._compositor.render_strips())
-                )
-                await pilot.press("d", "A", "ctrl+s")
-                self.assertIs(app.screen, app.board)
-                self.assertEqual(cloud.rows("SELECT answer FROM decisions"), [{"answer": "A"}])

@@ -57,12 +57,12 @@ Click the model under the prompt or press **Ctrl+T** to change HQ's chat model a
 projects. The picker lists what `opencode models` reports right now; for Claude Code type
 `claude-code/<name>` with any model name or alias Claude Code accepts. Add `#<effort>`
 (e.g. `#high`) only if you want one: HQ passes `--effort` to Claude Code, or the variant to
-OpenCode, only then. The same shortcut works in HQ settings and the task form.
+OpenCode, only then. The same shortcut works in HQ settings.
 
 **Which model a task runs on:**
 - Tasks HQ chat creates: chat picks a model for each one from the live OpenCode list (plus
   Claude Code when it is installed), or uses exactly the one you name.
-- Tasks from the task form (**n**): the model you choose, or the CLI's own default if blank.
+- Start all new work in primary HQ chat. Retry continues existing work.
 
 HQ never renames models: before a run it shows what was chosen, then exactly what the
 session reports. An OpenCode model missing from the live list blocks the task with a clear
@@ -79,14 +79,18 @@ chat model to one also runs chat through Claude Code (plan mode).
 
 Claude Code runs headless: `claude -p --output-format stream-json --permission-prompts none`.
 Its permission mode is `acceptEdits` (or `auto` with `--auto`). Read-only work and chat use
-`plan`. Automatic reviews and read-only Learn discussions use Read, Glob and Grep.
-Linked Learn messages to an unpaused editing worker can edit. Override the modes with `HQ_CLAUDE_MODE` and
+`plan`. Automatic reviews use Read, Glob and Grep.
+Override the modes with `HQ_CLAUDE_MODE` and
 `HQ_CLAUDE_AUTO_MODE`. Your `~/.claude` and project settings, including `permissions.allow`,
 apply.
 
-A task that fails with “Model is unavailable” records that model (ignoring `#variant`), and
-HQ chat leaves it out of its list for `HQ_MODEL_COOLDOWN` seconds (default 1800). Models in
-`HQ_EXCLUDE_MODELS` (comma or space separated) are never offered to chat.
+HQ checks explicit model choices on chat, automatic reviews and task
+attempts, including retries. OpenCode inventories are cached for up to five
+minutes. When discovery fails, the CLI validates the choice. Claude Code checks
+its own aliases. A provider rejection for an unavailable model puts that name
+and its effort variants on cooldown for `HQ_MODEL_COOLDOWN` seconds (default 1800).
+HQ also skips names in `HQ_EXCLUDE_MODELS` (comma or space separated). Use
+`/model` to switch the chat model. A task keeps its assigned model on retry.
 
 In chat, the requested model ID no longer has to appear in your message (the `provider/model`
 format is still validated). Each `HQ_TASK`, `HQ_RETRY`, `HQ_CONTEXT` and `HQ_DECISION` line is saved or
@@ -109,18 +113,31 @@ Type `/` in the prompt to see the commands; **Tab** completes one.
 | Command | What it does |
 | --- | --- |
 | `/run <goal>` | Allow bounded, isolated follow-up edits for this request. |
-| `/clear` | Start fresh: hides the thread and HQ starts a new session. Nothing is deleted. In a Learn thread it resets that discussion. |
+| `/clear` | Start fresh: hides the thread and HQ starts a new session. Nothing is deleted. |
 | `/stop` (or **Ctrl+X**) | Stop the reply in progress. |
 | `/retry` | Resend your last message if it failed. |
-| `/model`, `/task`, `/inbox`, `/help` | Model picker, new task form, Inbox, shortcut sheet. |
+| `/model`, `/inbox`, `/help` | Model picker, Inbox, shortcut sheet. |
+| `/recall [words or #ID]` | Search completed tasks in this project without calling a model. |
+| `/usage` | Recorded tokens and cost by period, project, model and task. |
 
-HQ can read, but not change, your Inbox and Operations state. Each chat turn includes a
-compact snapshot labelled as reference data (not instructions): active Inbox items (id,
-kind such as Required/Proposed question, blocked, review, report or pinned, linked task or
-decision, title), a count plus the latest few archived items, and every non-archived task in
-the project with status, note, model and dependencies, with archived tasks listed separately.
-It is bounded (25 Inbox items, 40 tasks, 10 archived); omitted items are reported as counts.
-To change Inbox or Operations, use the UI; chat has no write path to them.
+New conversations include open work, decisions and relevant Inbox items.
+HQ sends changes on subsequent turns and periodically refreshes the snapshot.
+Completed task notes, their reports and previous automatic review replies stay
+out of the snapshot. Existing provider sessions can still remember earlier turns.
+Use `/clear` to start a fresh session.
+
+Run `/recall parser` to find up to ten completed, unarchived tasks by title,
+criteria or result. Use `/recall` for recent completions. To include a result
+in the next prompt, write “Use task #42 to explain the parser fix.” HQ includes
+up to three explicitly referenced completed tasks from this project.
+
+### Automatic reviews
+
+After tasks report back, HQ batches the reports and asks the original chat
+model in a separate session to compare the results with your request. It can
+summarize, flag missing evidence or assign a read-only follow-up. Only `/run`
+allows automatic editing follow-ups. Set `HQ_COORDINATE=0` on the worker to
+disable these model calls. The Git integration tests run independently.
 
 **Up / Down** in an empty prompt recall your earlier messages in that thread. Each reply
 shows the model that answered.
@@ -136,7 +153,7 @@ Use the top bar or press **1–4** to switch views.
    question still pauses linked work after archiving. A **Proposed** question
    never pauses work.
    Press **m** to open the active inbox or run `hq inbox` from the shell.
-3. **Operations:** see every assignment, state and latest activity or result. Enter opens
+3. **Agents:** see every assignment, state and latest activity or result. Enter opens
    work details: the summary and live log (**f** switches between them). The summary distinguishes the model sent to the CLI
    from model metadata reported by OpenCode. When no metadata is emitted, the
    reported model is unknown. Changing HQ settings does not relabel a run.
@@ -146,13 +163,12 @@ Use the top bar or press **1–4** to switch views.
    long inputs are collapsed to a few lines; **x** expands or collapses them all, and
    **j/k**, **gg/G**, **Ctrl-D/U** scroll. The view follows new events until you scroll up;
    **G** resumes following. **q**, **Esc** or **l** go back.
-   Press **v** for decision history. Enter inspects or overrides a recorded choice;
-   an override changes future guidance, not past actions. **a** edits HQ settings.
-4. **Archive:** everything you archived from Inbox or Operations, grouped as work,
-   decisions and reports. **r** restores the selected item to where it came from.
-   Nothing in the Archive is deleted.
-**Context** (no tab): company facts, objectives, instructions, preferences, your
-   decisions and optional **Knowledge** entries for Learn are managed through HQ chat.
+   **a** edits HQ settings.
+4. **Archive** includes answered decisions automatically, alongside archived work,
+   reports and unanswered questions. Press **4**, then **v** for decision history.
+
+**Context** (no tab): company facts, objectives, instructions, preferences and your
+   decisions are managed through HQ chat.
    The editor (add, edit, history, archive, restore) is still available through the
    unadvertised `/context` chat command. **Ctrl+S** saves a form.
 
@@ -165,17 +181,37 @@ HQ stops the worker process group when it reports a Required decision. A linked
 question raised in chat can also hold an assignment before dispatch. Answer the
 last required question to resume with current Context, or choose to keep it paused.
 
-Shared context applies across directories in the same `HQ_HOME` on the next chat
-turn or worker run. Linked answers and retry guidance default to that task only;
-choose the shared option to make them apply more broadly. Archiving removes an
-entry from active context, not historical conversations, logs or the decision ledger.
+Primary chat sees shared Context across directories in one `HQ_HOME`. When
+assigning work it selects applicable entries with `context_ids`. The assignment
+receipt lists them. Workers receive the selected entries, task-specific guidance,
+linked decisions, the assigned objective and prerequisite results. Edits and
+archives to selected entries apply on retry. Shared guidance and answers stay
+linked to the originating task. Put essential constraints in the assignment
+itself or link a Required decision when progress must wait for a choice.
 
-### Reading Inbox, Operations and Archive
+### Reading Inbox, Agents and Archive
 
 Select an item with **j/k**, arrows or a click. Its full text appears beside
 the list, or below it in terminals narrower than 94 columns. Use **J/K** or the
 mouse wheel to scroll the reading pane. The line under the list shows only the keys
-the selected item accepts; click one to use it. **Enter** still opens the original discussion or work
+the selected item accepts. Click one to use it. **Enter** opens the decision form or linked work.
+
+### Investigating an archived item
+
+Click **All**, **Decisions**, **Work**, **Reports** or **Questions** to filter the
+list. **v** cycles through the filters. **/** searches the current view, including
+answers, reasons, report bodies and linked task names. Use **n** and **N** to
+move between matches. Select **All** to search across categories.
+
+Select a decision to read the answer and available context. **w** opens linked
+work. **Enter** lets you change an answer for future work. Saving a change
+doesn't undo earlier actions. Decisions linked to archived tasks are read-only
+until you restore the task. Archived questions can still pause active work.
+
+Open archived work with **Enter** to inspect the task and its logs without
+restoring it. **r** restores manually archived items when the action is shown.
+Decisions remain in history after being restored to Inbox.
+
 ### Reports
 
 Each run ends with one report from the agent, written like a short email:
@@ -193,14 +229,13 @@ rest is the reading pane. Nothing is filtered or rewritten. The status word is t
 only part HQ reads: `done` finishes the task, `blocked` and `needs-you` stop it
 under **Needs you**. Agents may recommend an option when they ask you something.
 To follow up, open the task's session yourself (Enter, then the **Session** button),
-then retry or accept the task in Operations. A run that ends without a report gets
+then retry or accept the task in Agents. A run that ends without a report gets
 a plain note saying so, and a refused action gets a "Needs permission" note naming it.
-Inside Learn, **w** opens the linked work.
 
 ### Manage work and your inbox
 
-In Operations, press **p** on a task or historical decision to add it to Inbox.
-It remains in Operations. Adding the same item twice won't duplicate it.
+In Agents, press **p** on a task to add it to Inbox.
+It remains in Agents. Adding the same item twice won't duplicate it.
 If a required question is holding up a task, adding the task brings its questions
 back. Archived inbox items stay archived across reconnects; a new blocker or review
 can surface again.
@@ -212,29 +247,9 @@ one you want to archive, archive those dependents first. In **Archive**, **r**
 restores a task without restarting it. Archiving preserves logs, files and saved
 Context.
 
-### Learn: chat about one task
-
-From **Inbox**, press Enter on a question, or press **e** on any item in Inbox or
-Operations, including completed work. Learn opens in the **Chat** tab as a chat about
-that item (a task, or a finding or decision linked to one): its evidence at the top,
-the conversation below, and the same prompt box. **Esc** (or click **× HQ**) returns to
-the main HQ chat; each thread keeps its own draft.
-
-For work that already has a session, Learn talks directly to that worker. A message
-waits for a running task to finish. Instructions can modify the checkout and the
-worker can update its result. For work that hasn't started, messages become
-instructions for the first run. A required question instead opens a separate,
-read-only discussion. Only Decide can release the hold. Standalone decisions
-also use a read-only conversation.
-
-Press **w** to inspect the linked work and its log, **d** to answer the open decision
-(only the decision form records a choice), and **K** to add learning background
-(**Knowledge** notes, managed through HQ chat, used only by Learn). Learn replies are
-shown as returned; `HQ_TASK`, `HQ_DECISION` and `HQ_CONTEXT` lines in them have no effect.
-
 ### Keyboard
 
-Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the current search.
+Press **?** for the shortcut sheet. The status bar shows Normal, Insert or the current search.
 
 | Keys | Action |
 | --- | --- |
@@ -243,32 +258,30 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
-| `e` | Learn about selected work, a report or a decision |
-| `v` in Operations | Toggle work / decision history |
-| `p`, `s`, `x` in Operations | Add to Inbox, stop, archive |
+| `v` in Archive | Cycle through All, Decisions, Work, Reports and Questions |
+| `w` on a decision in Archive | Inspect the linked task |
+| `p`, `s`, `x` in Agents | Add to Inbox, stop, archive |
 | `d`, `x` in Inbox | Decide, archive |
-| `r` in Archive | Restore to Inbox or Operations |
-| `i` in a Learn thread | Ask a question, or tell the task's agent what to do (relayed) |
-| `w`, `d`, `K`, `Esc` in a Learn thread | Inspect linked work, decision form, learning background, back to HQ |
+| `r` in Archive | Restore to Inbox or Agents |
 | `y` | Copy the latest reply (Chat) or the summary / log (work details) |
 | `Up` / `Down`, `Tab`, `Ctrl-X` in chat | Recall messages, complete a `/command`, stop the reply |
 | Mouse | Click tabs, key hints and status counts; double-click opens a row; Shift+drag selects text |
 | `f` in work details | Switch scrolling between the summary and live log |
 | `l` in work details | Watch the agent's full session live, read only (`x` expand results, `G` follow, `q` back) |
-| `s`, `r`, `d`, `c` in work details | Stop, guide / retry, answer a linked Required decision, cancel instructions pending from Learn |
+| `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
-| `?` | Open this shortcut sheet. The Chat view has no hint row under the composer; a dim `? keys` sits in the status bar after the Inbox, running and queued counts (clickable) |
-| `Ctrl-T` | Choose model in chat, HQ settings or new task form |
+| `?` | Open this shortcut sheet. The Chat view has no hint row under the composer; the status bar keeps `? Keys` and the connection visible, with clickable counts when space allows |
+| `Ctrl-T` | Choose a model in chat or HQ settings |
 | `b`, `m`, `u` | Toggle briefing, open Inbox, show notifications |
 | `Ctrl-C` | Copy selected text, or do nothing when nothing is selected. Use Esc then q to quit. |
 | `Ctrl-Z`, `fg` | Suspend UI, then resume from a job-control shell |
-| `o`, `a`, `n` | Create in current view, worker settings, new task when not searching |
+| `o`, `a` | Add a decision or context in its view, open HQ settings |
+| `b` in isolated work details | Review the branch and diff, commit, merge or accept |
 | `Ctrl-J` / `Ctrl-K`, `Ctrl-S` | Next / previous form field, save |
 | `Esc` | Leave the prompt, cancel a form, or return from details |
 
-On an empty briefing `/` also starts a chat. Assign an existing local directory to
-each task. The worker uses that directory's OpenCode configuration and your account's
+On an empty briefing `/` also starts a chat. Start HQ in the project directory. The worker uses that directory's OpenCode configuration and your account's
 connections. Each assignment has its own execution session.
 
 Flow: `queued → running → done` when the worker reports completion with an evidence
@@ -294,15 +307,74 @@ Multiple agents run concurrently (three by default). HQ can queue independent
 read-only inspections together using OpenCode plan mode without `--auto`.
 Other assignments take exclusive access to overlapping paths and the same Git checkout.
 Dependent assignments wait until all prerequisites are done and receive their summaries.
-Blocked or review items hold dependents until resolved. For parallel code edits, create your own worktrees
-and assign their paths:
+Blocked or review items hold dependents until resolved.
 
-```bash
-git -C ~/my-project worktree add -b agent/research ~/worktrees/research
-```
+### Review isolated work in Agents
+
+In primary chat, try “Fix the parser and update the docs as two independent
+tasks in separate worktrees.” Look for `isolated hq/task-N` on each receipt.
+Chat is instructed to prefer isolation for independent Git edits. A task without
+that label runs in the project directory. Repeating a task with different isolation
+or verification settings gives an error. Give distinct assignments distinct titles.
+
+The worker needs a clean project on a named branch, Git 2.38+ for divergent merges,
+and a Git identity for commits. It creates `$HQ_HOME/worktrees/N` from the current
+commit at dispatch. The original branch is the integration target.
+
+1. Open the task in **Agents** and press **b**. Check the branch, destination,
+   files and diff. **Include new files** marks all listed untracked files for diff
+   review. Move or ignore unwanted files first. Nothing is committed by this step.
+2. **Commit changes** commits tracked changes and staged files in the task checkout.
+   **Test and merge** runs the project checks in a temporary detached worktree
+   containing the proposed commit. If they pass and neither branch changed, HQ
+   fast-forwards the target to that exact commit. Divergent histories get a
+   two-parent commit. HQ never pushes. On conflict, merge the target into the
+   task branch in its checkout, resolve, commit and refresh.
+3. **Accept integrated work** checks that both checkouts are clean, the target
+   contains the task commit and the current revision passed. Use **Run tests**
+   after a manual merge or a change to the target or test command. Squash
+   merges and cherry-picks alone cannot satisfy this ancestry check. Requested
+   independent verification still holds downstream work until the reviewer finishes.
+4. Once verification finishes, **Remove worktree** frees the clean checkout and
+   retains its branch. Reopen Git review to restore it. HQ refuses cleanup when ignored files are present.
+
+On SSH these operations run on the server. A changed preview needs a refresh.
+For older isolated tasks, confirm the target branch in Git review first.
 
 These locks coordinate one HQ queue. Plan permissions are not an OS sandbox;
 avoid granting write access to plan or directing agents outside their assigned paths.
+
+### Integration tests
+
+HQ looks for a root package test script, Cargo workspace, Go module and Python
+tests under `tests/`. It runs the detected suites in sequence with a shared
+10-minute timeout. For a monorepo, custom setup or a different runner, set one
+command in the project's local Git configuration on the machine running HQ.
+
+```bash
+git config --local hq.testCommand 'bash scripts/ci.sh'
+```
+
+The override replaces detection. HQ passes arguments directly, so put multi-step
+setup and test commands in the script. To restore detection, run
+`git config --local --unset hq.testCommand`. Python checks use the project's
+`.venv/bin/python` if present. HQ does not install dependencies or copy ignored
+files into the checkout. Only test code you trust. Commands run with your
+permissions and can access external services and shared Git metadata.
+
+Missing suites, failing commands, timeouts and changes to tracked files stop the
+merge. Git review shows the failure and the end of the test output when available.
+Fix the issue and refresh the review to try again. Acceptance remains a separate
+decision even when the tests pass.
+
+### Usage recovery
+
+HQ stores reported usage in SQLite and keeps pending writes in
+`$HQ_HOME/pending-usage`. The worker and `/usage` retry them. A pending warning
+means totals are incomplete. Preserve this folder alongside the database in backups.
+Stable OpenCode step IDs and Claude result IDs prevent duplicate charges in the
+local totals. Identical events without IDs can represent separate model calls.
+Interactive sessions outside the worker and unreported usage are excluded.
 
 ## Subscription or API key?
 
@@ -448,7 +520,7 @@ Back up the data directory with the worker stopped. OpenCode owns its own sessio
 
 Code map: `store.py` persistence; `memory.py` context and decisions; `worker.py` execution;
 `backends.py` OpenCode / Claude Code commands and event translation; `chat.py` delegation; `ui.py` views/forms;
-`learning.py` and `study.py` Learn chat, instruction relay and its UI; `cloud.py` and `bridge.py` SSH transport;
+`cloud.py` and `bridge.py` SSH transport;
 `cli.py` startup; `deploy/hq.service` hosting.
 
 ## Verify

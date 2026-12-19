@@ -11,7 +11,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from textual import events
 
-from hq import chat, learning, store, study
+from hq import chat, store
 from hq.ui import ACCENT, DIM, GUTTER, HQ, HQ_MARK, TEXT, USER_BG, conversation, split_receipts
 
 ANSWER = (
@@ -215,85 +215,3 @@ class ChatStyle(unittest.IsolatedAsyncioTestCase):
                 for segment in strip:
                     bg = segment.style.bgcolor if segment.style else None
                     self.assertTrue(bg is None or bg.is_default, (bg, segment))
-
-
-def learn_turn(**kw):
-    return turn(**{"question": "Use cache?", "mode": "ask", **kw})
-
-
-def sgr_before(styled, text):
-    """The escape codes that open the run of `text` on its line."""
-    import re
-    line = next(l for l in styled.splitlines() if text in l)
-    return re.search(r"((?:\x1b\[[\d;]*m)+)" + re.escape(text), line).group(1)
-
-
-class LearnStyle(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        env = patch.dict(os.environ, HQ_HOME=temp.name)
-        env.start()
-        self.addCleanup(env.stop)
-        store.seed()
-
-    def test_learn_user_text_matches_chat_highlight(self):
-        content, _ = study.discussion([learn_turn()])
-        console = Console(width=80, record=True, force_terminal=True, color_system="truecolor", file=io.StringIO())
-        for item in content:
-            console.print(item)
-        plain, styled = console.export_text(clear=False), console.export_text(styles=True)
-        user = next(l for l in plain.splitlines() if "Use cache?" in l)
-        self.assertTrue(user.startswith("> "), user)
-        self.assertEqual(user.index("Use cache?"), GUTTER)
-        # Same highlight run as a Chat user message.
-        _, chat_styled = render([turn(question="Use cache?")])
-        self.assertIn("48;5;236", sgr_before(styled, "Use cache?"))
-        self.assertEqual(sgr_before(styled, "Use cache?"), sgr_before(chat_styled, "Use cache?"))
-        # HQ's lesson label is not highlighted.
-        label = next(l for l in styled.splitlines() if "Learn" in l and "Use cache?" not in l)
-        self.assertNotIn("48;", label)
-
-    def test_learn_question_and_reply_stay_distinct(self):
-        older = learn_turn(question="Second?", answer="Plain reply here")
-        content, _ = study.discussion([learn_turn(), older])
-        console = Console(width=80, record=True, force_terminal=True, color_system="truecolor", file=io.StringIO())
-        for item in content:
-            console.print(item)
-        plain, styled = console.export_text(clear=False), console.export_text(styles=True)
-        reply = next(l for l in plain.splitlines() if "Plain reply here" in l)
-        self.assertFalse(reply.startswith("> "))
-        self.assertNotIn("48;", next(l for l in styled.splitlines() if "Plain reply here" in l))
-        self.assertTrue(next(l for l in plain.splitlines() if "Second?" in l).startswith("> "))
-
-    def test_learn_highlight_contrast(self):
-        # Default text (terminal foreground) on the highlight; #2d2d2d is the spec value,
-        # #303030 is what the Chat highlight `on grey19` resolves to.
-        for bg in ("#2d2d2d", "#303030"):
-            self.assertGreaterEqual(contrast("#ffffff", bg), 4.5, bg)
-
-    async def test_learn_user_text_in_app_at_sizes(self):
-        for size in ((64, 20), (80, 24), (140, 45)):
-            app = HQ()
-            with patch("hq.ui.ensure_worker"):
-                async with app.run_test(size=size) as pilot:
-                    await pilot.pause()
-                    if size == (64, 20):
-                        store.execute(
-                            """INSERT INTO tasks(title,agent_id,directory,criteria,status,session)
-                               VALUES('Lookup',1,?,'Measure p95','running','s')""",
-                            (os.environ["HQ_HOME"],),
-                        )
-                    store.execute("UPDATE turns SET status='sent' WHERE status IN ('queued','running','stopping')")
-                    learning.send("task:1", "Use cache?")
-                    app.learn("task:1")
-                    await pilot.pause()
-                    text = visible(app)
-                    self.assertIn("> Use cache?", text, size)
-                    strips = app.screen._compositor.render_strips()
-                    self.assertTrue(all(strip.cell_length <= size[0] for strip in strips), size)
-                    row = next(s for s in strips if "Use cache?" in s.text)
-                    bg = [seg.style.bgcolor.name for seg in row if seg.style and "Use cache?" in seg.text]
-                    self.assertEqual(bg, ["grey19"], size)
-                    self.assertTrue(row.cell_length <= size[0])
-

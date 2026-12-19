@@ -58,7 +58,7 @@ class HiddenContext(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertIn("Context", visible(app))
 
-    def test_active_context_still_reaches_chat_and_worker(self):
+    def test_shared_context_reaches_chat_and_only_selected_workers(self):
         store.execute(
             "INSERT INTO context(category,body,involvement,source) VALUES('Instruction','Zebra-marker rule','Handle it','test')"
         )
@@ -66,4 +66,8 @@ class HiddenContext(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Zebra-marker rule", chat.context(turn))
         task = {"id": 1, "name": "A", "instructions": "x", "title": "t", "objective": "o",
                 "decisions": "", "criteria": "c", "note": ""}
-        self.assertIn("Zebra-marker rule", worker.task_prompt(task))
+        self.assertNotIn("Zebra-marker rule", worker.task_prompt(task))
+        with store.connect() as db:
+            chat.delegate(db, dict(turn, agent_id=1),
+                          'HQ_TASK {"title":"t","criteria":"c","context_ids":[1]}')
+        self.assertIn("Zebra-marker rule", worker.task_prompt(store.claim()))

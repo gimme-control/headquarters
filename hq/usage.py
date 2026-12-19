@@ -1,4 +1,4 @@
-"""Token and cost accounting for every model call HQ makes: chat, Learn and tasks.
+"""Token and cost accounting for every model call HQ makes: chat and tasks.
 
 Each row is one OpenCode step or one Claude Code run per model, never a running total.
 OpenCode reports a step on `step_finish`, also in resumed sessions. Claude Code reports a
@@ -12,13 +12,19 @@ lower bound and cost is unknown (`partial`). Costs are what the CLI reports; sub
 or free models may report $0.
 """
 
+import json
+import logging
+import os
 import re
 import sqlite3
+import tempfile
+import uuid
 from datetime import date, datetime, time, timezone
 
 from . import backends, store
 
-SOURCES = ("chat", "learn", "task")
+logger = logging.getLogger(__name__)
+
 FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write")
 PERIODS = {
     "today": "date(at,'localtime')=date('now','localtime')",
@@ -74,7 +80,11 @@ def from_opencode(data):
         "cache_write": _int(cache.get("write")),
         "cost": _cost(part.get("cost")),
     }
-    return usage if any(usage.values()) else None
+    if not any(usage.values()):
+        return None
+    if key := part.get("id") or data.get("id"):
+        usage["event_id"] = key
+    return usage
 
 
 def _per_model(value):
@@ -105,6 +115,8 @@ class ClaudeRun:
     """Usage of one Claude Code process, collected from its stream-json events."""
 
     def __init__(self):
+        self.run_id = uuid.uuid4().hex
+        self.result_ids = set()
         self.version = None
         self.session = ""
         self.reported = {}  # model -> per-run usage from result events
@@ -129,6 +141,11 @@ class ClaudeRun:
                     "reasoning": 0, "cache_read": _int(u.get("cache_read_input_tokens")),
                     "cache_write": _int(u.get("cache_creation_input_tokens")), "cost": 0.0})
         elif kind == "result":
+            result_id = data.get("uuid") or data.get("id")
+            if isinstance(result_id, str) and result_id:
+                if result_id in self.result_ids:
+                    return
+                self.result_ids.add(result_id)
             since = data.get("model_usage_since_last_result")
             u = data.get("usage") if isinstance(data.get("usage"), dict) else {}
             if isinstance(since, dict):
@@ -174,48 +191,94 @@ def total(usage):
     return sum(usage[k] for k in FIELDS)
 
 
-def _insert(db, source, ref, directory, model, usage, session, basis):
-    db.execute(
+def _insert(db, source, ref, directory, model, usage, session, basis, event_key, at):
+    cur = db.execute(
         """INSERT INTO usage(source,ref,directory,model,input,output,reasoning,
-           cache_read,cache_write,cost,session,calls,basis) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           cache_read,cache_write,cost,session,calls,basis,event_key,at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
         (source, ref, directory, model or "default", *(usage[k] for k in FIELDS), usage["cost"],
-         session or "", usage.get("calls", 1), basis),
+         session or "", usage.get("calls", 1), basis, event_key, at),
     )
+    if not cur.rowcount:
+        return
     table = "tasks" if source == "task" else "turns"
     db.execute(f"UPDATE {table} SET tokens=tokens+?,cost=cost+? WHERE id=?",
                (total(usage), usage["cost"], ref))
 
 
-def record(source, ref, directory, model, usage, session="", basis="step"):
-    """Store one usage entry and add it to the running totals of its turn or task."""
-    try:
-        with store.connect() as db:
-            _insert(db, source, ref, directory, model, usage, session, basis)
-    except sqlite3.Error:
-        pass  # Accounting must never fail the run it is measuring.
-
-
-def record_run(source, ref, directory, run, fallback_model=""):
-    """Store a finished Claude Code run. Session totals are reduced by what is already
-    recorded, inside the same transaction, so a concurrent writer can't double count."""
-    try:
-        with store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-
-            def recorded(model):
-                if not run.session:
-                    return empty()
+def _save(packet):
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        for model, spent, basis in packet["entries"]:
+            key = json.dumps([packet["key"], model if basis != "step" else "", basis])
+            if basis == "cumulative":
                 row = db.execute(
                     f"""SELECT {",".join(f"coalesce(sum({k}),0)" for k in FIELDS)},coalesce(sum(cost),0)
                         FROM usage WHERE session=? AND model=?""",
-                    (run.session, backends.CLAUDE + model)).fetchone()
-                return dict(zip((*FIELDS, "cost"), row))
+                    (packet["session"], model)).fetchone()
+                spent = subtract(spent, dict(zip((*FIELDS, "cost"), row))) | {"calls": spent["calls"]}
+                if not total(spent) and not spent["cost"]:
+                    continue
+                basis = "run"
+            _insert(db, packet["source"], packet["ref"], packet["directory"], model,
+                    spent, packet["session"], basis, key, packet["at"])
 
-            for model, spent, basis in run.entries(recorded):
-                name = backends.CLAUDE + model if model else fallback_model
-                _insert(db, source, ref, directory, name, spent, run.session, basis)
-    except Exception:  # noqa: BLE001 - accounting must never fail the run it is measuring
-        pass
+
+def pending():
+    return sorted((store.home() / "pending-usage").glob("*.json"))
+
+
+def recover():
+    """Replay oldest first so resumed session totals see earlier runs. Safe across processes."""
+    for path in pending():
+        try:
+            packet = json.loads(path.read_text())
+            _save(packet)
+            path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue  # Another process finished this packet.
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+            logger.exception("Usage pending in %s", path)
+            return False
+    return True
+
+
+def _queue(source, ref, directory, session, key, entries):
+    # Publish atomically before writing SQLite. A crash after commit can replay harmlessly.
+    now = datetime.now(timezone.utc)
+    packet = dict(source=source, ref=ref, directory=str(directory), session=session,
+                  key=key, entries=entries, at=now.strftime("%Y-%m-%d %H:%M:%S"))
+    folder = store.home() / "pending-usage"
+    try:
+        folder.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as out:
+            json.dump(packet, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(out.name, folder / (now.strftime("%Y%m%d%H%M%S%f") + uuid.uuid4().hex + ".json"))
+    except OSError:
+        logger.exception("Cannot spool usage. Writing directly to SQLite.")
+        _save(packet)  # Surface a dual storage failure to the worker.
+        return
+    recover()
+
+
+def record(source, ref, directory, model, usage, session="", basis="step", *, event_id=None):
+    key = ["opencode", session, event_id or usage.get("event_id") or uuid.uuid4().hex]
+    _queue(source, ref, directory, session, key, [(model, usage, basis)])
+
+
+def record_run(source, ref, directory, run, fallback_model=""):
+    # Delay subtraction until replay, under the same transaction as insertion.
+    cumulative = run.session and (run.version is None or run.version >= RESTORES_TOTALS)
+    entries = []
+    for model, spent, basis in run.entries(lambda _: empty()):
+        if cumulative and model in run.totals and basis == "run":
+            basis = "cumulative"
+        entries.append((backends.CLAUDE + model if model else fallback_model, spent, basis))
+    if entries:
+        key = ["claude", run.session, sorted(run.result_ids) or run.run_id]
+        _queue(source, ref, directory, run.session, key, entries)
 
 
 def migrate(db):
@@ -233,7 +296,7 @@ def migrate(db):
             continue
         if row["source"] == "task":
             found = db.execute("SELECT session FROM tasks WHERE id=?", (row["ref"],)).fetchone()
-        else:  # Learn on linked work runs in the task's own session.
+        else:  # Historical linked turns could share the task session.
             found = db.execute("""SELECT coalesce(nullif(t.session,''),k.session) FROM turns t
                 LEFT JOIN tasks k ON k.id=t.task_id WHERE t.id=?""", (row["ref"],)).fetchone()
         session = (found[0] if found else "") or ""
@@ -257,7 +320,7 @@ def migrate(db):
                        (*(spent[k] for k in (*FIELDS, "cost")), session, row["id"]))
             touched.add(("tasks" if row["source"] == "task" else "turns", row["ref"]))
     for table, ref in touched:
-        sources = "source='task'" if table == "tasks" else "source IN ('chat','learn')"
+        sources = "source='task'" if table == "tasks" else "source!='task'"
         db.execute(f"""UPDATE {table} SET
             tokens=(SELECT coalesce(sum({"+".join(FIELDS)}),0) FROM usage WHERE ref=? AND {sources}),
             cost=(SELECT coalesce(sum(cost),0) FROM usage WHERE ref=? AND {sources}) WHERE id=?""",

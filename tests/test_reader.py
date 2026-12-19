@@ -149,8 +149,8 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             tasks = app.query_one("#task-table")
             self.assertEqual(app.selected_key("tasks"), "1")
             hints = str(app.query_one("#hints-tasks").renderable)
-            self.assertIn("s stop", hints)
-            self.assertNotIn("x archive", hints)
+            self.assertIn("s Stop", hints)
+            self.assertNotIn("x Archive", hints)
             await pilot.press("x")  # running work cannot be archived
             await pilot.pause()
             self.assertEqual(tasks.row_count, 2)

@@ -7,8 +7,8 @@ state. Closing a client does not end a request.
 ## Execution
 
 1. Chat records a request. Each assignment stores the originating turn ID.
-   A manual assignment gets a private root record. Existing pre-upgrade tasks
-   have no root and continue under the original scheduling rules.
+   New assignments start in the primary conversation. Automatic reviews and
+   verifiers inherit that request. Legacy records remain readable.
 2. SQLite claims runnable tasks under a write transaction. Parent results,
    open decisions, active workspace leases and task conversations affect
    eligibility. Separate Git worktrees let independent writers run together.
@@ -26,7 +26,10 @@ state. Closing a client does not end a request.
 ## Context and cost
 
 Chat sends state deltas to resumed sessions and periodically refreshes its
-snapshot. Task retries send changed instructions. Each request's automatic
+snapshot. Completed tasks are fetched only by explicit task references.
+The local `/recall` search uses the project directory and never starts a model.
+Assignments link selected shared entries through `task_context`. Retries send
+only changes to those entries and the task's own instructions. Each request's automatic
 reviews use a separate provider session, bounded reports and recent context.
 The full underlying logs stay on the worker. They can contain sensitive data.
 The dashboard does not send raw logs to every model. Provider-side caching,
@@ -39,6 +42,10 @@ it still reports that run; if it never does, the calls already seen are kept as
 `partial` (input and cache exact, output and cost missing). Rows written before
 this (session totals) are converted on startup. Interactive Sessions opened
 outside the worker are not recorded.
+
+Each usage packet goes through a private disk queue. SQLite inserts its unique
+event key and increments the owner totals in one transaction. Replaying a packet
+after commit leaves both unchanged. Pending packets pause automatic reviews.
 
 Usage limits cover new automatic reviews and follow-up assignments, checked
 between calls. They cannot interrupt in-flight work or estimate unreported
@@ -57,8 +64,15 @@ Only an explicit recorded answer can release the hold.
 Verification is optional. When requested at assignment time, HQ creates an
 independent read-only reviewer and makes later dependent assignments wait for
 both tasks. The reviewer inspects the original criteria, claim and log excerpt.
-For isolated edits, review and integrate the checkout manually before accepting
-the task. The independent reviewer runs after acceptance, so retain the worktree
+For isolated edits, Git review records the branch and base on dispatch. Git
+computes divergent merges with `merge-tree --write-tree` before the local branch
+moves. A detached worktree tests the candidate while the queue stays writable.
+HQ then reacquires the write transaction, checks the preview, branch tips and
+active jobs again, and advances the target to the tested commit only on success.
+Acceptance requires clean checkouts, proof that the task tip is an ancestor of
+the target HEAD and a passing result for those commits and test configuration.
+Manual merges use the same test gate. The accepted target SHA is saved separately
+from the worker report. The independent reviewer runs after acceptance, so retain the worktree
 until verification ends. Worktrees share Git metadata, credentials and machine
 resources. They separate file edits but do not confine a process.
 

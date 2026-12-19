@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hq import chat, coordinator, learning, store, workspaces
+from hq import chat, coordinator, store, workspaces
 
 RESULT = "HQ_REPORT done\nSubject: Latency 42 ms\nMeasured in out.csv. Limits: LAN only."
 
@@ -100,7 +100,7 @@ class Coordination(unittest.IsolatedAsyncioTestCase):
         store.transition(1, "blocked", report=[RESULT])
         self.assertIsNone(coordinator.wake(0))
         store.transition(store.claim()["id"], "review", report=[RESULT])
-        chat.clear("", 1, str(self.path))
+        chat.clear(1, str(self.path))
         self.assertIsNone(coordinator.wake(0))
 
     async def test_newer_instructions_stop_expansion(self):
@@ -140,12 +140,44 @@ class Coordination(unittest.IsolatedAsyncioTestCase):
             "HQ_REPORT blocked\nSubject: Missing baseline"])
         self.assertIsNone(store.claim())
 
+    async def test_parent_retry_requires_a_fresh_check_before_dependents_run(self):
+        await self.reply(self.job("A", verify=True, key="a"),
+                         self.job("B", depends_on=["a"]))
+        store.transition(store.claim()["id"], "review", report=[RESULT])
+        check = store.claim()
+        with self.assertRaisesRegex(ValueError, "verification"):
+            store.transition(1, "queued")
+        store.execute("UPDATE tasks SET session='old-verdict' WHERE id=?", (check["id"],))
+        store.transition(check["id"], "review", report=[RESULT])
+
+        store.transition(1, "queued", "Change the implementation")
+        self.assertEqual(store.claim()["id"], 1)
+        self.assertIsNone(store.claim())
+        store.transition(1, "review", report=[RESULT])
+        fresh = store.claim()
+        self.assertEqual(fresh["id"], check["id"])
+        self.assertEqual(fresh["session"], "")
+        self.assertIsNone(store.claim())
+        store.transition(fresh["id"], "review", report=[RESULT])
+        self.assertEqual(store.claim()["title"], "B")
+
+    async def test_retry_cannot_bypass_an_archived_required_check(self):
+        await self.reply(self.job("A", verify=True))
+        store.transition(store.claim()["id"], "review", report=[RESULT])
+        store.transition(store.claim()["id"], "review", report=[RESULT])
+        store.trash(2)
+        with self.assertRaisesRegex(ValueError, "Restore verification"):
+            store.transition(1, "queued")
+        store.trash(2, restore=True)
+        store.transition(1, "queued")
+        self.assertEqual(store.rows("SELECT status FROM tasks WHERE id=2")[0]["status"], "queued")
+
     async def test_budget_and_failure_retry_keep_original_packets(self):
         await self.reply(self.job("A"))
         store.transition(store.claim()["id"], "review", report=[RESULT])
         turn = coordinator.wake(0)
         store.execute("UPDATE turns SET status='failed' WHERE id=?", (turn,))
-        chat.retry("", 1, str(self.path))
+        chat.retry(1, str(self.path))
         prompt, _ = await self.reply(self.job("Check", read_only=True))
         self.assertIn("LAN only", prompt)
         store.execute("UPDATE turns SET tokens=200000 WHERE id=?", (turn,))
@@ -165,18 +197,6 @@ class Coordination(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(edit["spawned"])
         self.assertTrue(Path(edit["worktree"]).is_relative_to(store.home()))
         self.assertNotEqual(edit["worktree"], str(self.path))
-
-    async def test_occupied_workspace_excludes_learn(self):
-        await self.reply(self.job("A"), self.job("B"))
-        store.claim()
-        store.execute("UPDATE tasks SET status='done',session='old' WHERE id=2")
-        learning.send("task:2", "edit")
-        self.assertIsNone(store.claim_turn())
-        store.transition(1, "review")
-        self.assertEqual(store.claim_turn()["task_id"], 2)
-        store.transition(1, "queued")
-        self.assertIsNone(store.claim())
-
 
 
 class OldSQLite(unittest.TestCase):

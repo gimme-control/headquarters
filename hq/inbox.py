@@ -92,8 +92,8 @@ def update(key, add):
 
 
 def snapshot(rows, directory, cap=25, task_cap=40, dismissed_cap=5):
-    """Compact read-only view of Inbox and Operations for chat context (bounded)."""
-    tasks = rows("SELECT * FROM tasks WHERE directory=? AND deleted=0 ORDER BY id DESC", (directory,))
+    """Compact read-only view of Inbox and Agents for chat context (bounded)."""
+    tasks = rows("SELECT * FROM tasks WHERE directory=? AND deleted=0 AND status!='done' ORDER BY id DESC", (directory,))
     by_id = {t["id"]: t for t in tasks}
     decisions = [d for d in ledger(rows) if not d["task_id"] or d["task_id"] in by_id]
     active, dismissed, _, findings = items(rows, tasks=tasks, decisions=decisions)
@@ -141,7 +141,7 @@ def snapshot(rows, directory, cap=25, task_cap=40, dismissed_cap=5):
         for t in tasks[:task_cap]
     ]
     trashed = rows(
-        "SELECT id,title,status FROM tasks WHERE directory=? AND deleted=1 ORDER BY id DESC",
+        "SELECT id,title,status FROM tasks WHERE directory=? AND deleted=1 AND status!='done' ORDER BY id DESC",
         (directory,),
     )
     return {

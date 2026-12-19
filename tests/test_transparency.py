@@ -31,7 +31,12 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         )
 
     def fake(self, events, wait=False):
-        self.exe.write_text("#!/usr/bin/env python3\nimport time\n" + "".join(
+        self.exe.write_text("""#!/usr/bin/env python3
+import sys, time
+if sys.argv[1] == 'models':
+    print('test/requested')
+    raise SystemExit
+""" + "".join(
             f"print({json.dumps(event)!r}, flush=True)\n" for event in events
         ) + ("time.sleep(30)\n" if wait else ""))
         self.exe.chmod(0o755)
@@ -53,7 +58,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertIn("grep", visible(app))
                 await pilot.press("enter")
-                for label in ("Agent #1", "test/actual", "running", "grep", "Stop"):
+                for label in ("Agent #1", "test/actual", "Running", "grep", "Stop"):
                     self.assertIn(label, visible(app))
                 await pilot.press("s")
                 self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "stopping")
@@ -134,7 +139,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
     async def test_context_archive_restore_keys_and_scope(self):
         with store.connect() as db:
             memory.remember(db, dict(category="Preference", body="Pricing", involvement="Involve me"), "You")
-        self.task()
+        store.execute("INSERT INTO task_context(task_id,entry) VALUES (?,1)", (self.task(),))
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             app.action_goto("context")
@@ -164,6 +169,8 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         with store.connect() as db:
             for category, level in zip(("Company", "Objective", "Instruction", "Preference"), memory.LEVELS):
                 memory.remember(db, dict(category=category, body=category+" topic", involvement=level), "You")
+            # HQ explicitly selected these entries for this assignment.
+            db.execute("INSERT INTO task_context SELECT ?,id FROM context", (tid,))
         self.exe.write_text("""#!/usr/bin/env python3
 import json, sys
 entries = json.loads(sys.argv[-1].split('Current Context:\\n')[1].splitlines()[0])
@@ -199,7 +206,7 @@ print(json.dumps({'type':'text','part':{'text':json.dumps({e['body']:e.get('invo
     async def test_routing_failure_is_not_a_model_run(self):
         self.task()
         store.execute("UPDATE tasks SET chosen_model='test/missing'")
-        with patch("hq.routing.available_models", return_value=["test/other"]):
+        with patch("hq.routing.inventory", return_value=["test/other"]):
             await worker.run_task(store.claim(), False, 3)
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:

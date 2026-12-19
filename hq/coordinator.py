@@ -2,7 +2,7 @@
 import json
 import os
 
-from . import memos, store
+from . import memos, store, usage
 
 MAX_ROUNDS = 5
 MAX_FOLLOWUPS = 3
@@ -35,6 +35,8 @@ def publish(db, tid, status, note, lines):
 
 def budget_available(db, root):
     """Soft ceiling on provider-reported usage. Check before starting additional work."""
+    if usage.pending():
+        return False
     try:
         limit = int(os.environ.get("HQ_FOLLOWUP_TOKENS", "150000"))
     except ValueError:
@@ -61,7 +63,7 @@ def recover():
 
 def wake(delay=2):
     """Claim a batch and enqueue its turn in the same transaction. No polling inference."""
-    if os.getenv("HQ_COORDINATE", "1") == "0":
+    if usage.pending() or os.getenv("HQ_COORDINATE", "1") == "0":
         return
     with store.connect() as db:
         if not db.execute("SELECT 1 FROM handoffs WHERE turn IS NULL LIMIT 1").fetchone():
@@ -88,7 +90,7 @@ def wake(delay=2):
         if count >= MAX_ROUNDS or not budget_available(db, rid):
             db.execute("UPDATE handoffs SET turn=root WHERE root=? AND turn IS NULL", (rid,))
             db.execute("INSERT INTO notices(message) VALUES (?)",
-                       (f"HQ review limit reached for request #{rid}. Check Operations.",))
+                       (f"HQ review limit reached for request #{rid}. Check Agents.",))
             return
         turn = db.execute("""INSERT INTO turns(agent_id,directory,question,chosen_model,mode,origin)
             VALUES (?,?,'',?,'coordinate',?)""",
@@ -109,9 +111,11 @@ def prompt(turn):
             ORDER BY id DESC LIMIT 20""", (root,))]
         reported = {report["task"] for report in reports}
         work = [r for r in work if r["id"] not in reported]
-        rules = [dict(r) for r in db.execute("""SELECT category,substr(body,1,500) AS body,involvement
+        rules = [dict(r) for r in db.execute("""SELECT id,category,substr(body,1,500) AS body,involvement
             FROM context WHERE task_id IS NULL AND archived=0 AND category!='Knowledge'
-            ORDER BY id DESC LIMIT 16""")]
+            AND id IN (SELECT x.entry FROM task_context x JOIN tasks t ON t.id=x.task_id
+                       WHERE t.origin=? AND t.deleted=0)
+            ORDER BY id DESC LIMIT 16""", (root,))]
         scope = ("You may also assign isolated implementation work within this explicit /run request. "
                  "Use read_only:false. Avoid edits when the previous work still needs integration."
                  if request.startswith("/run ") else "No editing assignments.")
@@ -132,7 +136,7 @@ If something needs the user's decision, say so plainly in your update: the optio
 costs, and which you would pick. Never bypass blocked work. No direct edits, retries, context
 changes or new objectives. Use only this optional single-line JSON action (no markdown):
 HQ_TASK {{"title":"Check result","criteria":"Inspect sources","read_only":true,"verify_task":1}}
-Use the actual task ID. Omit verify_task for new work. {scope}
+Use the actual task ID. Omit verify_task for new work. Pass relevant context_ids from above. {scope}
 Up to {available} more HQ_TASK assignments for this request, only if needed to verify or
 finish the original investigation. For independent verification specify verify_task (task ID)
 to read the same workspace. Do not repeat a verification. If uncertain, ask instead."""
@@ -163,6 +167,12 @@ def validate(db, turn, line):
     if db.execute("""SELECT 1 FROM tasks WHERE origin=? AND
         (status IN ('blocked','stopping') OR deleted=1)""", (root,)).fetchone():
         raise ValueError("Resolve paused work before automatic follow-ups")
+    entries = data.get("context_ids", [])
+    if not isinstance(entries, list) or any(type(entry) is not int or not db.execute(
+            """SELECT 1 FROM task_context x JOIN tasks t ON t.id=x.task_id
+               WHERE t.origin=? AND t.deleted=0 AND x.entry=?""", (root, entry)).fetchone()
+            for entry in entries):
+        raise ValueError("Follow-ups may only reuse Context selected for this request")
     if "verify_task" in data:
         target = data["verify_task"]
         if type(target) is not int or not db.execute("""SELECT 1 FROM tasks WHERE id=?

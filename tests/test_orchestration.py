@@ -223,7 +223,7 @@ else:
             route("p/missing", ["p/only"])
         await self.plan(dict(title="Override", model="test/fast#low"))
         routing._CACHE.clear()
-        with patch("hq.routing.available_models", return_value=["test/deep"]):
+        with patch("hq.routing.inventory", return_value=["test/deep"]):
             await worker.run_task(store.claim(), False, 5)
         self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "blocked")
 

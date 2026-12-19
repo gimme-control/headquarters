@@ -8,21 +8,22 @@ from . import usage
 # One palette for every list, reading pane and the status bar: (glyph, label, colour).
 # ANSI names only, so the terminal theme decides the real colours. Yellow is the HQ accent.
 STATUS = {
-    "needs-you": ("●", "needs you", "red"),
-    "Required": ("●", "needs you", "red"),
-    "blocked": ("✗", "blocked", "red"),
-    "review": ("◆", "ready for review", "yellow"),
-    "Proposed": ("○", "question", "yellow"),
-    "memo": ("◇", "done", "cyan"),
-    "Made": ("✓", "decided", "dim"),
-    "running": ("●", "running", "green"),
-    "stopping": ("●", "stopping", "yellow"),
-    "waiting": ("◌", "waiting", "dim"),
-    "queued": ("○", "queued", "default"),
-    "done": ("✓", "done", "dim"),
-    "work": ("▪", "work", "dim"),
-    "decision": ("○", "decisions", "dim"),
-    "finding": ("◇", "reports", "dim"),
+    "needs-you": ("●", "Needs you", "red"),
+    "Required": ("●", "Needs you", "red"),
+    "blocked": ("●", "Blocked", "red"),
+    "review": ("●", "Ready for review", "yellow"),
+    "Proposed": ("○", "Question", "yellow"),
+    "memo": ("✓", "Done", "cyan"),
+    "Made": ("✓", "Decided", "dim"),
+    "running": ("●", "Running", "green"),
+    "stopping": ("●", "Stopping", "yellow"),
+    "waiting": ("◌", "Waiting", "dim"),
+    "queued": ("○", "Queued", "default"),
+    "done": ("✓", "Done", "dim"),
+    "work": ("▪", "Work", "dim"),
+    "decision": ("✓", "Decisions", "dim"),
+    "question": ("○", "Questions", "yellow"),
+    "finding": ("◇", "Reports", "dim"),
 }
 # Lists group rows under three plain headings (the Archive keeps its own by kind).
 GROUPS = {
@@ -30,7 +31,7 @@ GROUPS = {
     "review": "Needs you", "Proposed": "Needs you",
     "running": "Working", "stopping": "Working", "waiting": "Working", "queued": "Working",
     "memo": "Done", "Made": "Done", "done": "Done",
-    "work": "Work", "decision": "Decisions", "finding": "Reports",
+    "work": "Work", "decision": "Decisions", "finding": "Reports", "question": "Questions",
 }
 ORDER = ("Needs you", "Working", "Done")
 MARK = "▌"  # selected row: thin accent bar on the left
@@ -39,6 +40,10 @@ MARK = "▌"  # selected row: thin accent bar on the left
 def glyph(state):
     mark, _, color = STATUS.get(state, ("·", state, "dim"))
     return Text(mark, color)
+
+
+def label(state):
+    return STATUS[state][1] if state in STATUS else state.capitalize()
 
 
 def group(state):
@@ -50,14 +55,41 @@ def inbox_rows(items):
     return sorted(items, key=lambda row: ORDER.index(group(row[1])))
 
 
-def lines(rows, width=40):
+ARCHIVE_VIEWS = ("All", "Decisions", "Work", "Reports", "Questions")
+
+
+def archive_rows(tasks, decisions, findings, view):
+    """One row per record. The final field holds extra searchable text."""
+    rows = []
+    for tid, task in tasks.items():
+        if task["deleted"] or task["inbox"] < 0:
+            key = f"t{tid}" if task["deleted"] else str(tid)
+            rows.append((key, "work", task["title"],
+                         f"#{tid} {task['status']} {task['note']} {task['criteria']}"))
+    for key, row in findings.items():
+        task = tasks.get(row["task_id"])
+        if task and (row["seen"] or task["deleted"]):
+            rows.append((key, "finding", row["message"],
+                         f"#{task['id']} {task['title']} {row['memo']}"))
+    for key, row in decisions.items():
+        task = tasks.get(row["task_id"])
+        if row["answer"] or row["inbox"] < 0 or (task and task["deleted"]):
+            link = f"#{task['id']} {task['title']}" if task else ""
+            rows.append((key, "decision" if row["answer"] else "question", row["question"],
+                         f"{row['answer']} {row['source']} {row['facts']} {row['options']} {link}"))
+    order = ("work", "finding", "question", "decision")
+    return sorted((r for r in rows if view == "All" or group(r[1]) == view),
+                  key=lambda r: (order.index(r[1]), -int(r[0].lstrip("tu-"))))
+
+
+def lines(rows, width=40, *, grouped=True):
     """List rows: a small dim heading per group, then glyph and title."""
     counts = Counter(group(row[1]) for row in rows)
     previous = None
     for key, state, title, *_ in rows:
         heading = group(state)
         line = Text(no_wrap=True, overflow="ellipsis")
-        if previous != heading:
+        if grouped and previous != heading:
             if previous is not None:
                 line.append("\n")
             line.append(" " + heading, "dim")
@@ -100,26 +132,30 @@ def preview(key, task, decision, finding, questions, model):
     if finding:
         body.append(finding["message"].strip(), "bold")
         state = finding.get("status") or "done"
-        meta(body, STATUS.get(state, ("", state, ""))[1],
+        meta(body, label(state),
              f"from #{task['id']} {task['title']}" if task else "")
         if finding.get("memo"):
             body.append("\n\n" + finding["memo"].strip())
     elif decision:
-        state = "decided" if decision["answer"] else STATUS.get(decision["kind"], ("", "question", ""))[1]
+        state = "Decided" if decision["answer"] else label(decision["kind"])
         body.append(decision["question"], "bold")
-        meta(body, state, decision["source"] if decision["source"] != "You" else "")
+        meta(body, state, decision["source"])
         section(body, "Answer", decision["answer"])
         section(body, "Facts", decision["facts"])
+        reason = decision.get("options")
+        if reason and reason != decision["facts"]:
+            section(body, "Reason" if decision.get("origin_kind") == "Made" else "Options", reason)
         if task:
             section(body, "Work", f"#{task['id']}  {task['title']}")
-            if decision["kind"] == "Required" and not decision["answer"]:
+            if task.get("deleted"):
+                body.append("\nRestore this work to change the decision.", "dim")
+            elif decision["kind"] == "Required" and not decision["answer"]:
                 body.append("\nPaused until you decide", "yellow")
     elif task:
         status = "waiting" if task["status"] == "queued" and task.get("waiting") else task["status"]
-        if task.get("deleted"):
-            status = "archived · " + status
+        display = ("Archived  ·  " if task.get("deleted") else "") + label(status)
         body.append(task["title"], "bold")
-        meta(body, status, f"#{task['id']}", model, usage.brief(task.get("tokens"), task.get("cost")))
+        meta(body, display, f"#{task['id']}", model, usage.brief(task.get("tokens"), task.get("cost")))
         question = questions.get(task["id"])
         if question:
             body.append("\n\n" + question["question"], "yellow")

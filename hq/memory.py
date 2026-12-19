@@ -4,7 +4,7 @@ import json
 
 from . import store
 
-CATEGORIES = ("Company", "Objective", "Instruction", "Preference", "Decision", "Knowledge")
+CATEGORIES = ("Company", "Objective", "Instruction", "Preference", "Decision")
 LEVELS = ("Default", "Handle it", "Keep me informed", "Involve me")
 KINDS = ("Required", "Proposed", "Made")
 
@@ -27,20 +27,19 @@ def text(data, key):
     return value.strip()
 
 
-def active(task_id=None):
+def active(task_id=None, *, scoped=False):
     return store.rows(
         """SELECT c.*,o.metric,o.progress FROM context c LEFT JOIN objectives o ON o.id=c.objective_id
-           WHERE archived=0 AND (task_id IS NULL OR task_id=?) ORDER BY c.id""",
-        (task_id,),
+           WHERE archived=0 AND c.category!='Knowledge' AND (c.task_id=? OR (c.task_id IS NULL AND
+           (?=0 OR c.id IN (SELECT entry FROM task_context WHERE task_id=?))))
+           ORDER BY c.id""", (task_id, scoped, task_id),
     )
 
 
 def entries(task_id=None, *, editable=False):
     """Active Context in compact form. `editable` keeps the id/version chat needs to edit."""
     found = []
-    for e in active(task_id):
-        if e["category"] == "Knowledge":
-            continue
+    for e in active(task_id, scoped=task_id is not None):
         item = {"category": e["category"], "body": e["body"]}
         if e["involvement"] != "Default":
             item["involvement"] = e["involvement"]
@@ -56,13 +55,14 @@ def entries(task_id=None, *, editable=False):
 
 def changed(task_id, since):
     """Context added, edited or archived after revision `since`, for a resumed task."""
-    revised = {r["entry"] for r in store.rows("SELECT DISTINCT entry FROM revisions WHERE id>?",
-                                              (since,))}
+    rows = store.rows("""SELECT c.id,c.archived,c.body FROM context c
+        WHERE c.category!='Knowledge' AND (c.task_id=? OR c.id IN
+        (SELECT entry FROM task_context WHERE task_id=?))
+        AND EXISTS (SELECT 1 FROM revisions r WHERE r.entry=c.id AND r.id>?)""",
+        (task_id, task_id, since))
+    revised = {r["id"] for r in rows}
     current = [e for e in entries(task_id, editable=True) if e["id"] in revised]
-    gone = store.rows(
-        f"""SELECT body FROM context WHERE archived=1 AND (task_id IS NULL OR task_id=?)
-            AND id IN ({",".join("?" * len(revised))})""", (task_id, *revised)
-    ) if revised else []
+    gone = [r for r in rows if r["archived"]]
     for e in current:
         e.pop("id"), e.pop("version")
     return current, [r["body"] for r in gone]
@@ -73,7 +73,7 @@ def prompt(task_id=None, items=None):
     return POLICY + "\nCurrent Context:\n" + json.dumps(items, ensure_ascii=False)
 
 
-def remember(db, data, source, *, task_id=None, objective_id=None, decision_id=None):
+def remember(db, data, source, *, task_id=None, objective_id=None, decision_id=None, link_task=None):
     entry = data.get("id")
     old = None
     if entry is not None:
@@ -113,6 +113,8 @@ def remember(db, data, source, *, task_id=None, objective_id=None, decision_id=N
         (entry, category, body, level, source, task_id, objective_id, archived, decision_id),
     )
     entry = entry or cursor.lastrowid
+    if link_task:
+        db.execute("INSERT INTO task_context(task_id,entry) VALUES (?,?)", (link_task, entry))
     db.execute(
         "INSERT INTO revisions(entry,snapshot,source) VALUES(?,?,?)", (entry, snapshot, source)
     )
@@ -134,8 +136,6 @@ def from_chat(db, turn, data):
         if not row or row["category"] == "Knowledge" or data.get("version") != row["version"]:
             raise ValueError("Stale context reference.")
         data = {**dict(row), **data}
-    if data.get("category") == "Knowledge":
-        raise ValueError("Edit your learning background in Learn or Context.")
     return remember(db, data, f"Chat #{turn['id']} · {quote}")
 
 
@@ -209,7 +209,7 @@ def answer_decision(row, answer, share=False, resume=False):
             db,
             {"category": "Decision", "body": f"{row['question']} → {answer}"},
             source,
-            task_id=None if share else tid,
+            task_id=None if share else tid, link_task=tid if share else None,
             decision_id=row["id"],
         )
         db.execute("INSERT INTO events(message) VALUES(?)", (f"Answered: {row['question']}",))
