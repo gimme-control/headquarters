@@ -49,6 +49,9 @@ class Cloud:
     def apply(self, response):
         with self.db:
             for table, rows in response["tables"].items():
+                # Older bridges still send removed tables such as relays.
+                if table not in self.columns:
+                    continue
                 allowed = self.columns[table]
                 self.db.execute(f"DELETE FROM {table}")
                 if rows:

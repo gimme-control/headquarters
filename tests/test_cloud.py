@@ -33,6 +33,17 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
                        (title, str(self.root), "Measure"))
         await self.cloud.request()
 
+    async def test_sync_ignores_legacy_relay_table(self):
+        self.cloud.apply({
+            "directory": self.cloud.directory,
+            "home": self.cloud.home,
+            "tables": {
+                "relays": [{"id": 1}],
+                "meta": [{"key": "heartbeat", "value": "updated"}],
+            },
+        })
+        self.assertEqual(self.cloud.rows("SELECT value FROM meta"), [{"value": "updated"}])
+
     async def test_remote_actions_and_reconnection(self):
         cloud = self.cloud
         pid = cloud.process.pid
