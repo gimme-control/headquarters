@@ -89,7 +89,7 @@ def initialize(db):
     CREATE TABLE IF NOT EXISTS handoffs (
         id INTEGER PRIMARY KEY, root INTEGER NOT NULL REFERENCES turns(id),
         task INTEGER NOT NULL REFERENCES tasks(id), payload TEXT NOT NULL,
-        created INTEGER DEFAULT (unixepoch()), turn INTEGER REFERENCES turns(id));
+        created INTEGER DEFAULT (CAST(strftime('%s','now') AS INTEGER)), turn INTEGER REFERENCES turns(id));
     CREATE INDEX IF NOT EXISTS pending_handoffs ON handoffs(turn,root);
     CREATE TABLE IF NOT EXISTS usage (
         id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -100,6 +100,15 @@ def initialize(db):
     CREATE INDEX IF NOT EXISTS usage_at ON usage(at);
     """)
     db.execute("BEGIN IMMEDIATE")
+    # unixepoch() needs SQLite 3.38+; older servers (Ubuntu 22.04 ships 3.37) reject any
+    # insert that uses it as a default. A column default can't be altered, so rebuild.
+    sql = db.execute("SELECT sql FROM sqlite_master WHERE name='handoffs'").fetchone()[0]
+    if "unixepoch" in sql:
+        db.execute("ALTER TABLE handoffs RENAME TO handoffs_old")
+        db.execute(sql.replace("unixepoch()", "CAST(strftime('%s','now') AS INTEGER)"))
+        db.execute("INSERT INTO handoffs SELECT * FROM handoffs_old")
+        db.execute("DROP TABLE handoffs_old")
+        db.execute("CREATE INDEX IF NOT EXISTS pending_handoffs ON handoffs(turn,root)")
     columns = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
     for name, definition in {
         "origin": "INTEGER REFERENCES turns(id)",

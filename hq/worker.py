@@ -340,6 +340,21 @@ def denied(denials):
     return [f"HQ_DENIED {json.dumps({'actions': unique})}"] if unique else []
 
 
+def block(task_id, note, report):
+    """Last resort: never leave a finished run marked running. If recording its report
+    fails as well, block it without the report and say why."""
+    try:
+        store.transition(task_id, "blocked", note, report=report)
+    except Exception as exc:  # noqa: BLE001 - the task must leave 'running'
+        store.event(f"#{task_id} · could not record report: {exc}")
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row and row["status"] in ("running", "stopping"):
+                store.apply_transition(db, task_id, "blocked",
+                                       f"{note} · Report not recorded: {exc}"[:2000])
+
+
 async def run_task(task, auto, timeout):
     task_id = task["id"]
     report = []
@@ -387,8 +402,7 @@ async def run_task(task, auto, timeout):
             )
         store.transition(task_id, "review", report=report + denied(denials))
     except asyncio.CancelledError:
-        store.transition(task_id, "blocked", "Worker stopped. Inspect session before retrying.",
-                         report=report + denied(denials))
+        block(task_id, "Worker stopped. Inspect session before retrying.", report + denied(denials))
         raise
     except Exception as exc:  # noqa: BLE001 - isolate worker jobs
         message = str(exc) or type(exc).__name__
@@ -397,7 +411,7 @@ async def run_task(task, auto, timeout):
             store.event(f"#{task_id} · {task['model']} unavailable; routing will skip it")
             if routed:  # let a retry route again instead of reusing the dead model
                 store.execute("UPDATE tasks SET chosen_model='',route_reason='' WHERE id=?", (task_id,))
-        store.transition(task_id, "blocked", message, report=report + denied(denials))
+        block(task_id, message, report + denied(denials))
 
 
 def record_running_commit():

@@ -82,7 +82,7 @@ def wake(delay=2):
             return
         db.execute("BEGIN IMMEDIATE")
         root = db.execute("""SELECT r.* FROM handoffs h JOIN turns r ON r.id=h.root
-            WHERE h.turn IS NULL AND h.created<=unixepoch()-?
+            WHERE h.turn IS NULL AND h.created<=CAST(strftime('%s','now') AS INTEGER)-?
             AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.directory=r.directory
                 AND t.topic='' AND t.status IN ('queued','running','stopping'))
             ORDER BY h.id LIMIT 1""", (delay,)).fetchone()

@@ -178,3 +178,42 @@ class Coordination(unittest.IsolatedAsyncioTestCase):
         store.transition(1, "queued")
         self.assertIsNone(store.claim())
 
+
+
+class OldSQLite(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.dict(os.environ, HQ_HOME=temp.name))
+
+    def test_handoffs_default_migrated_off_unixepoch(self):
+        import sqlite3
+        db = sqlite3.connect(Path(os.environ["HQ_HOME"]) / "hq.db")
+        db.execute("""CREATE TABLE handoffs (id INTEGER PRIMARY KEY, root INTEGER NOT NULL,
+            task INTEGER NOT NULL, payload TEXT NOT NULL,
+            created INTEGER DEFAULT (unixepoch()), turn INTEGER)""")
+        db.execute("INSERT INTO handoffs(id,root,task,payload,created) VALUES (1,1,1,'{}',5)")
+        db.commit()
+        db.close()
+        store.seed()
+        sql = store.rows("SELECT sql FROM sqlite_master WHERE name='handoffs'")[0]["sql"]
+        self.assertNotIn("unixepoch", sql)
+        self.assertEqual(store.rows("SELECT created FROM handoffs")[0]["created"], 5)
+
+    def test_failed_report_still_leaves_running(self):
+        from hq.worker import block
+        store.seed()
+        tid = store.execute("INSERT INTO tasks(title,agent_id,directory,criteria,status) "
+                            "VALUES ('T',1,'/x','c','running')")
+        with patch("hq.coordinator.publish", side_effect=sqlite3_error()):
+            store.execute("UPDATE tasks SET origin=NULL WHERE id=?", (tid,))
+            with patch("hq.memory.record_report", side_effect=RuntimeError("boom")):
+                block(tid, "Agent failed", [RESULT])
+        row = store.rows("SELECT status,note FROM tasks WHERE id=?", (tid,))[0]
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("boom", row["note"])
+
+
+def sqlite3_error():
+    import sqlite3
+    return sqlite3.OperationalError("unknown function: unixepoch()")
