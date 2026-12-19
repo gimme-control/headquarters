@@ -109,7 +109,7 @@ class Commands(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(store.claim_turn())
         store.seed()
         self.assertEqual(self.thread(), [])
-        self.assertEqual(store.rows("SELECT status FROM turns"), [{"status": "cancelled"}])
+        self.assertEqual(store.rows("SELECT status FROM turns"), [{"status": "failed"}])
         chat.send(1, str(self.root), "New question")
         turn = store.claim_turn()
         self.assertEqual((turn["question"], turn["session"]), ("New question", ""))
@@ -117,25 +117,27 @@ class Commands(unittest.IsolatedAsyncioTestCase):
             bridge.perform("stop_turn", {"agent": 1, "topic": "task:1"})
         self.assertEqual(self.thread()[0]["status"], "running")
 
-    async def test_inbox_opens_decision_without_starting_chat(self):
+    async def test_archive_opens_decision_without_starting_chat(self):
         from hq.ui import Form
         store.request_decision("Ship?", "Yes or no", None)
         app = HQ()
         async with app.run_test() as pilot:
-            await pilot.press("2", "e")
+            await pilot.press("4", "e")
             self.assertIs(app.screen, app.board)
             await pilot.press("enter")
             self.assertIsInstance(app.screen, Form)
             self.assertEqual(self.thread(), [])
 
     async def test_report_opens_task_with_session_button(self):
-        from hq.ui import Detail
+        from hq.ui import Detail, MemoView
         store.execute("""INSERT INTO tasks(agent_id,directory,title,criteria,session,status)
                          VALUES(1,?,'Check','Verify','existing','done')""", (str(self.root),))
         store.execute("INSERT INTO findings(task_id,message) VALUES(1,'Result')")
         app = HQ()
         async with app.run_test() as pilot:
             await pilot.press("2", "enter")
+            self.assertIsInstance(app.screen, MemoView)
+            await pilot.press("w", "enter")
             self.assertIsInstance(app.screen, Detail)
             self.assertTrue(app.screen.query_one("#open").display)
             self.assertEqual(self.thread(), [])

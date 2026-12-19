@@ -4,7 +4,6 @@ from . import store
 
 
 def memo_state(memo, task):
-    """needs-you / blocked go to Needs you; a done memo is Done unless its work awaits review."""
     if memo["status"] in ("needs-you", "blocked"):
         return memo["status"]
     if task and task["status"] == "review":
@@ -13,47 +12,25 @@ def memo_state(memo, task):
 
 
 def items(rows, *, tasks=None, decisions=None):
-    """Inbox rows as (key, state, title, detail), shown exactly as written.
-
-    Keys: a task id, a negative decision id, or "u<id>" for a worker memo.
-    Inbox flags: 0 follows state, 1 explicitly added, -1 dismissed."""
+    """Only agent memos belong in Inbox. Questions are handled through Agents and Archive."""
     if tasks is None:
         tasks = rows("SELECT * FROM tasks WHERE deleted=0 ORDER BY status='done',priority,id")
     if decisions is None:
         decisions = ledger(rows)
     by_id = {t["id"]: t for t in tasks}
-    findings = {
-        f"u{r['id']}": r
-        for r in rows(
-            """SELECT * FROM findings WHERE task_id IN
-           (SELECT id FROM tasks WHERE deleted=0) ORDER BY id DESC"""
-        )
-    }
+    findings = {}
     active, dismissed, questions = [], [], {}
     for d in decisions:
         if not d["answer"] and d["task_id"]:
             questions.setdefault(d["task_id"], d)
-        if d["answer"] and not d["inbox"]:
-            continue
-        target = dismissed if d["inbox"] < 0 else active
-        state = "Made" if d["answer"] else d["kind"]
-        target.append((-d["id"], state, d["question"], d["answer"] or d["facts"]))
-    unread = {f["task_id"] for f in findings.values() if not f["seen"]}
-    for t in tasks:
-        if questions.get(t["id"], {}).get("kind") == "Required":
-            continue
-        # Finished work speaks through its memo; list the task itself only when there is none.
-        needs = t["status"] in ("blocked", "review") and t["id"] not in unread
-        if not t["inbox"] and not needs:
-            continue
-        target = dismissed if t["inbox"] < 0 else active
-        detail = t["activity"] if t["status"] == "running" else t["note"]
-        target.append((t["id"], t["status"], t["title"], detail))
-    for key, f in findings.items():
+    for f in rows("SELECT * FROM findings ORDER BY id DESC"):
         task = by_id.get(f["task_id"])
-        target = dismissed if f["seen"] else active
-        title = f"#{task['id']} {task['title']}" if task else ""
-        target.append((key, memo_state(f, task), f["message"], title))
+        if not task:
+            continue
+        key = f"u{f['id']}"
+        findings[key] = f
+        target = dismissed if f["seen"] or f["routine"] else active
+        target.append((key, memo_state(f, task), f["message"], f"Agent #{task['id']} · {task['title']}"))
     return active, dismissed, questions, findings
 
 
@@ -66,58 +43,24 @@ def ledger(rows):
 
 
 def update(key, add):
+    if not key.startswith("u") or not key[1:].isdigit():
+        raise ValueError("Only agent memos can be moved to Inbox.")
     with store.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
-        if key.startswith("u"):
-            db.execute("UPDATE findings SET seen=? WHERE id=?", (not add, int(key[1:])))
-            return
-        item = int(key)
-        if item < 0:
-            db.execute("UPDATE decisions SET inbox=? WHERE id=?", (1 if add else -1, -item))
-            return
-        # A paused task is represented by its required questions, not a duplicate row.
-        if (
-            add
-            and db.execute(
-                """UPDATE decisions SET inbox=1 WHERE task_id=? AND kind='Required' AND answer=''
-               AND task_id IN (SELECT id FROM tasks WHERE deleted=0)""",
-                (item,),
-            ).rowcount
-        ):
-            return
-        if not db.execute(
-            "UPDATE tasks SET inbox=? WHERE id=? AND deleted=0", (1 if add else -1, item)
-        ).rowcount:
-            raise ValueError("Task deleted.")
+        if not db.execute("UPDATE findings SET seen=?, routine=0 WHERE id=?", (not add, int(key[1:]))).rowcount:
+            raise ValueError("Memo no longer available.")
 
 
 def snapshot(rows, directory, cap=25, task_cap=40, dismissed_cap=5):
     """Compact read-only view of Inbox and Agents for chat context (bounded)."""
     tasks = rows("SELECT * FROM tasks WHERE directory=? AND deleted=0 AND status!='done' ORDER BY id DESC", (directory,))
-    by_id = {t["id"]: t for t in tasks}
-    decisions = [d for d in ledger(rows) if not d["task_id"] or d["task_id"] in by_id]
-    active, dismissed, _, findings = items(rows, tasks=tasks, decisions=decisions)
-    findings = {k: f for k, f in findings.items() if f["task_id"] in by_id}
-    active = [i for i in active if not isinstance(i[0], str) or i[0] in findings]
-    dismissed = [i for i in dismissed if not isinstance(i[0], str) or i[0] in findings]
-    dec = {-d["id"]: d for d in decisions}
+    active, dismissed, _, findings = items(rows, tasks=tasks, decisions=[])
 
     def describe(item, is_dismissed):
-        key, kind, title = item[0], item[1], item[2]
-        task = decision = None
-        if isinstance(key, str):
-            task, kind = findings[key]["task_id"], f"report ({findings[key]['status'] or 'done'})"
-        elif key < 0:
-            task = dec[key]["task_id"]
-            decision = -key
-            kind = f"{kind} question"
-            if dec[key]["inbox"] > 0:
-                kind += " (pinned)"
-        else:
-            task = key
-            kind = "pinned" if by_id[key]["inbox"] > 0 else kind
+        key, _, title, sender = item
+        finding = findings[key]
         return {
-            "id": key, "kind": kind, "task": task, "decision": decision,
+            "id": key, "kind": f"report ({finding['status'] or 'done'})",
+            "task": finding["task_id"], "from": sender[:120],
             "title": title[:120], "dismissed": is_dismissed,
         }
 

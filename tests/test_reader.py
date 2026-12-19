@@ -3,9 +3,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from textual.events import MouseScrollDown, MouseScrollUp
+
 from hq import chat, coordinator, memos, reader, store, worker
 from hq.ui import HQ
-from textual.events import MouseScrollDown, MouseScrollUp
 
 
 class ReaderTests(unittest.IsolatedAsyncioTestCase):
@@ -126,17 +127,15 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(table.cursor_row, 0)
 
     def test_lists_show_no_times_or_memo_numbers(self):
-        rows = [("u1", "needs-you", "Pick a plan", ""), ("3", "running", "Build", ""),
-                ("u2", "memo", "Shipped", "")]
-        text = "".join(line.plain for _, line, _ in reader.lines(reader.inbox_rows(rows), 60))
-        self.assertEqual([h for h in ("Needs you", "Working", "Done") if h in text],
-                         ["Needs you", "Working", "Done"])
+        rows = [("u1", "needs-you", "Pick a plan", "Agent #3 · Build")]
+        text = "".join(line.plain for _, line, _ in reader.memo_lines(rows, 60))
+        self.assertIn("Agent #3 · Build\n   Pick a plan", text)
         self.assertNotRegex(text, r"\d+[mhd]\b|\bnow\b")
         body = reader.preview("u1", dict(id=3, title="Build", status="blocked"), None,
                               dict(id=7, message="Pick a plan", memo="A or B", status="needs-you"),
                               {}, "").plain
         self.assertNotIn("#7", body)
-        self.assertIn("from #3 Build", body)
+        self.assertIn("From Agent #3 · Build", body)
 
     async def test_archive_moves_items_out_and_back(self):
         self.finding("Limited coverage", "Measured wired clients only.")

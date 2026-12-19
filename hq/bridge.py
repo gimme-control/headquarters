@@ -28,6 +28,8 @@ VIEWS = {
 
 def perform(action, v):
     """Use the same validated mutations for local and remote UIs."""
+    if action == "learn" or (action == "chat" and v.get("topic")):
+        raise ValueError("Learn removed. Message the agent through its Session.")
     if action == "chat":
         return chat.send(v["agent"], os.getcwd(), v["question"])
     if action in ("clear", "stop_turn", "retry"):

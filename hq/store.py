@@ -194,7 +194,12 @@ def initialize(db):
                       WHERE topic LIKE 'task:%'""")
         db.execute("""UPDATE turns SET task_id=(SELECT task_id FROM decisions
                       WHERE id=CAST(substr(turns.topic,10) AS INTEGER)) WHERE topic LIKE 'decision:%'""")
-    db.execute("UPDATE turns SET status='cancelled' WHERE topic!='' AND status IN ('queued','running','stopping')")
+    db.execute("""UPDATE turns SET status='failed',answer='Learn removed',replied=datetime('now')
+                  WHERE topic!='' AND status IN ('queued','running','stopping')""")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relays'").fetchone():
+        db.execute("""UPDATE relays SET status='cancelled',updated=datetime('now'),
+                      receipt='Learn removed. Message the agent through its Session.'
+                      WHERE status='pending'""")
     db.execute("""CREATE TABLE IF NOT EXISTS chat_state (
         turn_id INTEGER PRIMARY KEY REFERENCES turns(id), state TEXT NOT NULL,
         full INTEGER NOT NULL DEFAULT 0)""")

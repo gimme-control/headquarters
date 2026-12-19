@@ -70,6 +70,7 @@ class HQTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tasks_only_from_chat(self):
         from textual.widgets import TabbedContent
+
         from hq import bridge
 
         with self.assertRaises(ValueError):
@@ -264,11 +265,12 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
 
         send(1, os.getcwd(), "Check that result")
         tid = self.task()
+        store.execute("INSERT INTO findings(task_id,message) VALUES(?, 'Result')", (tid,))
         store.transition(tid, "review")
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("m", "enter")
-            self.assertEqual(app.screen.tid, tid)
+            self.assertEqual(app.screen.memo["task_id"], tid)
             await pilot.press("q", "b")
             self.assertTrue(app.query_one("#attention").display)
             await pilot.press("b")
@@ -314,7 +316,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         async with app.run_test(size=(100, 36)) as pilot:
             for view in ("chat", "evidence"):
                 if view == "evidence":
-                    await pilot.press("b", "enter")
+                    await pilot.press("3", "enter")
                 await pilot.pause()
                 strips = app.screen._compositor.render_strips()
                 visible = "\n".join(line.text for line in strips)
@@ -362,7 +364,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         path.write_text("line\n" * 100)
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("enter", "g", "g", "ctrl+d")
+            await pilot.press("3", "enter", "g", "g", "ctrl+d")
             log = app.screen.query_one("#log")
             position = log.scroll_y
             self.assertGreater(position, 0)
@@ -384,7 +386,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("4", "i", *"hjklqi", "escape")
             self.assertEqual(app.query_one("#prompt", TextArea).text, "hjklqi")
-            await pilot.press("enter", "g", "g", "j")
+            await pilot.press("3", "enter", "g", "g", "j")
             log = app.screen.query_one("#log")
             self.assertEqual(log.scroll_y, 1)
             await pilot.press("G")
@@ -399,15 +401,18 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
 
         tid = self.task()
         store.transition(tid, "review")
+        store.execute("INSERT INTO findings(task_id,message) VALUES(?, 'Benchmark')", (tid,))
         log_path(tid).write_text('{"type":"text","part":{"text":"p95 is 18ms"}}\n')
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             table = app.query_one("#attention", DataTable)
-            store.transition(self.task(priority=1), "blocked")
+            second = self.task(priority=1)
+            store.transition(second, "blocked")
+            store.execute("INSERT INTO findings(task_id,message) VALUES(?, 'New memo')", (second,))
             app.action_refresh_data()
             await pilot.pause()
             self.assertEqual(table.cursor_row, 1)
-            await pilot.press("enter")
+            await pilot.press("enter", "w", "enter")
             self.assertIn(
                 "p95 is 18ms", "\n".join(s.text for s in app.screen._compositor.render_strips())
             )

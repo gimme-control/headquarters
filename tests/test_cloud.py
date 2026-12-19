@@ -71,13 +71,13 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
     async def test_remote_inbox_and_trash_survive_reconnection(self):
         cloud = self.cloud
         await self.queued_task("Benchmark")
-        await cloud.request("inbox", key="1", add=True)
-        self.assertEqual(cloud.rows("SELECT inbox FROM tasks"), [{"inbox": 1}])
+        with sqlite3.connect(self.root / "server/hq.db") as db:
+            db.execute("INSERT INTO findings(task_id,message) VALUES(1,'Result')")
         await cloud.request("transition", id=1, status="stop", note="Paused")
-        await cloud.request("inbox", key="1", add=False)
+        await cloud.request("inbox", key="u1", add=False)
         await cloud.disconnect()
         await cloud.request()
-        self.assertEqual(cloud.rows("SELECT inbox FROM tasks"), [{"inbox": -1}])
+        self.assertEqual(cloud.rows("SELECT seen FROM findings"), [{"seen": 1}])
         await cloud.request("trash", id=1)
         self.assertEqual(cloud.rows("SELECT deleted FROM tasks"), [{"deleted": 1}])
         await cloud.request("restore", id=1)
@@ -105,3 +105,23 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
                 )
                 notify.assert_not_called()
                 bell.assert_not_called()
+
+    async def test_memo_reader_archives_only_the_selected_memo(self):
+        await self.queued_task("Benchmark")
+        with sqlite3.connect(self.root / "server/hq.db") as db:
+            db.execute("""INSERT INTO findings(task_id,message,memo,created)
+                          VALUES(1,'Result','Full evidence','2001-02-03 12:34:56')""")
+        await self.cloud.request()
+        app = HQ(cloud=self.cloud)
+        async with app.run_test(size=(90, 26)) as pilot:
+            await pilot.press("2", "enter")
+            body = str(app.screen.content)
+            self.assertIn("Agent #1 · Benchmark", body)
+            self.assertIn("Full evidence", body)
+            self.assertNotIn("2001", body)
+            await pilot.press("x")
+            await pilot.pause()
+            self.assertEqual(self.cloud.rows("SELECT seen FROM findings"), [{"seen": 1}])
+            self.assertEqual(self.cloud.rows("SELECT status FROM tasks"), [{"status": "queued"}])
+            await pilot.press("4", "r", "2")
+            self.assertEqual(app.selected_key("decisions"), "u1")

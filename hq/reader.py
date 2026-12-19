@@ -33,7 +33,6 @@ GROUPS = {
     "memo": "Done", "Made": "Done", "done": "Done",
     "work": "Work", "decision": "Decisions", "finding": "Reports", "question": "Questions",
 }
-ORDER = ("Needs you", "Working", "Done")
 MARK = "▌"  # selected row: thin accent bar on the left
 
 
@@ -50,36 +49,38 @@ def group(state):
     return GROUPS.get(state, "Done")
 
 
-def inbox_rows(items):
-    """Needs you first, then Working, then Done; order within a group is kept."""
-    return sorted(items, key=lambda row: ORDER.index(group(row[1])))
+def memo_lines(rows, width=40):
+    """Show the sender above the subject, with no timestamp."""
+    for key, state, headline, sender in rows:
+        line = Text(no_wrap=True, overflow="ellipsis")
+        line.append(" ")
+        line.append(glyph(state))
+        for prefix, text, style in ((" ", sender, "dim"), ("\n   ", headline, "")):
+            value = " ".join(text.split())
+            room = max(4, width - 4)
+            line.append(prefix + (value if len(value) <= room else value[:room-1] + "…"), style)
+        yield key, line, 2
 
 
-ARCHIVE_VIEWS = ("All", "Decisions", "Work", "Reports", "Questions")
-
-
-def archive_rows(tasks, decisions, findings, view):
+def archive_rows(tasks, decisions, findings):
     """One row per record. The final field holds extra searchable text."""
     rows = []
     for tid, task in tasks.items():
-        if task["deleted"] or task["inbox"] < 0:
-            key = f"t{tid}" if task["deleted"] else str(tid)
+        if task["deleted"]:
+            key = f"t{tid}"
             rows.append((key, "work", task["title"],
                          f"#{tid} {task['status']} {task['note']} {task['criteria']}"))
     for key, row in findings.items():
         task = tasks.get(row["task_id"])
-        if task and (row["seen"] or task["deleted"]):
+        if task and (row["seen"] or row["routine"] or task["deleted"]):
             rows.append((key, "finding", row["message"],
                          f"#{task['id']} {task['title']} {row['memo']}"))
     for key, row in decisions.items():
         task = tasks.get(row["task_id"])
-        if row["answer"] or row["inbox"] < 0 or (task and task["deleted"]):
-            link = f"#{task['id']} {task['title']}" if task else ""
-            rows.append((key, "decision" if row["answer"] else "question", row["question"],
-                         f"{row['answer']} {row['source']} {row['facts']} {row['options']} {link}"))
-    order = ("work", "finding", "question", "decision")
-    return sorted((r for r in rows if view == "All" or group(r[1]) == view),
-                  key=lambda r: (order.index(r[1]), -int(r[0].lstrip("tu-"))))
+        link = f"#{task['id']} {task['title']}" if task else ""
+        rows.append((key, "decision" if row["answer"] else "question", row["question"],
+                     f"{row['answer']} {row['source']} {row['facts']} {row['options']} {link}"))
+    return rows
 
 
 def lines(rows, width=40, *, grouped=True):
@@ -94,6 +95,9 @@ def lines(rows, width=40, *, grouped=True):
                 line.append("\n")
             line.append(" " + heading, "dim")
             line.append(f"  {counts[heading]}\n", "dim")
+        if not grouped:
+            kind = {"work": "Task", "finding": "Memo", "decision": "Decision", "question": "Open question"}
+            title = f"{kind[state]} · {title}"
         title = " ".join(str(title).split())
         room = max(4, width - 4)
         if len(title) > room:
@@ -133,7 +137,7 @@ def preview(key, task, decision, finding, questions, model):
         body.append(finding["message"].strip(), "bold")
         state = finding.get("status") or "done"
         meta(body, label(state),
-             f"from #{task['id']} {task['title']}" if task else "")
+             f"From Agent #{task['id']} · {task['title']}" if task else "")
         if finding.get("memo"):
             body.append("\n\n" + finding["memo"].strip())
     elif decision:

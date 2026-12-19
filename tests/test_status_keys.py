@@ -50,7 +50,7 @@ class StatusKeysTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press(key)
                 await pilot.pause()
                 screen = visible(app)
-                self.assertIn("Blocked  ·  #1", screen)
+                self.assertIn("Blocked  ·  #1" if key == "3" else "No memos from agents", screen)
                 self.assertNotIn("✗", screen)
                 self.assertNotRegex(screen, r"\b\d+[mhd]\b")
                 footer = screen.splitlines()[-1]

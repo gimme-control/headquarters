@@ -333,15 +333,17 @@ def local_day_start(day=None):
     return midnight.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+# Keep output inclusive for older clients. New clients can display its components.
 SUMS = """coalesce(sum(calls),0) AS calls,coalesce(sum(input),0) AS input,
-          coalesce(sum(output+reasoning),0) AS output,coalesce(sum(cache_read),0) AS cache_read,
+          coalesce(sum(output+reasoning),0) AS output, coalesce(sum(reasoning),0) AS reasoning,
+          coalesce(sum(cache_read),0) AS cache_read,
           coalesce(sum(cache_write),0) AS cache_write,
           coalesce(sum(input+output+reasoning+cache_read+cache_write),0) AS tokens,
           coalesce(sum(cost),0) AS cost,coalesce(sum(basis='partial'),0) AS partial"""
 
 
 def summary(rows, period="30 days", directory=None, day_start=None):
-    """Totals per period, then breakdowns by source, model and task for `period`.
+    """Totals per period, then breakdowns by source, project, model and task for `period`.
     `directory` keeps rows of that directory and its subdirectories. `day_start`
     (UTC 'YYYY-MM-DD HH:MM:SS') is when the viewer's day began; otherwise the host's."""
     if period not in PERIODS:
@@ -361,8 +363,17 @@ def summary(rows, period="30 days", directory=None, day_start=None):
         "period": period,
         "periods": {name: rows(f"SELECT {SUMS} FROM usage WHERE {clause} AND {scope}", args)[0]
                     for name, clause in periods.items()},
-        "sources": rows(f"SELECT source,{SUMS} FROM usage WHERE {where} GROUP BY source "
-                        "ORDER BY sum(cost) DESC,tokens DESC", args),
+        # Automatic reviews are chat turns. Classify at read time so past runs
+        # are included without changing event IDs, recovery or per-turn accounting.
+        "sources": rows(
+            f"""SELECT category AS source,{SUMS} FROM (
+                    SELECT *,CASE WHEN source='chat' AND EXISTS (
+                        SELECT 1 FROM turns t WHERE t.id=u.ref AND t.mode='coordinate'
+                    ) THEN 'review' ELSE source END AS category
+                    FROM usage u WHERE {where}
+                ) GROUP BY category ORDER BY sum(cost) DESC,tokens DESC""", args),
+        "projects": rows(f"SELECT directory,{SUMS} FROM usage WHERE {where} GROUP BY directory "
+                         "ORDER BY sum(cost) DESC,tokens DESC,directory", args),
         "models": rows(f"SELECT model,{SUMS} FROM usage WHERE {where} GROUP BY model "
                        "ORDER BY sum(cost) DESC,tokens DESC", args),
         "tasks": rows(

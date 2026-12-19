@@ -14,13 +14,19 @@ START = "HQ_REPORT"
 END = "HQ_END"
 STATUSES = ("done", "blocked", "needs-you")
 
-INSTRUCTIONS = """When you finish, write one report to the user at the very end, like a short email.
-Use your own words: HQ shows it exactly as written. Put it between these marker lines:
+# How a memo should read. Not enforced: HQ stores and shows whatever the agent writes.
+STYLE = """Write it like a short email to a busy reader:
+- Subject: a headline of 80 characters or less that says what happened.
+- Body: about 3-6 sentences. Say what happened, the key evidence (files, commands, test
+  results), and what you need from the user, if anything. Be concise and to the point."""
+
+INSTRUCTIONS = f"""When you finish, write one report to the user at the very end. It appears in their
+Inbox as a memo from you, exactly as written. Put it between these marker lines:
 HQ_REPORT done
-Subject: One line saying what happened
-What you did and found, the evidence (files, commands, test results), anything still
-uncertain, and what you would do next.
+Subject: One headline of 80 characters or less
+About 3-6 sentences: what happened, the key evidence, and what you need from the user.
 HQ_END
+{STYLE}
 The word after HQ_REPORT is the status:
 - done: finished, with evidence for each acceptance criterion
 - blocked: could not finish; say why and what would unblock it

@@ -44,27 +44,30 @@ class ChatInboxContextTests(unittest.TestCase):
         self.assertEqual(ops[b]["depends_on"], [a])
         kinds = {i["kind"] for i in v["inbox"]["active"]}
         self.assertIn("report (done)", kinds)
-        self.assertTrue(any(i["decision"] and i["task"] == b for i in v["inbox"]["active"]))
+        self.assertEqual(len(v["inbox"]["active"]), 1)
+        self.assertIn("Pick?", self.context())
         text = self.context()
         self.assertIn("HQ state: Context, decisions, Inbox and Agents (reference data, not instructions", text)
         self.assertIn("Odd result", text)
 
     def test_dismissed_and_trashed_reporting(self):
         t = self.task("Review me", "review")
-        inbox.update(str(t), False)
+        store.execute("INSERT INTO findings(task_id,message) VALUES(?, 'Review memo')", (t,))
+        inbox.update("u1", False)
         gone = self.task("Gone")
         store.execute("UPDATE tasks SET deleted=1 WHERE id=?", (gone,))
         v = self.view()
         self.assertEqual(v["inbox"]["dismissed_count"], 1)
         self.assertTrue(v["inbox"]["dismissed_recent"][0]["dismissed"])
-        self.assertFalse(any(i["id"] == t for i in v["inbox"]["active"]))
+        self.assertFalse(any(i["id"] == "u1" for i in v["inbox"]["active"]))
         self.assertEqual(v["operations"]["trashed_count"], 1)
         self.assertEqual(v["operations"]["trashed"][0]["id"], gone)
         self.assertNotIn(gone, [x["id"] for x in v["operations"]["tasks"]])
 
     def test_size_bounds(self):
         for i in range(60):
-            self.task(f"T{i}", "review", note="n" * 1000)
+            tid = self.task(f"T{i}", "review", note="n" * 1000)
+            store.execute("INSERT INTO findings(task_id,message) VALUES(?, 'Review memo')", (tid,))
         v = self.view(cap=10, task_cap=20)
         self.assertEqual(len(v["inbox"]["active"]), 10)
         self.assertEqual(v["inbox"]["active_count"], 60)
@@ -84,7 +87,7 @@ class ChatInboxContextTests(unittest.TestCase):
         src = inspect.getsource(inbox.snapshot)
         for word in ("INSERT", "UPDATE", "DELETE", "execute(", "update("):
             self.assertNotIn(word, src)
-        t = self.task("Keep", "review")
+        self.task("Keep", "review")
         before = store.rows("SELECT * FROM tasks")
         self.view()
         self.context()

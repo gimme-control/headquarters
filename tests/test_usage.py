@@ -341,6 +341,35 @@ class Recording(unittest.IsolatedAsyncioTestCase):
         await self.run_claude(tid, {}, project="/projects/app")
         self.assertEqual(self.rows()[0]["directory"], "/projects/app")
 
+    def test_review_and_historical_sources_are_counted_once(self):
+        from io import StringIO
+
+        from rich.console import Console
+
+        from hq.ui import usage_tables
+
+        review = self.add_turn()
+        store.execute("UPDATE turns SET mode='coordinate' WHERE id=?", (review,))
+        entries = [("chat", review, "/app"), ("chat", self.add_turn(), "/app"),
+                   ("learn", self.add_turn("task:1"), "/other"), ("task", self.add_task(""), "/app/sub")]
+        for source, ref, directory in entries:
+            usage.record(source, ref, directory, "model", usage.empty() | {"output": 12, "reasoning": 5})
+        data = usage.summary(store.rows, "all time")
+        self.assertEqual({r["source"]: r["tokens"] for r in data["sources"]},
+                         {"review": 17, "chat": 17, "task": 17, "learn": 17})
+        self.assertEqual({r["directory"]: r["tokens"] for r in data["projects"]},
+                         {"/app": 34, "/app/sub": 17, "/other": 17})
+        self.assertEqual(data["periods"]["all time"]["tokens"], 68)
+        scoped = usage.summary(store.rows, "all time", "/app")
+        self.assertEqual({r["source"] for r in scoped["sources"]}, {"review", "chat", "task"})
+        self.assertEqual(len(scoped["projects"]), 2)
+        for width in (50, 140):
+            out = StringIO()
+            Console(file=out, width=width).print(usage_tables(data | {"pending": 2}, "all projects", width))
+            for value in ("Output 48", "Reasoning 20", "Learn (removed)", "Automatic reviews",
+                          "By project", "HQ-wide pending writes 2"):
+                self.assertIn(value, out.getvalue())
+
     def test_summary_through_bridge(self):
         tid = self.add_task("")
         spent = {"input": 10, "output": 5, "reasoning": 0, "cache_read": 0,
@@ -519,7 +548,7 @@ class Periods(unittest.IsolatedAsyncioTestCase):
                 line = line.strip(" │")
                 for period in usage.PERIODS:
                     if line.startswith(period + " ") and period not in found:
-                        found[period] = line[len(period):].split()[:7]
+                        found[period] = line[len(period):].split()[:8]
             return text, found
 
         with patch("os.getcwd", return_value=str(self.root)):
@@ -534,16 +563,16 @@ class Periods(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(f"breakdowns for {period}", text)
                     sql = store.rows(f"""SELECT coalesce(sum(calls),0) c,coalesce(sum(input),0) i,
                         coalesce(sum(cache_read),0) r,coalesce(sum(cache_write),0) w,
-                        coalesce(sum(output+reasoning),0) o,
+                        coalesce(sum(output),0) o,coalesce(sum(reasoning),0) g,
                         coalesce(sum(input+output+reasoning+cache_read+cache_write),0) t,
                         coalesce(sum(cost),0) cost FROM usage
                         WHERE {"at>=?" if period == "today" else usage.PERIODS[period]}""",
                                      (self.day_start,) if period == "today" else ())[0]
                     self.assertEqual(shown[period], [
-                        str(sql["c"]), *(usage.tokens_label(sql[k]) for k in "irwot"),
+                        str(sql["c"]), *(usage.tokens_label(sql[k]) for k in "irwogt"),
                         usage.cost_label(sql["cost"])], text)
                     partial = self.expected(period)["partial"]
-                    self.assertEqual(f"{partial} run stopped before" in text, partial == 1)
+                    self.assertIn(f"Incomplete reports {partial}", text)
 
 
 if __name__ == "__main__":

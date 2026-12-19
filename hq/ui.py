@@ -33,11 +33,11 @@ from textual.widgets import (
     TabPane,
     TextArea,
 )
+from textual.widgets.data_table import RowDoesNotExist
 
-from . import backends, bridge, chat, inbox, memory, session, store, usage
+from . import backends, bridge, chat, inbox, memory, reader, session, store, usage
 from .cli import ensure_worker
 from .routing import available_models
-from . import reader
 from .worker import evidence, log_path
 
 COLORS = {
@@ -261,13 +261,12 @@ SHORTCUTS = [
         ("/usage", "Tokens and cost · t/w/m/a period · p this project / all"),
     ]),
     ("Views", [
-        ("o", "Add context or decision"),
+        ("o", "Add an entry in Context or a decision in Archive"),
         ("a", "HQ settings"),
         ("Inbox / Agents / Archive", "Mouse wheel over either pane · J/K scroll reading pane"),
-        ("Report", "Enter open the work"),
-        ("Agents", "p add to inbox · s stop · x archive"),
-        ("Inbox", "d decide · x archive"),
-        ("Archive", "v filter · / search · w linked work · r restore"),
+        ("Agents", "d decide · s stop · x archive"),
+        ("Inbox", "Enter read memo · w go to agent · d decide · x archive"),
+        ("Archive", "/ search · w linked work · r restore"),
         ("Work details", "b Git · f pane · l watch session · y copy · s stop · r retry · d decide"),
         ("Watch session", "Read only · j/k scroll · G follow · x expand results · q back"),
         ("Forms", "Ctrl-J / Ctrl-K next / previous field · Ctrl-S save"),
@@ -300,51 +299,68 @@ class Shortcuts(ModalScreen):
             yield Static(shortcut_sheet(), markup=False)
 
 
-USAGE_COLUMNS = ("Calls", "Input", "Cache read", "Cache write", "Output", "Total", "Cost")
-
-
-def usage_tables(data, scope):
-    """Rich renderables for a usage.summary() result."""
+def usage_tables(data, scope, width=120):
+    """Use compact tables on narrow terminals and keep exact selected totals visible."""
+    current = data["periods"][data["period"]]
+    split = "reasoning" in current
+    detailed = width >= 106
+    columns = ["Calls"]
+    if detailed:
+        columns += ["Input", "Cache read", "Cache write", "Output"]
+        if split:
+            columns.append("Reasoning")
+    columns += ["Total", "Cost"]
 
     def table(title, first, rows, label):
         grid = Table(title=title, title_justify="left", title_style="bold " + ACCENT,
                      box=None, pad_edge=False, expand=False)
-        grid.add_column(first, style="default", no_wrap=True, max_width=48)
-        for name in USAGE_COLUMNS:
-            grid.add_column(name, justify="right", style="dim" if name != "Cost" else "default")
+        grid.add_column(first, style="default", max_width=48)
+        for name in columns:
+            grid.add_column(name, justify="right", no_wrap=True, style="dim" if name != "Cost" else "default")
         for row in rows:
-            grid.add_row(label(row), str(row["calls"] or 0),
-                         *(usage.tokens_label(row[k]) for k in
-                           ("input", "cache_read", "cache_write", "output", "tokens")),
-                         usage.cost_label(row["cost"]))
-        if not rows or not any(r["calls"] for r in rows):
-            grid.add_row("Nothing recorded", *[""] * len(USAGE_COLUMNS))
+            values = [str(row["calls"] or 0)]
+            if detailed:
+                values.extend(usage.tokens_label(row[k]) for k in ("input", "cache_read", "cache_write"))
+                values.append(usage.tokens_label(row["output"] - row.get("reasoning", 0)))
+                if split:
+                    values.append(usage.tokens_label(row["reasoning"]))
+            grid.add_row(Text(label(row)), *values, usage.tokens_label(row["tokens"]), usage.cost_label(row["cost"]))
+        if not rows:
+            grid.add_row("Nothing recorded", *[""] * len(columns))
         return grid
 
-    names = {"chat": "HQ chat", "task": "Task agents"}
+    names = {"chat": "HQ chat", "review": "Automatic reviews", "task": "Task agents", "learn": "Learn (removed)"}
     periods = [{**row, "name": name} for name, row in data["periods"].items()]
-    notes = [Text("Tokens and costs as OpenCode and Claude Code report them (estimates; "
-                  "subscription or free models can show $0). Calls are model requests. "
-                  "Total = input + cache read + cache write + output.", "dim")]
-    if data.get("pending"):
-        notes.append(Text("Usage writes pending. Totals incomplete. Refresh to retry.", "yellow"))
-    if partial := data["periods"][data["period"]].get("partial"):
-        notes.append(Text(f"{partial} run{'s' if partial != 1 else ''} stopped before Claude Code "
-                          "reported totals: input and cache are exact, output and cost are "
-                          "missing.", "yellow"))
-    return Group(
-        Text(f"Usage · {scope} · breakdowns for {data['period']}", "bold default"),
-        *notes,
-        Text(""),
+    output = current["output"] - current.get("reasoning", 0)
+    pending = data.get("pending", 0)
+    partial = current.get("partial", 0)
+    calls = current["calls"]
+    notes = [
+        Text(f"{current['tokens']:,} tokens  ·  {calls:,} model call{'s' if calls != 1 else ''}", "bold"),
+        Text(f"Provider-reported cost  {usage.cost_label(current['cost'])}"),
+        Text(f"Input {current['input']:,}  ·  Output {output:,}"
+             + (f"  ·  Reasoning {current['reasoning']:,}" if split else "")),
+        Text(f"Cache read {current['cache_read']:,}  ·  Cache write {current['cache_write']:,}"),
+        Text("Totals include cache tokens. Claude Code includes reasoning in output. "
+             "Reported costs may differ from your bill.", "dim"),
+        Text(f"Incomplete reports {partial}  ·  HQ-wide pending writes {pending}",
+             "yellow" if pending or partial else "dim"),
+    ]
+    if pending:
+        notes.append(Text("Totals may be incomplete. Press r to retry pending writes.", "yellow"))
+    if partial:
+        notes.append(Text("Interrupted runs may undercount output and omit cost.", "yellow"))
+    tables = [
         table("Totals", "Period", periods, lambda r: r["name"]),
-        Text(""),
         table("By source", "Source", data["sources"], lambda r: names.get(r["source"], "Historical")),
-        Text(""),
         table("By model", "Model", data["models"], lambda r: r["model"]),
-        Text(""),
-        table("Most expensive tasks", "Task", data["tasks"],
-              lambda r: f"#{r['id']} {r['title']}"[:48]),
-    )
+        table("Top agents by reported cost", "Agent", data["tasks"], lambda r: f"#{r['id']} {r['title']}"),
+    ]
+    if "projects" in data:
+        tables.append(table("By project", "Directory", data["projects"], lambda r: r["directory"] or "Unknown"))
+    for grid in tables:
+        notes.extend((Text(""), grid))
+    return Group(Text(f"Usage · {scope} · breakdowns for {data['period']}", "bold default"), *notes)
 
 
 class Usage(ModalScreen):
@@ -358,8 +374,8 @@ class Usage(ModalScreen):
 
     def compose(self):
         with VerticalScroll(classes="panel"):
-            yield Static("Usage    ·    t today · w 7 days · m 30 days · a all · p project/all · q back",
-                         classes="heading")
+            yield Static(Text("t today · w 7 days · m 30 days · a all\n"
+                              "p project/all · r refresh · q back", "bold"))
             yield Static("Loading…", id="usage-body", markup=False)
 
     async def on_mount(self):
@@ -371,16 +387,26 @@ class Usage(ModalScreen):
             data = await self.app.write("usage", period=self.period, project=self.project,
                                         today=usage.local_day_start())
         except (OSError, ValueError, sqlite3.Error) as exc:
+            self.data = None
             body.update(Text(str(exc), "red"))
             return
-        body.update(usage_tables(data, "this project" if self.project else "all projects"))
+        self.data = data
+        self.render_usage()
+
+    def render_usage(self):
+        scope = "this project" if self.project else "all projects"
+        self.query_one("#usage-body", Static).update(usage_tables(self.data, scope, self.app.size.width))
+
+    def on_resize(self):
+        if getattr(self, "data", None):
+            self.render_usage()
 
     async def on_key(self, event):
         if event.key in self.KEYS:
             self.period = self.KEYS[event.key]
         elif event.key == "p":
             self.project = not self.project
-        else:
+        elif event.key != "r":
             return
         event.stop()
         await self.load()
@@ -1016,6 +1042,43 @@ class GitReview(ModalScreen):
             await self.load(event.button.id == "git-apply")
 
 
+class MemoView(ModalScreen):
+    """One memo, read in full, with a key to jump to the agent that wrote it."""
+
+    BINDINGS: ClassVar = [("escape,q", "dismiss", "Back")]
+    previous = ""
+
+    def __init__(self, memo, content, has_agent, decidable):
+        super().__init__()
+        self.memo, self.content = memo, content
+        self.keys = {"w": "agent"} if has_agent else {}
+        self.keys.update({"d": "decide"} if decidable else {})
+        self.keys["x"] = "archive"
+
+    def compose(self):
+        labels = {"w": "go to agent", "d": "decide", "x": "archive"}
+        with Vertical(classes="panel", id="memo"):
+            with VerticalScroll(id="memo-body"):
+                yield Static(self.content, markup=False)
+            yield Static("   ".join([f"{k} {labels[k]}" for k in self.keys] + ["q back"]),
+                         classes="hints", id="memo-hints")
+
+    def on_mount(self):
+        self.query_one("#memo-body").focus()
+
+    def on_key(self, event):
+        if event.key in self.keys:
+            event.stop()
+            self.dismiss((self.keys[event.key], self.memo))
+            return
+        area = self.query_one("#memo-body", VerticalScroll)
+        y = motion(event.key, self.previous, area.scroll_y, area.size.height, area.max_scroll_y)
+        self.previous = event.key
+        if y is not None:
+            event.stop()
+            area.scroll_to(y=y, animate=False, immediate=True)
+
+
 class Detail(ModalScreen):
     BINDINGS: ClassVar = [("escape,q", "dismiss", "Back")]
     previous = ""
@@ -1306,7 +1369,7 @@ class HQ(App):
                                         yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
                                     yield Static(id="slash", markup=False)
                                     yield Static(id="role")
-                        yield Static("Inbox  [dim]↵ Open   x Archive   2 View all[/]", id="attention-title")
+                        yield Static("Inbox  [dim]↵ Read   w Agent   x Archive   2 View all[/]", id="attention-title")
                     else:
                         yield Static(title, classes="heading", id=f"head-{page}")
                     if page in SPLIT_PAGES:
@@ -1344,7 +1407,6 @@ class HQ(App):
         self.app_resume_signal.subscribe(self, self.redraw)
         self.briefing = False
         self.archived = False
-        self.archive_view = "All"
         self.previews = {}
         self.archived_tasks = {}
         self.board = self.screen
@@ -1444,15 +1506,14 @@ class HQ(App):
             self.push_screen(Shortcuts())
         elif key == "o" and page in self.forms:
             self.forms[page]()
-        elif page == "archive" and key == "v":
-            views = reader.ARCHIVE_VIEWS
-            self.action_archive_view(views[(views.index(self.archive_view) + 1) % len(views)])
+        elif page in ("briefing", "decisions") and key == "w" and table.display:
+            self.inspect_row(page, "agent")
         elif page == "archive" and key == "w":
             decision = self.by_decision.get(self.selected_key(page))
             if decision and decision["task_id"]:
                 self.open_notice(decision["task_id"])
-        elif page == "tasks" and key in ("p", "s"):
-            await self.manage(page, "pin" if key == "p" else "stop")
+        elif page == "tasks" and key == "s":
+            await self.manage(page, "stop")
         elif key in ("x", "delete") and page in ("briefing", "decisions", "tasks") and table.display:
             await self.manage(page, "archive")
         elif key == "r" and page == "archive":
@@ -1674,13 +1735,15 @@ class HQ(App):
         key = self.selected_key(page)
         pairs = []
         if page == "decisions" and key:
-            decidable = key in self.by_decision or key.isdigit() and int(key) in self.open_questions
-            pairs = [("enter", "Open")]
+            decidable = self.findings[key]["task_id"] in self.open_questions
+            pairs = [("enter", "Read"), ("w", "Agent")]
             pairs += [("d", "Decide")] if decidable else []
             pairs += [("x", "Archive")]
         elif page == "tasks":
             state = self.task_states.get(key)
-            pairs = [("enter", "Open"), ("p", "Add to Inbox")] if key else []
+            pairs = [("enter", "Open")] if key else []
+            if key and int(key) in self.open_questions:
+                pairs.append(("d", "Decide"))
             pairs += [("s", "Stop")] if state in ("running", "queued") else []
             pairs += [("x", "Archive")] if state and state not in ("running", "stopping") else []
         elif page == "archive":
@@ -1694,11 +1757,10 @@ class HQ(App):
                 pairs.append(("enter", "Inspect"))
             if key and self.restorable(key):
                 pairs.append(("r", "Restore"))
-            pairs += [("v", "Filter"), ("slash", "Search")]
+            pairs += [("slash", "Search")]
         # Narrow terminals drop the secondary keys first; ? keys still lists everything.
         while pairs and sum(len(lbl) + 5 for _, lbl in pairs) > self.size.width - 3:
-            secondary = [p for p in pairs if p[0] == "p"]
-            pairs.remove(secondary[-1] if secondary else pairs[-1])
+            pairs.pop()
         line = Text()
         for i, (name, label) in enumerate(pairs):
             if i:
@@ -1766,8 +1828,9 @@ class HQ(App):
             table.labels = {}
             table.marked = None
             table.add_column("", key="item", width=max(12, width))
-            grouped = page != "archive" or self.archive_view == "All"
-            for i, (key, line, height) in enumerate(reader.lines(rows, max(12, width), grouped=grouped)):
+            listed = (reader.memo_lines(rows, max(12, width)) if page == "decisions"
+                      else reader.lines(rows, max(12, width), grouped=page == "tasks"))
+            for i, (key, line, height) in enumerate(listed):
                 table.labels[key] = line
                 table.add_row(line, key=key, height=height)
                 if key == selected:
@@ -1820,8 +1883,7 @@ class HQ(App):
             self.findings.update({f"u{r['id']}": r for r in self.rows(
                 "SELECT * FROM findings WHERE task_id IN (SELECT id FROM tasks WHERE deleted=1)")})
         archive = reader.archive_rows(self.by_task | self.archived_tasks, self.by_decision,
-                                      self.findings, self.archive_view)
-        active = reader.inbox_rows(active)
+                                      self.findings)
         counts = Counter(t["status"] for t in tasks)
         heartbeat = self.rows("SELECT value FROM meta WHERE key='heartbeat'")
         # The worker beats every second. A few missed beats is a slow link, not an outage.
@@ -1861,16 +1923,15 @@ class HQ(App):
              work_model(t))
             for t in tasks
         ]
-        columns = [("", .16), ("Item", .49), ("From", .35)]
+        columns = [("From", .4), ("Subject", .6)]
         self.fill("briefing", columns,
-                  [(key, reader.group(state), title, detail) for key, state, title, detail in active], "")
-        self.fill("decisions", columns, active, "Nothing needs you.")
+                  [(key, sender, title) for key, _, title, sender in active], "")
+        self.fill("decisions", columns, active, "No memos from agents.")
         self.heading("decisions", "Inbox", len(active))
         self.fill("tasks", [], rows, "No work yet  ·  Ask in HQ chat to assign work")
         self.heading("tasks", "Agents", len(rows))
-        empty = "Archive is empty" if self.archive_view == "All" else f"No {self.archive_view.lower()} here"
-        self.fill("archive", [], archive, empty)
-        self.heading("archive", "Archive", len(archive), reader.ARCHIVE_VIEWS, self.archive_view)
+        self.fill("archive", [], archive, "Archive is empty")
+        self.heading("archive", "Archive", len(archive))
         self.task_states = {str(t["id"]): t["status"] for t in tasks}
         for page in SPLIT_PAGES:
             self.preview(page)
@@ -2047,23 +2108,9 @@ class HQ(App):
         if table.row_count:
             return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
 
-    def heading(self, page, title, count, views=(), active=""):
-        """`Title  count` on the left; sub-views as dim words on the right, the active one plain."""
+    def heading(self, page, title, count):
         line = Text(title, "bold")
         line.append(f"  {count}", "dim")
-        if views:
-            right = Text()
-            for i, view in enumerate(views):
-                right.append("  " if i else "", "dim")
-                if view == active:
-                    right.append(view, ACCENT)
-                else:
-                    right.append(Text.from_markup(f"[@click=app.archive_view('{view}')][dim]{view}[/][/]"))
-            if line.cell_len + right.cell_len + 8 > self.size.width:
-                right = Text.from_markup(f"[@click=app.hint('v')]{active} (v)[/]")
-            gap = max(2, self.size.width - 6 - line.cell_len - right.cell_len)
-            line.append(" " * gap)
-            line.append(right)
         self.query_one("#head-" + page, Static).update(line)
 
     async def manage(self, page, action):
@@ -2071,10 +2118,7 @@ class HQ(App):
         if not key or (action == "restore" and not self.restorable(key)):
             return
         try:
-            if action == "pin":
-                await self.write("inbox", key=key, add=True)
-                self.status_message("Added to Inbox.")
-            elif action == "stop":
+            if action == "stop":
                 await self.write("transition", id=int(key), status="stop", note="Paused by operator.")
                 self.status_message("Stop requested.")
             elif action == "archive":
@@ -2095,17 +2139,46 @@ class HQ(App):
         self.focus_page(page)
 
     def restorable(self, key):
-        if decision := self.by_decision.get(key):
-            return decision["inbox"] < 0 and decision["task_id"] not in self.archived_tasks
+        if key in self.by_decision:
+            return False
         if finding := self.findings.get(key):
             return finding["task_id"] not in self.archived_tasks
         return True
 
-    def action_archive_view(self, view):
-        self.archive_view = view
-        self.clear_search()
+    def show_agent(self, tid):
+        """Jump to the agent that wrote a memo, selected in Agents."""
+        if tid not in self.by_task:
+            self.status_message("No agent for this memo in Agents  ·  its task may be archived.")
+            return
+        self.query_one(TabbedContent).active = "tasks"
         self.action_refresh_data()
-        self.focus_page("archive")
+        table = self.query_one("#task-table", DataTable)
+        try:
+            table.move_cursor(row=table.get_row_index(str(tid)), animate=False)
+        except RowDoesNotExist:
+            self.status_message("Agent no longer available.")
+            return
+        self.focus_page("tasks")
+        self.preview("tasks")
+        self.hints("tasks")
+
+    async def after_memo(self, result):
+        if not result:
+            return
+        action, memo = result
+        tid = memo["task_id"]
+        if action == "agent":
+            self.show_agent(tid)
+        elif action == "decide":
+            if tid in self.open_questions:
+                self.decision(self.open_questions[tid])
+        elif action == "archive":
+            try:
+                await self.write("inbox", key=f"u{memo['id']}", add=False)
+                self.status_message("Archived  ·  4 to view, r to restore.")
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.status_message(str(exc))
+            self.action_refresh_data()
 
     def inspect_row(self, page, action="open"):
         key = self.selected_key(page)
@@ -2119,6 +2192,13 @@ class HQ(App):
             return
         finding = self.findings.get(key)
         item = finding["task_id"] if finding else int(key)
+        if finding and page in ("briefing", "decisions") and action != "decide":
+            if action == "agent":
+                self.show_agent(item)
+            else:
+                content = reader.preview(key, self.by_task[item], None, finding, self.open_questions, "")
+                self.push_screen(MemoView(finding, content, True, item in self.open_questions), self.after_memo)
+            return
         if item < 0:
             row = self.rows("SELECT * FROM decisions WHERE id=?", (-item,))[0]
             if row["task_id"] in self.archived_tasks:
@@ -2195,7 +2275,7 @@ class HQ(App):
     def forms(self):
         return {
             "context": self.edit_context,
-            "decisions": self.decision,
+            "archive": self.decision,
         }
 
     def toggle_context(self):

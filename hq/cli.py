@@ -75,7 +75,7 @@ def main():
     cloud.add_argument("host", help="SSH destination, e.g. user@server")
     sub.add_parser("init")
     sub.add_parser("doctor")
-    sub.add_parser("inbox", help="Show active inbox items")
+    sub.add_parser("inbox", help="Show agent memos, newest first")
     sub.add_parser("stop", help="Stop this HQ worker and its active runs")
     for name in ("start", "worker"):
         cmd = sub.add_parser(name)
@@ -119,8 +119,8 @@ def main():
         active, *_ = items(store.rows)
         if not active:
             print("Inbox clear.")
-        for _, state, title, detail in active:
-            print(f"{state} · {title} · {detail}")
+        for _, _, title, sender in active:
+            print(f"{sender} · {title}")
     elif args.command == "doctor":
         print(
             f"Data: {store.home()}\nOpenCode: {shutil.which(os.environ.get('HQ_OPENCODE', 'opencode')) or 'NOT FOUND'}"

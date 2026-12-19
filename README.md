@@ -148,11 +148,10 @@ Use the top bar or press **1–4** to switch views.
 
 1. **Chat:** press **b** for the active inbox and recent activity. Updates are
    silent. Press **u** to see recent notifications.
-2. **Inbox:** agents' reports and anything else that needs you, under three
-   headings: **Needs you**, **Working** and **Done**. Press **x** to archive an item without acting on it. A **Required**
-   question still pauses linked work after archiving. A **Proposed** question
-   never pauses work.
-   Press **m** to open the active inbox or run `hq inbox` from the shell.
+2. **Inbox** lists agent memos newest first. Each row shows the sender and subject.
+   Press **Enter** to read the full message, **w** to select the agent or **x**
+   to archive the memo. **d** answers a linked open question when available.
+   Press **m** to open Inbox or run `hq inbox` from the shell.
 3. **Agents:** see every assignment, state and latest activity or result. Enter opens
    work details: the summary and live log (**f** switches between them). The summary distinguishes the model sent to the CLI
    from model metadata reported by OpenCode. When no metadata is emitted, the
@@ -164,8 +163,9 @@ Use the top bar or press **1–4** to switch views.
    **j/k**, **gg/G**, **Ctrl-D/U** scroll. The view follows new events until you scroll up;
    **G** resumes following. **q**, **Esc** or **l** go back.
    **a** edits HQ settings.
-4. **Archive** includes answered decisions automatically, alongside archived work,
-   reports and unanswered questions. Press **4**, then **v** for decision history.
+4. **Archive** shows archived tasks and memos, open questions and decision history
+   in one labelled list. Press **Enter** on a question to answer it. Required
+   questions pause linked work until answered. Proposed questions leave it running.
 
 **Context** (no tab): company facts, objectives, instructions, preferences and your
    decisions are managed through HQ chat.
@@ -194,23 +194,21 @@ itself or link a Required decision when progress must wait for a choice.
 Select an item with **j/k**, arrows or a click. Its full text appears beside
 the list, or below it in terminals narrower than 94 columns. Use **J/K** or the
 mouse wheel to scroll the reading pane. The line under the list shows only the keys
-the selected item accepts. Click one to use it. **Enter** opens the decision form or linked work.
+the selected item accepts. Click one to use it. **Enter** opens the selected memo, decision form or task.
 
 ### Investigating an archived item
 
-Click **All**, **Decisions**, **Work**, **Reports** or **Questions** to filter the
-list. **v** cycles through the filters. **/** searches the current view, including
-answers, reasons, report bodies and linked task names. Use **n** and **N** to
-move between matches. Select **All** to search across categories.
+Press **/** to search across titles, answers, reasons, memo bodies and linked
+task names. Use **n** and **N** to move between matches.
 
 Select a decision to read the answer and available context. **w** opens linked
 work. **Enter** lets you change an answer for future work. Saving a change
 doesn't undo earlier actions. Decisions linked to archived tasks are read-only
-until you restore the task. Archived questions can still pause active work.
+until you restore the task. Required questions still pause active work.
 
 Open archived work with **Enter** to inspect the task and its logs without
 restoring it. **r** restores manually archived items when the action is shown.
-Decisions remain in history after being restored to Inbox.
+Decisions stay in Archive.
 
 ### Reports
 
@@ -224,21 +222,20 @@ and ran the auth tests (14 passed).
 HQ_END
 ```
 
-HQ stores and shows it exactly as written: the subject is the Inbox title and the
+Agents are asked for a subject of up to 80 characters and a body of about 3–6 sentences.
+HQ stores and shows it exactly as written. The subject is the Inbox title and the
 rest is the reading pane. Nothing is filtered or rewritten. The status word is the
 only part HQ reads: `done` finishes the task, `blocked` and `needs-you` stop it
 under **Needs you**. Agents may recommend an option when they ask you something.
-To follow up, open the task's session yourself (Enter, then the **Session** button),
+From a memo, press **w** to select its agent, then **Enter** and **Session** to follow up,
 then retry or accept the task in Agents. A run that ends without a report gets
 a plain note saying so, and a refused action gets a "Needs permission" note naming it.
 
 ### Manage work and your inbox
 
-In Agents, press **p** on a task to add it to Inbox.
-It remains in Agents. Adding the same item twice won't duplicate it.
-If a required question is holding up a task, adding the task brings its questions
-back. Archived inbox items stay archived across reconnects; a new blocker or review
-can surface again.
+Tasks stay in Agents, including blocked tasks and tasks awaiting review. A memo
+can be archived independently of its task. A later report arrives as a new memo.
+Use **d** in Agents to answer a linked question, or open the question in Archive.
 
 Use **s** to stop queued or running work. **x** (or **Delete**) archives an inactive
 or queued task, including its linked inbox items. For running work, stop it first
@@ -258,10 +255,9 @@ Press **?** for the shortcut sheet. The status bar shows Normal, Insert or the c
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
-| `v` in Archive | Cycle through All, Decisions, Work, Reports and Questions |
 | `w` on a decision in Archive | Inspect the linked task |
-| `p`, `s`, `x` in Agents | Add to Inbox, stop, archive |
-| `d`, `x` in Inbox | Decide, archive |
+| `d`, `s`, `x` in Agents | Decide, stop, archive |
+| Enter, `w`, `d`, `x` in Inbox | Read memo, go to agent, decide, archive |
 | `r` in Archive | Restore to Inbox or Agents |
 | `y` | Copy the latest reply (Chat) or the summary / log (work details) |
 | `Up` / `Down`, `Tab`, `Ctrl-X` in chat | Recall messages, complete a `/command`, stop the reply |
@@ -276,7 +272,7 @@ Press **?** for the shortcut sheet. The status bar shows Normal, Insert or the c
 | `b`, `m`, `u` | Toggle briefing, open Inbox, show notifications |
 | `Ctrl-C` | Copy selected text, or do nothing when nothing is selected. Use Esc then q to quit. |
 | `Ctrl-Z`, `fg` | Suspend UI, then resume from a job-control shell |
-| `o`, `a` | Add a decision or context in its view, open HQ settings |
+| `o`, `a` | Add a decision in Archive or an entry in Context, open HQ settings |
 | `b` in isolated work details | Review the branch and diff, commit, merge or accept |
 | `Ctrl-J` / `Ctrl-K`, `Ctrl-S` | Next / previous form field, save |
 | `Esc` | Leave the prompt, cancel a form, or return from details |
@@ -366,6 +362,21 @@ Missing suites, failing commands, timeouts and changes to tracked files stop the
 merge. Git review shows the failure and the end of the test output when available.
 Fix the issue and refresh the review to try again. Acceptance remains a separate
 decision even when the tests pass.
+
+### Reading usage
+
+Open `/usage` and press **t**, **w**, **m** or **a** for today, seven days,
+30 days or all time. **p** switches between all projects and this directory
+including its subdirectories. **r** refreshes totals and retries pending writes.
+
+The source table separates HQ chat, automatic reviews, task agents and historical
+Learn calls. Project rows use the recorded directory. Isolated tasks count toward
+their original project. The agent table lists the ten highest reported costs.
+
+Token totals include cache reads and writes. Reasoning is separate when reported
+separately. Claude Code includes it in output. Provider costs can differ from
+subscription charges. Incomplete reports may undercount output and omit cost.
+The pending write count covers all projects, regardless of the selected period.
 
 ### Usage recovery
 
