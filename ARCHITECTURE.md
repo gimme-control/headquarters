@@ -32,6 +32,14 @@ The full underlying logs stay on the worker. They can contain sensitive data.
 The dashboard does not send raw logs to every model. Provider-side caching,
 compaction and billing remain the responsibility of each underlying CLI.
 
+Usage rows are what the CLIs report: one per OpenCode step, one per Claude Code
+run. A resumed Claude Code session reports totals that include its earlier runs,
+so HQ stores only the run's own share. Stopping a Claude Code run sends SIGINT so
+it still reports that run; if it never does, the calls already seen are kept as
+`partial` (input and cache exact, output and cost missing). Rows written before
+this (session totals) are converted on startup. Interactive Sessions opened
+outside the worker are not recorded.
+
 Usage limits cover new automatic reviews and follow-up assignments, checked
 between calls. They cannot interrupt in-flight work or estimate unreported
 usage. Do not use them as a monetary cap. Use provider spending controls for

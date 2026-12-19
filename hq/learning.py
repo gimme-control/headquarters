@@ -233,6 +233,7 @@ async def run(turn, timeout, auto=False):
         if task:
             model = task["launch_model"] if task["launch_model"] is not None else task["chosen_model"]
             agent = {"id": turn["id"], "directory": task["worktree"] or task["directory"],
+                     "project": task["directory"],
                      "restricted": bool(task["spawned"]), "model": model or "",
                      "session": task["session"], "topic": turn["topic"],
                      "read_only": task["read_only"]}

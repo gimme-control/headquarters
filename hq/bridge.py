@@ -36,9 +36,8 @@ def perform(action, v):
         command = {"clear": chat.clear, "stop_turn": chat.stop, "retry": chat.retry}[action]
         return command(v.get("topic", ""), v["agent"], os.getcwd())
     if action == "usage":
-        if v.get("period") not in usage.PERIODS:
-            raise ValueError("Unknown usage period.")
-        return usage.summary(store.rows, v["period"], os.getcwd() if v.get("project") else None)
+        return usage.summary(store.rows, v.get("period"), os.getcwd() if v.get("project") else None,
+                             day_start=v.get("today"))
     if action == "learn":
         return learning.send(v["subject"], v.get("question", ""), v.get("finding"))
     if action == "inbox":

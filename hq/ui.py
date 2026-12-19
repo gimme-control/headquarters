@@ -294,6 +294,9 @@ class Shortcuts(ModalScreen):
             yield Static(shortcut_sheet(), markup=False)
 
 
+USAGE_COLUMNS = ("Calls", "Input", "Cache read", "Cache write", "Output", "Total", "Cost")
+
+
 def usage_tables(data, scope):
     """Rich renderables for a usage.summary() result."""
 
@@ -301,23 +304,30 @@ def usage_tables(data, scope):
         grid = Table(title=title, title_justify="left", title_style="bold " + ACCENT,
                      box=None, pad_edge=False, expand=False)
         grid.add_column(first, style="default", no_wrap=True, max_width=48)
-        for name in ("Calls", "Input", "Cache read", "Output", "Total", "Cost"):
+        for name in USAGE_COLUMNS:
             grid.add_column(name, justify="right", style="dim" if name != "Cost" else "default")
         for row in rows:
             grid.add_row(label(row), str(row["calls"] or 0),
                          *(usage.tokens_label(row[k]) for k in
-                           ("input", "cache_read", "output", "tokens")),
+                           ("input", "cache_read", "cache_write", "output", "tokens")),
                          usage.cost_label(row["cost"]))
         if not rows or not any(r["calls"] for r in rows):
-            grid.add_row("Nothing recorded", "", "", "", "", "", "")
+            grid.add_row("Nothing recorded", *[""] * len(USAGE_COLUMNS))
         return grid
 
     names = {"chat": "HQ chat", "learn": "Learn", "task": "Task agents"}
     periods = [{**row, "name": name} for name, row in data["periods"].items()]
+    notes = [Text("Tokens and costs as OpenCode and Claude Code report them (estimates; "
+                  "subscription or free models can show $0). Calls are model requests. "
+                  "Total = input + cache read + cache write + output.", "dim")]
+    if partial := data["periods"][data["period"]].get("partial"):
+        notes.append(Text(f"{partial} run{'s' if partial != 1 else ''} stopped before Claude Code "
+                          "reported totals: input and cache are exact, output and cost are "
+                          "missing.", "yellow"))
     return Group(
         Text(f"Usage · {scope} · breakdowns for {data['period']}", "bold default"),
-        Text("Costs are what OpenCode / Claude Code report; subscription or free models "
-             "can show $0. Input excludes cache reads.\n", "dim"),
+        *notes,
+        Text(""),
         table("Totals", "Period", periods, lambda r: r["name"]),
         Text(""),
         table("By source", "Source", data["sources"], lambda r: names.get(r["source"], r["source"])),
@@ -350,7 +360,8 @@ class Usage(ModalScreen):
     async def load(self):
         body = self.query_one("#usage-body", Static)
         try:
-            data = await self.app.write("usage", period=self.period, project=self.project)
+            data = await self.app.write("usage", period=self.period, project=self.project,
+                                        today=usage.local_day_start())
         except (OSError, ValueError, sqlite3.Error) as exc:
             body.update(Text(str(exc), "red"))
             return

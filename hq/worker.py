@@ -119,12 +119,46 @@ def opencode_command(task, title, prompt, auto, plan=False):
     return command + [prompt]
 
 
+STOP_GRACE = 5  # Seconds a stopped CLI gets to report its usage and exit.
+
+
+def interrupt(process, claude):
+    """Ask a run to stop. Claude Code reports a run's usage on SIGINT, not on SIGTERM."""
+    try:
+        os.killpg(process.pid, signal.SIGINT if claude else signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
+async def finish(process, keep):
+    """Pass a stopping run's remaining output lines to `keep`, then make sure it exits."""
+    deadline = asyncio.get_running_loop().time() + STOP_GRACE
+    try:
+        async with asyncio.timeout_at(deadline):
+            while line := await process.stdout.readline():
+                keep(line)
+            await process.wait()
+    except (TimeoutError, ValueError):
+        pass
+    if process.returncode is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), 5)
+        except TimeoutError:
+            os.killpg(process.pid, signal.SIGKILL)
+            await process.wait()
+        except ProcessLookupError:
+            pass
+
+
 async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=None, report=None,
                  env=None, denials=None, raw_log=None, plan=None):
     """Run one agent turn. No human answers permission prompts here: both backends deny
     them immediately and the agent continues. Each denial is appended to `denials`.
     `raw_log`, if given, receives the backend's raw output lines as read.
-    `plan` defaults to plan mode for conversation turns (`on_text`)."""
+    `plan` defaults to plan mode for conversation turns (`on_text`).
+    Usage is recorded per OpenCode step as it arrives, and per Claude Code run at the end,
+    including runs stopped early (see usage.py)."""
     claude = backends.is_claude(task["model"])
     plan = bool(on_text) if plan is None else plan
     restricted = bool(task.get("restricted") or task.get("verify_task") or (task.get("spawned") and task.get("read_only")))
@@ -142,6 +176,19 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
     denials = [] if denials is None else denials
     collector = memos.Collector()
     process = None
+    source = "task" if log else ("learn" if task.get("topic") else "chat")
+    where = task.get("project") or task["directory"]  # A worktree's usage belongs to its project.
+    current_model = task.get("model") or ""
+    run = usage.ClaudeRun() if claude else None
+    gate_deadline = None
+
+    def spend(data):
+        if run:
+            run.observe(data)
+        elif spent := usage.from_opencode(data):
+            usage.record(source, task["id"], where, current_model, spent,
+                         session=data.get("sessionID") or task["session"])
+
     try:
         async with asyncio.timeout(timeout):
             process = await asyncio.create_subprocess_exec(
@@ -164,11 +211,7 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                               (task["model"], task["id"]))
 
             error = ""
-            source = "task" if log else ("learn" if task.get("topic") else "chat")
-            current_model = task.get("model") or ""
-
             last_line = ""
-            gate_deadline = None
             success_time = terminal_time = None
             while True:
                 # Drain any adjacent reports already being emitted, but don't wait
@@ -186,9 +229,7 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                     raw_log.write(line)
                 raw = parse_event(line)
                 if claude and raw:
-                    for name, spent in usage.from_claude(raw):
-                        usage.record(source, task["id"], task["directory"],
-                                     name or current_model, spent)
+                    spend(raw)
                     # Log the translated events so evidence() and the UI read one format.
                     events = backends.translate_claude(raw)
                     if log:
@@ -204,8 +245,8 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                             events = [{"type": "permission_denied", "part": {"tool": denied}}]
                 for data in events:
                     current_model = reported_model(data) or current_model
-                    if not claude and (spent := usage.from_opencode(data)):
-                        usage.record(source, task["id"], task["directory"], current_model, spent)
+                    if not claude:
+                        spend(data)
                     if data.get("type") == "permission_denied":
                         if claude:
                             denials.append(data["part"]["tool"])
@@ -251,10 +292,7 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                                 success_time = timestamp
                             report.append(entry)
                         if gate_deadline is None and any(map(requires_input, lines)):
-                            try:
-                                os.killpg(process.pid, signal.SIGTERM)
-                            except ProcessLookupError:
-                                pass
+                            interrupt(process, claude)
                             gate_deadline = asyncio.get_running_loop().time() + 0.05
             if gate_deadline is not None:
                 return
@@ -265,15 +303,20 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
                 name = "Claude Code" if claude else "OpenCode"
                 raise RuntimeError(error or last_line or f"{name} exited {result}")
     finally:
+        # Gate, stop, timeout or failure: keep reading so the final usage report counts.
         if process and process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                await asyncio.wait_for(process.wait(), 5)
-            except TimeoutError:
-                os.killpg(process.pid, signal.SIGKILL)
-                await process.wait()
-            except ProcessLookupError:
-                pass
+            if gate_deadline is None:
+                interrupt(process, claude)
+
+            def keep(line):
+                if raw_log:
+                    raw_log.write(line)
+                if data := parse_event(line):
+                    spend(data)
+
+            await finish(process, keep)
+        if run:
+            usage.record_run(source, task["id"], where, run, current_model)
 
 
 def task_prompt(task):
@@ -344,6 +387,7 @@ async def run_task(task, auto, timeout):
     report = []
     denials = []
     store.event(f"Started #{task_id} · {task['name']}")
+    task["project"] = task["directory"]  # prepare() may switch directory to a worktree.
     try:
         await asyncio.to_thread(workspaces.prepare, task)
         if not task["route_reason"]:

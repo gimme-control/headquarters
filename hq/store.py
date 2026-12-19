@@ -212,6 +212,20 @@ def initialize(db):
             db.execute(f"ALTER TABLE {table} ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0")
         if "cost" not in existing:
             db.execute(f"ALTER TABLE {table} ADD COLUMN cost REAL NOT NULL DEFAULT 0")
+    # basis: step (OpenCode), run (Claude Code), partial (run without a final report),
+    # migrated/legacy (converted/kept older rows), '' (not yet converted; see usage.migrate).
+    usage_columns = {r["name"] for r in db.execute("PRAGMA table_info(usage)")}
+    for name, definition in {"session": "TEXT NOT NULL DEFAULT ''",
+                             "calls": "INTEGER NOT NULL DEFAULT 1",
+                             "basis": "TEXT NOT NULL DEFAULT ''"}.items():
+        if name not in usage_columns:
+            db.execute(f"ALTER TABLE usage ADD COLUMN {name} {definition}")
+    db.execute("CREATE INDEX IF NOT EXISTS usage_ref ON usage(source,ref)")
+    db.execute("CREATE INDEX IF NOT EXISTS usage_session ON usage(session,model)")
+    db.execute("CREATE INDEX IF NOT EXISTS usage_unconverted ON usage(id) WHERE basis=''")
+    from .usage import migrate
+
+    migrate(db)
     from .memory import remember
 
     for goal in db.execute(
