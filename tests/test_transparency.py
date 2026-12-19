@@ -53,7 +53,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertIn("grep", visible(app))
                 await pilot.press("enter")
-                for label in ("Analyst", "test/actual", "running", "grep", "Stop"):
+                for label in ("Agent #1", "test/actual", "running", "grep", "Stop"):
                     self.assertIn(label, visible(app))
                 await pilot.press("s")
                 self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "stopping")
@@ -65,7 +65,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         app = HQ()
         async with app.run_test(size=(100, 32)) as pilot:
             await pilot.press("3", "enter")
-            self.assertIn("Analyst", visible(app))
+            self.assertIn("Agent #1", visible(app))
             self.assertIn("test/actual", visible(app))
             self.assertNotIn("test/other", visible(app))
 
@@ -198,7 +198,7 @@ print(json.dumps({'type':'text','part':{'text':json.dumps({e['body']:e.get('invo
 
     async def test_routing_failure_is_not_a_model_run(self):
         self.task()
-        store.execute("UPDATE tasks SET chosen_model='test/missing',complexity='simple'")
+        store.execute("UPDATE tasks SET chosen_model='test/missing'")
         with patch("hq.routing.available_models", return_value=["test/other"]):
             await worker.run_task(store.claim(), False, 3)
         app = HQ()

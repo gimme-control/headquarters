@@ -53,85 +53,40 @@ There's one HQ conversation per working directory. Existing installations keep
 the original primary chat session and instructions. If offline,
 sending starts the worker with default permissions, including any previously queued work.
 
-Click the model under the prompt or press **Ctrl+T** to change HQ's
-chat model across projects. Search the OpenCode list, choose with ↑/↓ and Enter, or
-type a full `provider/model#variant` (variant optional). The same shortcut works
-in HQ settings and task forms. A task choice applies only to that task and its retries.
-Leave the task model blank for automatic routing.
+Click the model under the prompt or press **Ctrl+T** to change HQ's chat model across
+projects. The picker lists what `opencode models` reports right now; for Claude Code type
+`claude-code/<name>` with any model name or alias Claude Code accepts. Add `#<effort>`
+(e.g. `#high`) only if you want one: HQ passes `--effort` to Claude Code, or the variant to
+OpenCode, only then. The same shortcut works in HQ settings and the task form.
 
-You can stay in one chat and say “Use `provider/model` for the test run and
-use your usual model to review the results.” Substitute an ID from the picker.
-Receipts show explicit requests or the planned complexity. At first dispatch HQ
-queries `opencode models --standalone` in the task directory. It uses name hints
-(e.g. fast/mini for simple, opus/astra for complex, otherwise standard) to rank
-listed models, falling back to another tier or the OpenCode default if discovery fails.
-These are heuristics, not benchmarks. Explicit requests are never substituted:
-a missing base ID blocks the task; if discovery fails, OpenCode checks the exact ID.
-Listing does not validate variant support, credentials or quota. Operations shows the
-selected model, reason, dependency state and live evidence. Retries reuse the selection.
+**Which model a task runs on:**
+- Tasks HQ chat creates: chat picks a model for each one from the live OpenCode list (plus
+  Claude Code when it is installed), or uses exactly the one you name.
+- Tasks from the task form (**n**): the model you choose, or the CLI's own default if blank.
 
-Try “Let's think through the unit economics. Just discuss for now.” Then “Analyze
-GPU usage at 20 and 40 hours independently, then combine both results into a report.”
-The conversation runs through OpenCode's plan agent. It can respond normally or include
-structured assignments. Headquarters validates and queues them after a successful reply;
-look for **↳ #number** as the actual receipt. Execution uses the current directory, the
-selected task model and a separate session. Chat receives recent task results and
-objectives on the next turn. Task runs cannot recursively enqueue work through chat.
+HQ never renames models: before a run it shows what was chosen, then exactly what the
+session reports. An OpenCode model missing from the live list blocks the task with a clear
+message; Claude Code checks its own model names. Retries reuse the same model.
 
-## Background coordination
-
-Try “Compare the two latency measurements independently. Check whether the
-samples support our launch criterion and flag any assumptions.” Completed,
-blocked and review outcomes wake HQ even with the UI closed. Chat labels the
-reply **Worker update**. A two-second delay groups nearby results for the same
-request. Each request has its own review session. Workers cannot delegate.
-
-- Ordinary chat can assign edits directly. Automatic follow-ups default to
-  read-only checks and questions. To authorize follow-up edits, start a new main
-  chat message with `/run <goal>`. Follow-up edits use a separate Git
-  checkout and do not inherit the worker's automatic approval flag.
-- HQ can request an independent reviewer with `verify: true` on an assignment.
-  Downstream assignments wait for the reviewer too. A review is a model check,
-  not a guarantee. Ask for concrete test output. For stronger isolation configure
-  permissions on the underlying CLIs. Worktrees are not security sandboxes.
-- To run independent writers concurrently, ask for isolated worktrees. Start
-  from a clean committed project. Inspect the path in Operations, check the
-  diff, commit the desired changes there and integrate the branch `hq/task-ID`
-  into your checkout before accepting the task. HQ doesn't commit, merge or
-  remove these checkouts. Non-isolated work still uses one writer per repo.
-- Each run ends with one report the agent writes like a short email (see
-  *Reports* below). Inbox shows it exactly as written.
-- Each request allows five automatic reviews and three extra assignments.
-  `HQ_FOLLOWUP_TOKENS` defaults to 150000 reported tokens for these extra
-  calls. This is a soft limit checked between batches. Already queued work,
-  initial assignments and missing usage reports can exceed it. Set
-  `HQ_COORDINATE=0` on the worker to suppress new reassessments.
-  A newer main-chat message prevents expansion of earlier requests. Clearing
-  chat retires unclaimed reports. Neither action cancels existing tasks.
-  Stop those individually in Operations. Retry a failed latest review with `/retry`.
 
 ## OpenCode or Claude Code
 
-Tasks run through OpenCode by default. To run one through the Claude Code CLI
-directly, give it a `claude-code/<model>` ID: `claude-code/opus`, `claude-code/sonnet`,
-`claude-code/haiku`, `claude-code/fable`, or a full model name, with an optional effort
-variant such as `claude-code/opus#high`. The model picker lists these when `claude` is on
-PATH (override with `HQ_CLAUDE`). In chat, say e.g. “Use `claude-code/opus` for the
-refactor”. Setting HQ's chat model to one also runs chat through Claude Code (plan mode).
+Tasks run through OpenCode by default. To run one through the Claude Code CLI, give it
+a `claude-code/<model>` ID: an alias such as `claude-code/opus` (Claude Code's latest of that
+family) or a full model name, optionally with `#<effort>`. HQ passes the name straight to
+`claude --model`. In chat, say e.g. “Use `claude-code/opus` for the refactor”. Setting HQ's
+chat model to one also runs chat through Claude Code (plan mode).
 
 Claude Code runs headless: `claude -p --output-format stream-json --permission-prompts none`.
 Its permission mode is `acceptEdits` (or `auto` with `--auto`). Read-only work and chat use
 `plan`. Automatic reviews and read-only Learn discussions use Read, Glob and Grep.
 Linked Learn messages to an unpaused editing worker can edit. Override the modes with `HQ_CLAUDE_MODE` and
 `HQ_CLAUDE_AUTO_MODE`. Your `~/.claude` and project settings, including `permissions.allow`,
-apply. Automatic routing only picks OpenCode models; Claude Code runs only when you name it.
+apply.
 
-Automatic routing skips unavailable OpenCode models. A task that fails with “Model is
-unavailable” records that model (ignoring `#variant`) and routing avoids it for
-`HQ_MODEL_COOLDOWN` seconds (default 1800); a retried task is routed again. List models to
-always avoid in `HQ_EXCLUDE_MODELS` (comma or space separated, e.g. `opencode/tidepool-alpha-free`).
-If every listed OpenCode model is excluded, the task blocks with a clear message instead of
-using the OpenCode default. Explicit task models are never filtered.
+A task that fails with “Model is unavailable” records that model (ignoring `#variant`), and
+HQ chat leaves it out of its list for `HQ_MODEL_COOLDOWN` seconds (default 1800). Models in
+`HQ_EXCLUDE_MODELS` (comma or space separated) are never offered to chat.
 
 In chat, the requested model ID no longer has to appear in your message (the `provider/model`
 format is still validated). Each `HQ_TASK`, `HQ_RETRY`, `HQ_CONTEXT` and `HQ_DECISION` line is saved or

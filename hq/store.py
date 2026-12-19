@@ -130,6 +130,8 @@ def initialize(db):
         "attempt": "INTEGER NOT NULL DEFAULT 0",
         # Latest Context revision a run has seen; a resumed session gets only newer entries.
         "context_rev": "INTEGER NOT NULL DEFAULT 0",
+        # Who chose the model: 'HQ chat', 'you', or '' (the CLI's own default).
+        "picked_by": "TEXT NOT NULL DEFAULT ''",
     }.items():
         if name not in columns:
             db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
@@ -453,8 +455,7 @@ def claim():
                    for other, reader in active):
                 continue
             task = dict(row)
-            if task["complexity"]:
-                task["name"] = f"Agent #{task['id']}"
+            task["name"] = f"Agent #{task['id']}"
             task["context_since"] = task["context_rev"]
             task["parents"] = [dict(p) for p in db.execute(
                 """SELECT p.id,p.title,p.note FROM dependencies d JOIN tasks p ON p.id=d.parent

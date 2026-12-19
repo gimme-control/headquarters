@@ -186,19 +186,13 @@ def motion(key, previous, position, height, end):
 
 
 def work_model(task):
-    if task["reported_model"]:
-        return task["reported_model"]
-    if task["launch_model"] is not None:
-        return task["launch_model"] or "OpenCode default · unreported"
+    """The model a task's session reported, exactly as reported; before that, what was chosen."""
+    if task["reported_model"] or task["launch_model"] is not None:
+        return backends.label(task["launch_model"] or task["chosen_model"] or "",
+                              task["reported_model"])
     if task["attempt"] and task["status"] != "queued":
         return "Starting" if task["status"] == "running" else "Not launched"
-    if task["chosen_model"]:
-        return task["chosen_model"]
-    if task["attempt"] or task["route_reason"]:
-        return "OpenCode default · unreported"
-    if task["status"] != "queued":
-        return "Unknown"
-    return "Auto at dispatch" if task["complexity"] else task["model"] or "OpenCode default"
+    return backends.label(task["chosen_model"] or "")
 
 
 class PaneWheel:
@@ -432,8 +426,9 @@ class ModelPicker(ModalScreen):
     def compose(self):
         with Vertical(classes="panel"):
             yield Label(self.heading, classes="heading", markup=False)
-            yield Label("Current: " + (self.current or self.default), markup=False)
-            yield Input(placeholder="Search or enter provider/model#variant")
+            current = backends.label(self.current) if self.current else self.default
+            yield Label("Current: " + current, markup=False)
+            yield Input(placeholder="Search, or type a model (claude-code/<name> for Claude Code)")
             yield OptionList()
             yield Static("Loading models…", id="model-help")
 
@@ -452,9 +447,10 @@ class ModelPicker(ModalScreen):
             self.models = await asyncio.to_thread(available_models, Path(self.directory).expanduser())
         self.filter_models(self.query_one(Input).value)
         self.query_one("#model-help", Static).update(
-            "↑ ↓ select   Enter apply   Esc cancel"
-            if self.models
-            else "No models listed. Enter an exact ID or Esc to cancel."
+            ("↑ ↓ select   Enter apply   Esc cancel" if self.models
+             else "OpenCode listed no models. Type an exact ID or press Esc.")
+            + "\nClaude Code: type claude-code/<any model name or alias>, e.g. claude-code/opus."
+            + "\nAdd #<effort> (e.g. #high) to set an effort; otherwise the CLI default is used."
         )
 
     def on_input_changed(self, event):
@@ -472,9 +468,15 @@ class ModelPicker(ModalScreen):
             except ValueError:
                 pass
         options = self.query_one(OptionList)
-        options.clear_options().add_options([Text(m or self.default) for m in self.matches])
+        options.clear_options().add_options([self.option(m) for m in self.matches])
         if self.matches:
             options.highlighted = self.matches.index(query) if query in self.matches else 0
+
+    def option(self, model):
+        return Text(model) if model else Text(self.default)
+
+    def choose(self, model):
+        self.dismiss(model)
 
     def action_move(self, step):
         options = self.query_one(OptionList)
@@ -485,10 +487,10 @@ class ModelPicker(ModalScreen):
         event.stop()
         index = self.query_one(OptionList).highlighted
         if self.matches and index is not None:
-            self.dismiss(self.matches[index])
+            self.choose(self.matches[index])
 
     def on_option_list_option_selected(self, event):
-        self.dismiss(self.matches[event.option_index])
+        self.choose(self.matches[event.option_index])
 
 
 COMMANDS = {
@@ -505,7 +507,7 @@ COMMANDS = {
 
 
 def reply_meta(turn):
-    model = turn.get("reported_model") or turn.get("chosen_model") or "OpenCode default"
+    model = backends.label(turn.get("chosen_model") or "", turn.get("reported_model") or "")
     spent = usage.brief(turn.get("tokens"), turn.get("cost"))
     return " · ".join(filter(None, [model, spent]))
 
@@ -612,7 +614,7 @@ class Form(ModalScreen):
                 self.heading + " · Model",
                 field.value,
                 directory,
-                "Automatic routing" if task else "OpenCode default",
+                "CLI default" if task else "OpenCode default",
             ),
             apply,
         )
@@ -1000,7 +1002,7 @@ class Detail(ModalScreen):
         questions = [d for d in decisions if not d["answer"]]
         self.pending = questions[0] if questions else None
         paused = self.pending and self.pending["kind"] == "Required"
-        agent = t["assigned"] or (f"Agent #{self.tid}" if t["complexity"] else t["name"])
+        agent = t["assigned"] or f"Agent #{self.tid}"
         summary = Text(f"#{self.tid} · {state} · ", COLORS.get(state, "dim"))
         summary.append(f"{agent} · {work_model(t)}\n", "bold default")
         if paused:
@@ -1014,12 +1016,11 @@ class Detail(ModalScreen):
         parents = self.app.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
                                 WHERE d.task_id=? ORDER BY p.id""", (self.tid,))
         mode = "read only" if t["read_only"] else "exclusive"
-        reason = t["route_reason"] or ("explicit request" if t["chosen_model"] else "auto at dispatch")
-        summary.append(f"{mode} · {t['complexity'] or 'legacy'} · "
-                       f"{reason if t['complexity'] else 'saved setting'}\n")
+        picked = f"model picked by {t['picked_by']}" if t["picked_by"] else "CLI default model"
+        summary.append(f"{mode} · {picked}\n")
         if t["launch_model"] is not None:
-            summary.append(f"Attempt {t['attempt']} · CLI: {t['launch_model'] or 'default'}"
-                           f" · Reported: {t['reported_model'] or 'unknown'}\n")
+            summary.append(f"Attempt {t['attempt']} · Sent to CLI: {t['launch_model'] or 'default'}"
+                           f" · Session reported: {t['reported_model'] or 'nothing yet'}\n")
         if t["worktree"]:
             summary.append(f"Isolated branch  hq/task-{t['verify_task'] or self.tid}\n", ACCENT)
         if spent := usage.brief(t["tokens"], t["cost"]):
@@ -1439,7 +1440,7 @@ class HQ(App):
             line = Text(label, style="bold cyan")
             self.query_one("#role", Static).update(line)
             return
-        line = Text("Ctrl+T  " + (agent["model"] or "OpenCode default") + " ▾", "dim")
+        line = Text("Ctrl+T  " + backends.label(agent["model"]) + " ▾", "dim")
         self.query_one("#role", Static).update(line)
 
     @on(Click, "#role")
@@ -1867,7 +1868,7 @@ class HQ(App):
                 ("objective", "Objective", 0, [("None", 0)] + goals),
                 (
                     "model",
-                    "Task model · Ctrl+T to choose, blank for automatic routing",
+                    "Task model · Ctrl+T to choose, blank for the CLI default",
                     "",
                     False,
                 ),

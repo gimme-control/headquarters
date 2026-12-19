@@ -3,7 +3,7 @@
 import json
 import re
 
-from . import coordinator, workspaces, inbox, learning, memory, routing, store
+from . import backends, coordinator, workspaces, inbox, learning, memory, routing, store
 from .worker import evidence, invoke
 
 
@@ -109,13 +109,15 @@ Ask before consequential architecture, product taste, spending or hard-to-revers
 Investigate uncertain assumptions, cite evidence and stop when the requested work is complete.
 Avoid duplicating active tasks. If the request is ambiguous, ask a short follow-up.
 For each assignment append one plain JSON line:
-HQ_TASK {"key":"measure","title":"Profile encoding latency","criteria":"Report measured p95 in ms","priority":2,"complexity":"standard","read_only":false}
-complexity: simple for routine steps, standard for focused work, complex for multi-system or
-high-risk work. priority: 1 critical, 2 high, 3 normal. read_only true only for inspection
+HQ_TASK {"key":"measure","title":"Profile encoding latency","criteria":"Report measured p95 in ms","priority":2,"model":"provider/model","read_only":false}
+model: always pick one for each assignment, suited to the task (difficulty against speed and
+cost), from "models" in HQ state: an OpenCode ID exactly as listed, or, when Claude Code is
+available, "claude-code/<name>" with any model name or alias Claude Code accepts. If the
+user names a model, use exactly that. Add "#<effort>" (for example "#high") only when the user
+asks for an effort level. priority: 1 critical, 2 high, 3 normal. read_only true only for inspection
 without changes. Optional depends_on: earlier keys in this reply or task IDs in this project.
 Optional objective_id: an active objective's objective_id. Include enough context to work
-independently. Add "model":"provider/model" (optional #variant) only when the user asks for a
-model, using their exact ID; if unclear, ask for it. Never guess a model or change defaults.
+independently.
 Record each meaningful product choice you make, with rationale, as one line:
 HQ_DECISION {"kind":"Made","question":"Which option?","reason":"Tradeoffs and rationale","answer":"Choice made"}
 When a step needs the user's judgment use kind Required (holds the linked work) or Proposed
@@ -132,6 +134,17 @@ queued or completed yourself; Headquarters displays the actual receipts."""
 # Resend the full rules and state this often within one session, in case the CLI
 # compacted the session's early turns away.
 FULL_EVERY = 25
+
+
+
+def models(directory):
+    """What chat may pick from: OpenCode's live list (minus recently unavailable models)."""
+    try:
+        listed = routing.avoid(routing.cached_models(directory))
+    except ValueError:
+        listed = []
+    return {"opencode": listed, "claude_code": "available" if backends.claude_available()
+            else "not installed"}
 
 
 def state(turn):
@@ -174,7 +187,8 @@ def state(turn):
         (SELECT max(id) FROM turns WHERE directory=? AND topic='' AND status='cleared'),0)
         ORDER BY id DESC LIMIT 4""", (turn["directory"], turn["directory"]))
     return {"reviews": updates, "context": memory.entries(editable=True), "decisions": compact,
-            "inbox": view["inbox"], "operations": view["operations"]}
+            "inbox": view["inbox"], "operations": view["operations"],
+            "models": models(turn["directory"])}
 
 
 def delta(old, new):
@@ -312,10 +326,9 @@ def delegate(db, turn, line, keys=None, rejected=()):
     verify = data.get("verify", False)
     if type(verify) is not bool or (verify and turn.get("origin")):
         raise ValueError("Only initial assignments may request independent review")
-    level = data.get("complexity", routing.complexity(data["title"] + " " + data["criteria"]))
     reader = data.get("read_only", False)
-    if level not in ("simple", "standard", "complex") or type(reader) is not bool:
-        raise ValueError("Invalid complexity or read_only")
+    if type(reader) is not bool:
+        raise ValueError("Invalid read_only")
     agent_id = turn["agent_id"]
     if "agent" in data:  # Legacy structured replies from saved sessions.
         legacy = db.execute("SELECT id FROM agents WHERE name=? COLLATE NOCASE",
@@ -354,9 +367,9 @@ def delegate(db, turn, line, keys=None, rejected=()):
             keys[key] = old
         return f"Already assigned · #{duplicate['id']} {title}"
     tid = db.execute(
-        """INSERT INTO tasks(directory,agent_id,title,chosen_model,criteria,priority,objective_id,complexity,read_only)
+        """INSERT INTO tasks(directory,agent_id,title,chosen_model,criteria,priority,objective_id,picked_by,read_only)
                         VALUES (?,?,?,?,?,?,?,?,?)""",
-        (*args, model, data["criteria"], priority, goal, level, reader),
+        (*args, model, data["criteria"], priority, goal, "HQ chat" if model else "", reader),
     ).lastrowid
     origin = turn.get("origin") or turn.get("id")
     if origin and db.execute("SELECT 1 FROM turns WHERE id=?", (origin,)).fetchone():
@@ -373,13 +386,13 @@ def delegate(db, turn, line, keys=None, rejected=()):
             raise ValueError("Isolation only applies to editing tasks")
         workspaces.allocate(db, tid, turn["directory"])
     db.executemany("INSERT INTO dependencies VALUES (?,?)", [(tid, p) for p in parents])
-    receipt = f"↳ #{tid} → Agent #{tid} · {model or 'Auto · ' + level} · {title}"
+    receipt = f"↳ #{tid} → Agent #{tid} · {backends.label(model)} · {title}"
     if verify:
         reviewer = db.execute("""INSERT INTO tasks(directory,agent_id,title,criteria,priority,
-            chosen_model,complexity,read_only,origin,verify_task,worktree)
+            chosen_model,picked_by,read_only,origin,verify_task,worktree)
             SELECT directory,agent_id,?,'Check each criterion independently. Report blocked if any '
             || 'claim lacks evidence or fails. Cite supporting files and remaining limitations.',
-            priority,chosen_model,'standard',1,origin,id,worktree FROM tasks WHERE id=?""",
+            priority,chosen_model,picked_by,1,origin,id,worktree FROM tasks WHERE id=?""",
             (f"Verify #{tid} · {title}", tid)).lastrowid
         db.execute("INSERT INTO dependencies VALUES (?,?)", (reviewer, tid))
         receipt += f" · independent review #{reviewer}"

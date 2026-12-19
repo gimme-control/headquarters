@@ -9,14 +9,26 @@ import re
 import shutil
 
 CLAUDE = "claude-code/"
-# Aliases Claude Code resolves to its latest models; full model names work as well.
-CLAUDE_MODELS = ("haiku", "sonnet", "opus", "fable")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 OPENCODE_DENIAL = re.compile(r"permission requested: (.+?); auto-rejecting")
 
 
 def is_claude(model):
     return bool(model) and model.startswith(CLAUDE)
+
+
+def split(model):
+    """`provider/model#effort` → (provider/model, effort)."""
+    base, _, variant = (model or "").partition("#")
+    return base, variant
+
+
+def label(model, reported=""):
+    """The model a session reported, exactly as reported; before that, what was chosen.
+    An effort is shown only when one was chosen. Nothing chosen runs the CLI default."""
+    base, variant = split(model)
+    shown = reported or base or "OpenCode default"
+    return f"{shown}#{variant}" if variant else shown
 
 
 def opencode():
@@ -27,13 +39,14 @@ def claude():
     return os.environ.get("HQ_CLAUDE", "claude")
 
 
-def claude_models():
-    return [CLAUDE + name for name in CLAUDE_MODELS] if shutil.which(claude()) else []
+def claude_available():
+    """Claude Code has no model list to ask for: it accepts any model name or alias."""
+    return bool(shutil.which(claude()))
 
 
 def claude_command(task, title, *, auto, plan, read_tools):
     """Headless run. Anything that would need a prompt is denied, never left waiting."""
-    name, _, effort = task["model"].removeprefix(CLAUDE).partition("#")
+    base, effort = split(task["model"])
     if plan:
         mode = "plan"
     elif auto:
@@ -43,9 +56,9 @@ def claude_command(task, title, *, auto, plan, read_tools):
     command = [
         claude(), "-p", "--output-format", "stream-json", "--verbose",
         "--permission-mode", mode, "--permission-prompts", "none",
-        "--model", name, "--name", title,
+        "--model", base.removeprefix(CLAUDE), "--name", title,
     ]
-    if effort:
+    if effort:  # Only when you chose one; otherwise Claude Code uses its own default.
         command += ["--effort", effort]
     if task["session"]:
         command += ["--resume", task["session"]]

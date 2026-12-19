@@ -129,13 +129,12 @@ raise SystemExit(1)
         self.assertEqual(memo["message"], "Session ended without a report")
         self.assertIn("Not logged in", memo["memo"])
 
-    def test_routing_lists_claude_but_routes_automatically_to_opencode(self):
+    def test_lists_opencode_models_live_and_checks_choices(self):
         models = routing.available_models(self.root)
-        self.assertEqual(models[:4], [f"claude-code/{m}" for m in backends.CLAUDE_MODELS])
-        self.assertIn("test/standard", models)
-        self.assertEqual(routing.route("complex", "", models)[0], "test/standard")
-        self.assertEqual(routing.route("simple", "claude-code/opus-x", models)[0],
-                         "claude-code/opus-x")
-        self.assertEqual(routing.route("simple", "test/standard", models)[0], "test/standard")
+        self.assertEqual(models, ["test/standard"])  # OpenCode's live list, nothing added
+        self.assertTrue(backends.claude_available())
+        self.assertEqual(routing.route("", models)[0], "")
+        self.assertEqual(routing.route("claude-code/opus-x", models)[0], "claude-code/opus-x")
+        self.assertEqual(routing.route("test/standard", models)[0], "test/standard")
         with self.assertRaises(ValueError):
-            routing.route("simple", "test/missing", models)
+            routing.route("test/missing", models)

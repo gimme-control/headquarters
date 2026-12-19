@@ -40,8 +40,8 @@ else:
 
     async def test_parallel_readers_and_dependent_writer(self):
         await self.plan(
-            dict(key="a", title="List files", read_only=True, complexity="simple"),
-            dict(key="b", title="Analyze architecture", read_only=True, complexity="complex"),
+            dict(key="a", title="List files", read_only=True, model="test/fast"),
+            dict(key="b", title="Analyze architecture", read_only=True, model="test/deep"),
             dict(title="Combine", depends_on=["a", "b"], priority=1, model="test/fast#low"),
         )
         a, b = store.claim(), store.claim()
@@ -79,7 +79,7 @@ else:
     def test_upgrade_preserves_saved_session_model_and_instructions(self):
         with store.connect() as db:
             db.execute("DROP TABLE dependencies")
-            for col in ("complexity", "read_only", "route_reason"):
+            for col in ("read_only", "route_reason"):
                 db.execute(f"ALTER TABLE tasks DROP COLUMN {col}")
             db.execute("INSERT INTO agents(name,instructions,model) VALUES ('Old','Keep','p/old')")
             db.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,session,chosen_model)
@@ -89,7 +89,6 @@ else:
         job = store.claim()
         self.assertEqual((job["session"], job["model"], job["instructions"]),
                          ("ses_saved", "p/pinned", "Keep"))
-        self.assertFalse(job["complexity"])
 
     async def test_model_not_in_message_is_accepted(self):
         await self.plan(dict(title="Other", model="test/deep"), question="Do the work")
@@ -181,10 +180,10 @@ else:
         await self.plan(dict(title="First", depends_on=["next"]), dict(key="next", title="Other"))
         self.assertEqual([t["title"] for t in store.rows("SELECT title FROM tasks")], ["Other"])
 
-    async def test_unavailable_models_are_skipped_by_routing(self):
+    async def test_unavailable_models_are_left_out_of_chats_list(self):
         from hq import routing
         models = ["test/standard", "test/deep"]
-        self.assertEqual(routing.route("standard", "", routing.avoid(models))[0], "test/standard")
+        self.assertEqual(routing.avoid(models), models)
         routing.record_unavailable("test/standard#high")
         self.assertEqual(routing.avoid(models), ["test/deep"])
         with patch.dict(os.environ, HQ_EXCLUDE_MODELS="test/deep, other/x"):
@@ -195,9 +194,8 @@ else:
         with patch.dict(os.environ, HQ_EXCLUDE_MODELS="test/deep", HQ_MODEL_COOLDOWN="0"):
             self.assertEqual(routing.avoid(["test/standard", "test/deep", "claude-code/opus"]),
                              ["test/standard", "claude-code/opus"])
-        self.assertEqual(routing.route("standard", "", ["claude-code/opus", "test/deep"])[0], "test/deep")
 
-    async def test_unavailable_failure_is_recorded_and_retry_reroutes(self):
+    async def test_unavailable_failure_is_recorded(self):
         from hq import routing
         exe = self.root / "fake"
         exe.write_text("""#!/usr/bin/env python3
@@ -208,20 +206,23 @@ else:
     print(json.dumps({'type':'error','error':{'message':'Upstream request failed: Model is unavailable.'}}))
     sys.exit(1)
 """)
-        await self.plan(dict(title="Auto", complexity="standard"))
+        await self.plan(dict(title="Picked", model="test/standard"))
         await worker.run_task(store.claim(), False, 5)
-        task = store.rows("SELECT status,chosen_model,route_reason FROM tasks")[0]
-        self.assertEqual(task["status"], "blocked")
-        self.assertEqual((task["chosen_model"], task["route_reason"]), ("", ""))
+        task = store.rows("SELECT status,chosen_model FROM tasks")[0]
+        self.assertEqual((task["status"], task["chosen_model"]), ("blocked", "test/standard"))
         self.assertEqual(routing.avoid(["test/standard", "test/deep"]), ["test/deep"])
         self.assertTrue(store.rows("SELECT 1 FROM events WHERE message LIKE '%unavailable%test/standard%' OR message LIKE '%test/standard%unavailable%'"))
 
     async def test_fallback_and_unavailable_override(self):
+        from hq import routing
         from hq.routing import route
-        self.assertEqual(route("complex", "", [])[0], "")
-        self.assertEqual(route("simple", "", ["p/only"])[0], "p/only")
-        self.assertEqual(route("standard", "", ["p/deep", "p/standard"])[0], "p/standard")
+        self.assertEqual(route("", ["p/only"]), ("", "CLI default"))  # never guessed
+        self.assertEqual(route("claude-code/anything-new", [])[0], "claude-code/anything-new")
+        self.assertEqual(route("p/only#high", ["p/only"])[0], "p/only#high")
+        with self.assertRaises(ValueError):
+            route("p/missing", ["p/only"])
         await self.plan(dict(title="Override", model="test/fast#low"))
+        routing._CACHE.clear()
         with patch("hq.routing.available_models", return_value=["test/deep"]):
             await worker.run_task(store.claim(), False, 5)
         self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "blocked")

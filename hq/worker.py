@@ -346,15 +346,13 @@ async def run_task(task, auto, timeout):
     store.event(f"Started #{task_id} · {task['name']}")
     try:
         await asyncio.to_thread(workspaces.prepare, task)
-        routed = bool(task["complexity"] and not task["route_reason"] and not task["model"])
-        if task["complexity"] and not task["route_reason"]:
-            models = await asyncio.to_thread(routing.cached_models, task["directory"])
-            if routed:
-                models = routing.avoid(models)
-            task["model"], reason = routing.route(task["complexity"], task["model"], models)
+        if not task["route_reason"]:
+            # Check the chosen OpenCode model against the live list before launching.
+            check = task.get("chosen_model") and not backends.is_claude(task["model"])
+            models = await asyncio.to_thread(routing.cached_models, task["directory"]) if check else []
+            task["model"], reason = routing.route(task["model"], models)
             store.execute("UPDATE tasks SET chosen_model=?,route_reason=? WHERE id=?",
                           (task["model"], reason, task_id))
-            store.event(f"#{task_id} · {task['model'] or 'OpenCode default'} · {reason}")
         claude = backends.is_claude(task["model"])
         if task["session"] and claude != backends.is_claude(task.get("launch_model") or ""):
             task["session"] = ""  # A session belongs to one CLI; start afresh on the other.
@@ -392,9 +390,7 @@ async def run_task(task, auto, timeout):
         message = str(exc) or type(exc).__name__
         if task["model"] and "model is unavailable" in message.lower():
             routing.record_unavailable(task["model"])
-            store.event(f"#{task_id} · {task['model']} unavailable; routing will skip it")
-            if routed:  # let a retry route again instead of reusing the dead model
-                store.execute("UPDATE tasks SET chosen_model='',route_reason='' WHERE id=?", (task_id,))
+            store.event(f"#{task_id} · {task['model']} unavailable; HQ chat won't pick it for a while")
         block(task_id, message, report + denied(denials))
 
 

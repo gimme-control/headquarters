@@ -67,11 +67,11 @@ def perform(action, v):
             origin = db.execute("""INSERT INTO turns(agent_id,directory,question,chosen_model,topic,mode,status)
                 SELECT id,?,?,model,'manual','manual','sent' FROM agents ORDER BY id LIMIT 1""",
                 (str(directory), "Manual assignment: " + v["title"] + "\n" + v["criteria"])).lastrowid
+            model = store.model_id(v["model"])  # Blank: the CLI's own default.
             db.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,priority,objective_id,
-                       chosen_model,complexity,origin) VALUES (?,?,?,?,?,?,?,?,?)""",
+                       chosen_model,picked_by,origin) VALUES (?,?,?,?,?,?,?,?,?)""",
                        (v["title"], v["agent"], str(directory), v["criteria"], v["priority"],
-                        v["objective"] or None, store.model_id(v["model"]),
-                        routing.complexity(v["title"] + " " + v["criteria"]), origin))
+                        v["objective"] or None, model, "you" if model else "", origin))
         store.event("Queued: " + v["title"])
     elif action == "transition":
         if v["status"] not in ("stop", "queued", "done"):
