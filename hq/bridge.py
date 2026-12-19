@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import chat, inbox, learning, memory, routing, session, store, usage, worker
+from . import chat, inbox, memory, routing, session, store, usage, worker
 
 # Only these records are needed for navigation. Logs are requested on demand.
 VIEWS = {
@@ -18,8 +18,7 @@ VIEWS = {
     "context": "",
     "revisions": "",
     "turns": """WHERE id IN (SELECT id FROM turns WHERE directory=? AND topic=''
-                AND agent_id=(SELECT min(id) FROM agents) ORDER BY id DESC LIMIT 100)
-                OR id IN (SELECT id FROM turns WHERE topic=? AND topic!='' ORDER BY id DESC LIMIT 50)""",
+                AND agent_id=(SELECT min(id) FROM agents) ORDER BY id DESC LIMIT 100)""",
     "findings": "",
     "relays": "WHERE id IN (SELECT id FROM relays ORDER BY id DESC LIMIT 300)",
     "events": "ORDER BY id DESC LIMIT 4",
@@ -38,8 +37,6 @@ def perform(action, v):
     if action == "usage":
         return usage.summary(store.rows, v.get("period"), os.getcwd() if v.get("project") else None,
                              day_start=v.get("today"))
-    if action == "learn":
-        return learning.send(v["subject"], v.get("question", ""), v.get("finding"))
     if action == "inbox":
         return inbox.update(v["key"], v["add"])
     if action in ("trash", "restore"):
@@ -93,13 +90,13 @@ def perform(action, v):
         raise ValueError("Unknown HQ action.")
 
 
-def snapshot(previous, tid, topic=""):
+def snapshot(previous, tid):
     """Send only changed collections, from one consistent SQLite read."""
     current = {}
     with store.connect() as db:
         db.execute("BEGIN")
         for table, clause in VIEWS.items():
-            args = (os.getcwd(), topic) if table == "turns" else ()
+            args = (os.getcwd(),) if table == "turns" else ()
             current[table] = [dict(r) for r in db.execute(f"SELECT * FROM {table} {clause}", args)]
     result = {"directory": os.getcwd(), "home": str(store.home()), "tables": {}}
     for table, rows in current.items():
@@ -139,7 +136,7 @@ def main():
                 value = session_chunk(data)
             else:
                 value = perform(action, data)
-            response = snapshot(previous, request.get("tid"), request.get("topic", ""))
+            response = snapshot(previous, request.get("tid"))
             response["value"] = value
         except (ValueError, OSError, sqlite3.Error) as exc:
             response = {"error": str(exc)}

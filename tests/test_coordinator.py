@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hq import chat, coordinator, learning, store, workspaces
+from hq import chat, coordinator, store, workspaces
 
 RESULT = "HQ_REPORT done\nSubject: Latency 42 ms\nMeasured in out.csv. Limits: LAN only."
 
@@ -165,19 +165,6 @@ class Coordination(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(edit["spawned"])
         self.assertTrue(Path(edit["worktree"]).is_relative_to(store.home()))
         self.assertNotEqual(edit["worktree"], str(self.path))
-
-    async def test_occupied_workspace_excludes_learn(self):
-        await self.reply(self.job("A"), self.job("B"))
-        store.claim()
-        store.execute("UPDATE tasks SET status='done',session='old' WHERE id=2")
-        learning.send("task:2", "edit")
-        self.assertIsNone(store.claim_turn())
-        store.transition(1, "review")
-        self.assertEqual(store.claim_turn()["task_id"], 2)
-        store.transition(1, "queued")
-        self.assertIsNone(store.claim())
-
-
 
 class OldSQLite(unittest.TestCase):
     def setUp(self):

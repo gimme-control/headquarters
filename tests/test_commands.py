@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hq import chat, learning, store, worker
+from hq import chat, store, worker
 from hq.ui import HQ
 
 
@@ -74,16 +74,6 @@ class Commands(unittest.IsolatedAsyncioTestCase):
             server.cancel()
             await asyncio.gather(server, return_exceptions=True)
 
-    def test_learn_clear_resets_discussion_context(self):
-        store.request_decision("Which cache?", "Two options", None)
-        learning.send("decision:1", "First question")
-        store.execute("UPDATE turns SET status='sent',answer='First answer'")
-        chat.clear("decision:1", 1, str(self.root))
-        learning.send("decision:1", "Second question")
-        turn = store.claim_turn()
-        decision, _ = learning.subject(store.rows, turn["topic"])
-        self.assertNotIn("First answer", learning.item_prompt(turn, decision))
-
     async def test_slash_commands_history_and_metadata(self):
         chat.send(1, str(self.root), "Earlier message")
         store.execute("""UPDATE turns SET status='sent',answer='Hello',
@@ -111,4 +101,5 @@ class Commands(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Unknown command", visible(app))
             app.query_one("#prompt").load_text("/help")
             await pilot.press("enter")
-            self.assertIn("Learn thread", visible(app))
+            self.assertIn("Keyboard shortcuts", visible(app))
+            self.assertNotIn("Learn", visible(app))

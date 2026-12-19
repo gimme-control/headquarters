@@ -1,4 +1,6 @@
-"""Token and cost accounting for every model call HQ makes: chat, Learn and tasks.
+"""Token and cost accounting for every model call HQ makes: chat and tasks.
+
+Rows from Learn (source 'learn', removed in Dec 2026) are kept and still counted.
 
 Each row is one OpenCode step or one Claude Code run per model, never a running total.
 OpenCode reports a step on `step_finish`, also in resumed sessions. Claude Code reports a
@@ -233,7 +235,7 @@ def migrate(db):
             continue
         if row["source"] == "task":
             found = db.execute("SELECT session FROM tasks WHERE id=?", (row["ref"],)).fetchone()
-        else:  # Learn on linked work runs in the task's own session.
+        else:  # Learn (removed) ran linked messages in the task's own session.
             found = db.execute("""SELECT coalesce(nullif(t.session,''),k.session) FROM turns t
                 LEFT JOIN tasks k ON k.id=t.task_id WHERE t.id=?""", (row["ref"],)).fetchone()
         session = (found[0] if found else "") or ""

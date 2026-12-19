@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from hq.cloud import Cloud
-from hq.ui import HQ
+from hq.ui import HQ, MemoView
 
 
 class CloudTests(unittest.IsolatedAsyncioTestCase):
@@ -115,7 +115,7 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
                 notify.assert_not_called()
                 bell.assert_not_called()
 
-    async def test_learning_follows_remote_topic_without_polluting_chat(self):
+    async def test_memo_opens_and_decides_over_the_connection(self):
         cloud = self.cloud
         await cloud.request("chat", agent=1, question="Main thread")
         await cloud.request(
@@ -129,24 +129,18 @@ class CloudTests(unittest.IsolatedAsyncioTestCase):
         app = HQ(cloud=cloud)
         with patch("hq.store.connect", side_effect=AssertionError("local DB accessed")):
             async with app.run_test(size=(90, 30)) as pilot:
-                await pilot.press("2", "enter", "i", *"why", "enter")
-                self.assertEqual(cloud.topic, "decision:1")
-                self.assertEqual(
-                    cloud.rows("SELECT question FROM turns WHERE topic!=''"), [{"question": "why"}]
+                await pilot.press("2", "enter")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, MemoView)
+                self.assertIn(
+                    "Metric?", "\n".join(s.text for s in app.screen._compositor.render_strips())
                 )
-                await pilot.press("escape", "escape")
-                await cloud.request()
-                self.assertEqual(cloud.topic, "")
+                await pilot.press("d")
+                await pilot.pause()
+                await pilot.press("A", "ctrl+s")
+                await pilot.pause()
+                self.assertIs(app.screen, app.board)
+                self.assertEqual(cloud.rows("SELECT answer FROM decisions"), [{"answer": "A"}])
                 self.assertEqual(
                     cloud.rows("SELECT question FROM turns"), [{"question": "Main thread"}]
                 )
-                await pilot.press("2", "enter")
-                await cloud.request()
-                app.refresh_chat()
-                await pilot.pause()
-                self.assertIn(
-                    "why", "\n".join(s.text for s in app.screen._compositor.render_strips())
-                )
-                await pilot.press("d", "A", "ctrl+s")
-                self.assertIs(app.screen, app.board)
-                self.assertEqual(cloud.rows("SELECT answer FROM decisions"), [{"answer": "A"}])

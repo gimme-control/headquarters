@@ -79,8 +79,7 @@ chat model to one also runs chat through Claude Code (plan mode).
 
 Claude Code runs headless: `claude -p --output-format stream-json --permission-prompts none`.
 Its permission mode is `acceptEdits` (or `auto` with `--auto`). Read-only work and chat use
-`plan`. Automatic reviews and read-only Learn discussions use Read, Glob and Grep.
-Linked Learn messages to an unpaused editing worker can edit. Override the modes with `HQ_CLAUDE_MODE` and
+`plan`. Automatic reviews use Read, Glob and Grep. Override the modes with `HQ_CLAUDE_MODE` and
 `HQ_CLAUDE_AUTO_MODE`. Your `~/.claude` and project settings, including `permissions.allow`,
 apply.
 
@@ -109,18 +108,19 @@ Type `/` in the prompt to see the commands; **Tab** completes one.
 | Command | What it does |
 | --- | --- |
 | `/run <goal>` | Allow bounded, isolated follow-up edits for this request. |
-| `/clear` | Start fresh: hides the thread and HQ starts a new session. Nothing is deleted. In a Learn thread it resets that discussion. |
+| `/clear` | Start fresh: hides the thread and HQ starts a new session. Nothing is deleted. |
 | `/stop` (or **Ctrl+X**) | Stop the reply in progress. |
 | `/retry` | Resend your last message if it failed. |
 | `/model`, `/task`, `/inbox`, `/help` | Model picker, new task form, Inbox, shortcut sheet. |
 
-HQ can read, but not change, your Inbox and Operations state. Each chat turn includes a
-compact snapshot labelled as reference data (not instructions): active Inbox items (id,
-kind such as Required/Proposed question, blocked, review, report or pinned, linked task or
-decision, title), a count plus the latest few archived items, and every non-archived task in
-the project with status, note, model and dependencies, with archived tasks listed separately.
-It is bounded (25 Inbox items, 40 tasks, 10 archived); omitted items are reported as counts.
-To change Inbox or Operations, use the UI; chat has no write path to them.
+HQ can read, but not change, your Inbox and Agents state. Each chat turn includes a
+compact snapshot labelled as reference data (not instructions): Inbox memos, newest first
+(id, kind such as report, Required/Proposed question or blocked/review task, sender
+`Agent #N · task title`, linked task or decision, headline, time), a count plus the latest
+few archived memos, and every non-archived agent in the project with its task, status, note,
+model and dependencies, with archived tasks listed separately.
+It is bounded (25 memos, 40 agents, 10 archived); omitted items are reported as counts.
+To change the Inbox or Agents, use the UI; chat has no write path to them.
 
 **Up / Down** in an empty prompt recall your earlier messages in that thread. Each reply
 shows the model that answered.
@@ -129,15 +129,20 @@ shows the model that answered.
 
 Use the top bar or press **1–4** to switch views.
 
-1. **Chat:** press **b** for the active inbox and recent activity. Updates are
+1. **Chat:** press **b** for the Inbox memos and recent activity. Updates are
    silent. Press **u** to see recent notifications.
-2. **Inbox:** agents' reports and anything else that needs you, under three
-   headings: **Needs you**, **Working** and **Done**. Press **x** to archive an item without acting on it. A **Required**
-   question still pauses linked work after archiving. A **Proposed** question
-   never pauses work.
-   Press **m** to open the active inbox or run `hq inbox` from the shell.
-3. **Operations:** see every assignment, state and latest activity or result. Enter opens
-   work details: the summary and live log (**f** switches between them). The summary distinguishes the model sent to the CLI
+2. **Inbox:** memos from agents, newest first, read like an email inbox. Each row
+   shows the sender (`Agent #N · task title`), the headline and its age. A memo is an
+   agent's report (finding), an unanswered decision question, or a task that is blocked
+   or in review with no report covering it (its note is the memo). Routine findings skip
+   the Inbox and go straight to the Archive, so every memo stays findable. **Enter**
+   reads a memo in full; **w** jumps to the agent that wrote it in **Agents**, **d**
+   decides, **x** archives it without acting on it. A **Required** question still
+   pauses linked work after archiving. A **Proposed** question never pauses work.
+   Press **m** to open the Inbox or run `hq inbox` from the shell.
+3. **Agents:** every task's agent, with its status and model. This is where you act on
+   them: Enter opens work details with **Session**, **Watch**, **Stop**, **Retry**,
+   **Decide** and **Accept**. Work details: the summary and live log (**f** switches between them). The summary distinguishes the model sent to the CLI
    from model metadata reported by OpenCode. When no metadata is emitted, the
    reported model is unknown. Changing HQ settings does not relabel a run.
    **l** (or **Watch**) opens a read-only, live view of the agent's full session while it
@@ -148,11 +153,11 @@ Use the top bar or press **1–4** to switch views.
    **G** resumes following. **q**, **Esc** or **l** go back.
    Press **v** for decision history. Enter inspects or overrides a recorded choice;
    an override changes future guidance, not past actions. **a** edits HQ settings.
-4. **Archive:** everything you archived from Inbox or Operations, grouped as work,
-   decisions and reports. **r** restores the selected item to where it came from.
+4. **Archive:** everything you archived from the Inbox or Agents, plus routine
+   findings, grouped as work, decisions and reports. **r** restores the selected item to where it came from.
    Nothing in the Archive is deleted.
 **Context** (no tab): company facts, objectives, instructions, preferences, your
-   decisions and optional **Knowledge** entries for Learn are managed through HQ chat.
+   decisions and older **Knowledge** entries (unused since Learn was removed) are managed through HQ chat.
    The editor (add, edit, history, archive, restore) is still available through the
    unadvertised `/context` chat command. **Ctrl+S** saves a form.
 
@@ -170,12 +175,13 @@ turn or worker run. Linked answers and retry guidance default to that task only;
 choose the shared option to make them apply more broadly. Archiving removes an
 entry from active context, not historical conversations, logs or the decision ledger.
 
-### Reading Inbox, Operations and Archive
+### Reading Inbox, Agents and Archive
 
 Select an item with **j/k**, arrows or a click. Its full text appears beside
 the list, or below it in terminals narrower than 94 columns. Use **J/K** or the
 mouse wheel to scroll the reading pane. The line under the list shows only the keys
-the selected item accepts; click one to use it. **Enter** still opens the original discussion or work
+the selected item accepts; click one to use it. **Enter** opens a memo in full or an
+agent's work details.
 ### Reports
 
 Each run ends with one report from the agent, written like a short email:
@@ -188,49 +194,35 @@ and ran the auth tests (14 passed).
 HQ_END
 ```
 
-HQ stores and shows it exactly as written: the subject is the Inbox title and the
-rest is the reading pane. Nothing is filtered or rewritten. The status word is the
+Agents are asked for a headline of 80 characters or less and a body of about 3-6
+sentences: what happened, the key evidence, and what they need from you. Nothing
+enforces a length. HQ stores and shows it exactly as written: the subject is the memo's
+headline in the Inbox and the rest is its body. Nothing is filtered or rewritten. The status word is the
 only part HQ reads: `done` finishes the task, `blocked` and `needs-you` stop it
 under **Needs you**. Agents may recommend an option when they ask you something.
 To follow up, open the task's session yourself (Enter, then the **Session** button),
-then retry or accept the task in Operations. A run that ends without a report gets
+then retry or accept the task in Agents. A run that ends without a report gets
 a plain note saying so, and a refused action gets a "Needs permission" note naming it.
-Inside Learn, **w** opens the linked work.
 
-### Manage work and your inbox
+### Manage agents and your Inbox
 
-In Operations, press **p** on a task or historical decision to add it to Inbox.
-It remains in Operations. Adding the same item twice won't duplicate it.
-If a required question is holding up a task, adding the task brings its questions
-back. Archived inbox items stay archived across reconnects; a new blocker or review
-can surface again.
+Archived memos stay archived across reconnects; a new report, question, blocker or review
+arrives as a new memo. **r** in the Archive restores a memo to the Inbox.
 
 Use **s** to stop queued or running work. **x** (or **Delete**) archives an inactive
-or queued task, including its linked inbox items. For running work, stop it first
+or queued task, including its linked memos. For running work, stop it first
 and wait for the worker to finish stopping. If unfinished tasks depend on the
 one you want to archive, archive those dependents first. In **Archive**, **r**
 restores a task without restarting it. Archiving preserves logs, files and saved
 Context.
 
-### Learn: chat about one task
+### Talking to an agent
 
-From **Inbox**, press Enter on a question, or press **e** on any item in Inbox or
-Operations, including completed work. Learn opens in the **Chat** tab as a chat about
-that item (a task, or a finding or decision linked to one): its evidence at the top,
-the conversation below, and the same prompt box. **Esc** (or click **× HQ**) returns to
-the main HQ chat; each thread keeps its own draft.
-
-For work that already has a session, Learn talks directly to that worker. A message
-waits for a running task to finish. Instructions can modify the checkout and the
-worker can update its result. For work that hasn't started, messages become
-instructions for the first run. A required question instead opens a separate,
-read-only discussion. Only Decide can release the hold. Standalone decisions
-also use a read-only conversation.
-
-Press **w** to inspect the linked work and its log, **d** to answer the open decision
-(only the decision form records a choice), and **K** to add learning background
-(**Knowledge** notes, managed through HQ chat, used only by Learn). Learn replies are
-shown as returned; `HQ_TASK`, `HQ_DECISION` and `HQ_CONTEXT` lines in them have no effect.
+To follow up with an agent, open its task in **Agents** (from a memo, press **w**), then
+press **Enter** and the **Session** button. That opens the agent's own session in your
+terminal. HQ has no separate Learn thread. Learn was removed in December 2026: Learn
+messages that were still waiting were marked failed ("Learn removed"), past threads stay
+in the database, and past Learn usage still appears in `/usage`.
 
 ### Keyboard
 
@@ -243,19 +235,16 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
-| `e` | Learn about selected work, a report or a decision |
-| `v` in Operations | Toggle work / decision history |
-| `p`, `s`, `x` in Operations | Add to Inbox, stop, archive |
-| `d`, `x` in Inbox | Decide, archive |
-| `r` in Archive | Restore to Inbox or Operations |
-| `i` in a Learn thread | Ask a question, or tell the task's agent what to do (relayed) |
-| `w`, `d`, `K`, `Esc` in a Learn thread | Inspect linked work, decision form, learning background, back to HQ |
+| `v` in Agents | Toggle agents / decision history |
+| `d`, `s`, `x` in Agents | Decide, stop, archive |
+| `w`, `d`, `x` in Inbox or an open memo | Go to the agent in Agents, decide, archive |
+| `r` in Archive | Restore to the Inbox or Agents |
 | `y` | Copy the latest reply (Chat) or the summary / log (work details) |
 | `Up` / `Down`, `Tab`, `Ctrl-X` in chat | Recall messages, complete a `/command`, stop the reply |
 | Mouse | Click tabs, key hints and status counts; double-click opens a row; Shift+drag selects text |
 | `f` in work details | Switch scrolling between the summary and live log |
 | `l` in work details | Watch the agent's full session live, read only (`x` expand results, `G` follow, `q` back) |
-| `s`, `r`, `d`, `c` in work details | Stop, guide / retry, answer a linked Required decision, cancel instructions pending from Learn |
+| `s`, `r`, `d` in work details | Stop, guide / retry, answer a linked Required decision |
 | `i`, `Enter` | Compose chat from any view, send |
 | `Ctrl-J` or `Shift-Enter` | Insert a line break in chat |
 | `?` | Open this shortcut sheet. The Chat view has no hint row under the composer; a dim `? keys` sits in the status bar after the Inbox, running and queued counts (clickable) |
@@ -408,7 +397,7 @@ VPS owns database writes, model discovery, logs and execution. If disconnected,
 the interface keeps showing cached data and retries the connection. Writes with
 uncertain delivery are never replayed automatically. Check before resending.
 
-Use `hq-cloud login` for OpenCode setup, `hq-cloud inbox` to list active inbox items, or
+Use `hq-cloud login` for OpenCode setup, `hq-cloud inbox` to list Inbox memos, or
 `hq-cloud ssh` for the original remote terminal UI.
 
 ```bash
@@ -421,7 +410,7 @@ systemctl --user stop hq
 No public HTTP port is needed. Local Linux with systemd can
 use the same service; WSL requires systemd enabled for this option.
 
-## Operations and small architecture
+## Running HQ and small architecture
 
 ```text
 Textual UI ── SQLite queue ── independent asyncio worker
@@ -448,7 +437,7 @@ Back up the data directory with the worker stopped. OpenCode owns its own sessio
 
 Code map: `store.py` persistence; `memory.py` context and decisions; `worker.py` execution;
 `backends.py` OpenCode / Claude Code commands and event translation; `chat.py` delegation; `ui.py` views/forms;
-`learning.py` and `study.py` Learn chat, instruction relay and its UI; `cloud.py` and `bridge.py` SSH transport;
+`inbox.py` Inbox memos and the chat snapshot; `reader.py` list rows and reading pane; `cloud.py` and `bridge.py` SSH transport;
 `cli.py` startup; `deploy/hq.service` hosting.
 
 ## Verify

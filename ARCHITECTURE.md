@@ -69,3 +69,15 @@ repeatable checks. Use the opt-in live comparison for testing a specific model.
 For real product work, compare elapsed time, usage, corrections, missed
 decisions and operator minutes against the same goal with a single agent.
 
+## Inbox and Agents
+
+The interface has two working lists. **Agents** lists every task's agent (`Agent #N`) with
+its status and model, and holds every action on it: Session, Watch, Stop, Retry, Decide
+and Accept. The **Inbox** (`inbox.memos`) holds only memos, newest first. A memo is a
+non-routine finding, an unanswered decision question, or a blocked or review task that no
+report covers, shown with its note. Each memo names its sender, so it can be traced back
+to that agent. Routine findings and archived memos go to the Archive. Inbox membership
+never changes task state or answers a decision. Agents are asked to write memos with a
+headline of 80 characters or less and a body of about 3-6 sentences (`memos.STYLE`).
+Learn (a per-item chat thread) was removed: you talk to an agent through its Session.
+

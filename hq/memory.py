@@ -135,7 +135,7 @@ def from_chat(db, turn, data):
             raise ValueError("Stale context reference.")
         data = {**dict(row), **data}
     if data.get("category") == "Knowledge":
-        raise ValueError("Edit your learning background in Learn or Context.")
+        raise ValueError("Knowledge entries belonged to Learn, which was removed. Edit them in Context.")
     return remember(db, data, f"Chat #{turn['id']} · {quote}")
 
 
@@ -157,8 +157,8 @@ def record_decision(db, data, source, task_id=None, *, worker_report=False):
     ).rowcount:
         raise ValueError("Task already started. Stop it before linking.")
     did = db.execute(
-        """INSERT INTO decisions(kind,origin_kind,question,options,answer,source,task_id,facts)
-           VALUES(?,?,?,?,?,?,?,?)""",
+        """INSERT INTO decisions(kind,origin_kind,question,options,answer,source,task_id,facts,created)
+           VALUES(?,?,?,?,?,?,?,?,datetime('now'))""",
         (kind, kind, question, reason, answer, source, task_id, facts),
     ).lastrowid
     message = f"{kind} · decision #{did} · {question}"

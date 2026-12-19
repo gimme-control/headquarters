@@ -37,7 +37,7 @@ from textual.widgets import (
 from . import backends, bridge, chat, inbox, memory, session, store, usage
 from .cli import ensure_worker
 from .routing import available_models
-from . import reader, study
+from . import reader
 from .worker import evidence, log_path
 
 PRIORITY = {1: "Critical", 2: "High", 3: "Normal"}
@@ -61,7 +61,7 @@ COLORS = {
 PAGES = {
     "briefing": ("Chat", "attention"),
     "decisions": ("Inbox", "decision-table"),
-    "tasks": ("Operations", "task-table"),
+    "tasks": ("Agents", "task-table"),
     "archive": ("Archive", "archive-table"),
     "context": ("Context", "context-table"),
 }
@@ -249,19 +249,13 @@ SHORTCUTS = [
         ("/model /task /inbox /help", "Picker, new task, Inbox, this sheet"),
         ("/usage", "Tokens and cost · t/w/m/a period · p this project / all"),
     ]),
-    ("Learn thread", [
-        ("i", "Message the task's own agent (waits while it runs)"),
-        ("d / w / K", "Decide, inspect work, learning background"),
-        ("Esc", "Back to the HQ chat"),
-    ]),
     ("Views", [
-        ("e", "Learn about the selected item"), ("o / n", "Create here / new task"),
-        ("a", "HQ settings"),
-        ("Inbox / Operations / Archive", "Mouse wheel over either pane · J/K scroll reading pane"),
-        ("Report", "Enter open the work · e discuss with its agent"),
-        ("Operations", "p add to inbox · s stop · x archive · v history"),
-        ("Inbox", "d decide · x archive"),
-        ("Archive", "r restore to Inbox or Operations · e learn"),
+        ("o / n", "Create here / new task"), ("a", "HQ settings"),
+        ("Inbox / Agents / Archive", "Mouse wheel over either pane · J/K scroll reading pane"),
+        ("Inbox", "Enter read memo · w go to agent · d decide · x archive"),
+        ("Memo", "w go to agent · d decide · x archive · q back"),
+        ("Agents", "Enter details · d decide · s stop · x archive · v history"),
+        ("Archive", "Enter read · r restore"),
         ("Work details", "f pane · l watch session · y copy · s stop · r retry · d decide"),
         ("Watch session", "Read only · j/k scroll · G follow · x expand results · q back"),
         ("Forms", "Ctrl-J / Ctrl-K next / previous field · Ctrl-S save"),
@@ -272,6 +266,18 @@ SHORTCUTS = [
         ("Ctrl-Z / fg", "Suspend / resume"), ("?", "Toggle this help"),
     ]),
 ]
+
+
+def hint_line(pairs, clickable=True):
+    """The one key-hint style: key, dim label, pairs separated by a dim dot."""
+    line = Text()
+    for i, (name, label) in enumerate(pairs):
+        if i:
+            line.append("  ·  ", "dim")
+        key = "↵" if name == "enter" else name
+        line.append(Text.from_markup(f"[@click=app.hint('{name}')]{key}[/]") if clickable else Text(key))
+        line.append(" " + label, "dim")
+    return line
 
 
 def shortcut_sheet():
@@ -315,7 +321,7 @@ def usage_tables(data, scope):
             grid.add_row("Nothing recorded", *[""] * len(USAGE_COLUMNS))
         return grid
 
-    names = {"chat": "HQ chat", "learn": "Learn", "task": "Task agents"}
+    names = {"chat": "HQ chat", "learn": "Learn (removed)", "task": "Task agents"}
     periods = [{**row, "name": name} for name, row in data["periods"].items()]
     notes = [Text("Tokens and costs as OpenCode and Claude Code report them (estimates; "
                   "subscription or free models can show $0). Calls are model requests. "
@@ -932,6 +938,43 @@ class SessionView(ModalScreen):
         self.follow = self.pane.scroll_y >= self.pane.max_scroll_y
 
 
+class MemoView(ModalScreen):
+    """One memo, read in full, with a key to jump to the agent that wrote it."""
+
+    BINDINGS: ClassVar = [("escape,q", "dismiss", "Back")]
+    previous = ""
+
+    def __init__(self, memo, content, has_agent, decidable):
+        super().__init__()
+        self.memo, self.content = memo, content
+        self.keys = {"w": "agent"} if has_agent else {}
+        self.keys.update({"d": "decide"} if decidable else {})
+        self.keys["x"] = "archive"
+
+    def compose(self):
+        labels = {"w": "go to agent", "d": "decide", "x": "archive"}
+        with Vertical(classes="panel", id="memo"):
+            with VerticalScroll(id="memo-body"):
+                yield Static(self.content, markup=False)
+            yield Static(hint_line([(k, labels[k]) for k in self.keys] + [("q", "back")], False),
+                         classes="hints", id="memo-hints")
+
+    def on_mount(self):
+        self.query_one("#memo-body").focus()
+
+    def on_key(self, event):
+        if event.key in self.keys:
+            event.stop()
+            self.dismiss((self.keys[event.key], self.memo))
+            return
+        area = self.query_one("#memo-body", VerticalScroll)
+        y = motion(event.key, self.previous, area.scroll_y, area.size.height, area.max_scroll_y)
+        self.previous = event.key
+        if y is not None:
+            event.stop()
+            area.scroll_to(y=y, animate=False, immediate=True)
+
+
 class Detail(ModalScreen):
     BINDINGS: ClassVar = [("escape,q", "dismiss", "Back")]
     previous = ""
@@ -953,7 +996,7 @@ class Detail(ModalScreen):
             summary = str(self.query_one("#summary", Static).renderable)
             self.app.copy_text(summary if overview.has_focus else self.output or "")
             return
-        action = {"s": "stop", "r": "retry", "d": "decide", "e": "learn"}.get(event.key)
+        action = {"s": "stop", "r": "retry", "d": "decide"}.get(event.key)
         if action:
             button = self.query_one("#" + action, Button)
             if button.display:
@@ -979,7 +1022,6 @@ class Detail(ModalScreen):
                 yield Static(id="evidence", markup=False)
             with Horizontal():
                 for key, label in [
-                    ("learn", "Learn e"),
                     ("accept", "Accept"),
                     ("stop", "Stop s"),
                     ("retry", "Retry r"),
@@ -1090,10 +1132,6 @@ class Detail(ModalScreen):
             if action == "watch":
                 self.watch()
                 return
-            if action == "learn":
-                topic = f"decision:{self.pending['id']}" if self.pending else f"task:{self.tid}"
-                self.dismiss(("learn", topic))
-                return
             if action == "decide":
                 self.dismiss(-self.pending["id"])
                 return
@@ -1151,7 +1189,6 @@ class HQ(App):
         self.rows = cloud.rows if cloud else store.rows
         self.directory = cloud.directory if cloud else os.getcwd()
         self.feedback = ""
-        self.drafts = {}
 
     def action_safe_copy(self):
         if isinstance(self.focused, (Input, TextArea)) and self.focused.selected_text:
@@ -1196,24 +1233,18 @@ class HQ(App):
                 with TabPane(f"{i} {title}", id=page):
                     if page == "briefing":
                         with Vertical(id="chat-column"):
-                            with Horizontal(id="thread-bar"):
-                                yield Static(id="thread-title", markup=False)
-                                yield Button("× HQ", id="leave-thread")
                             with VerticalScroll(id="conversation"):
                                 yield Static(id="transcript", markup=False)
-                                yield Static(id="latest", markup=False)
                             with Vertical(id="welcome"):
                                 yield Static(LOGO, id="logo")
-                                with Horizontal(id="learn-chips"):
-                                    for mode, label in study.CHIPS:
-                                        yield Button(label, id=f"lesson-{mode}")
                                 with Vertical(id="composer"):
                                     with Horizontal(id="input-row"):
                                         yield Static(">", id="caret")
                                         yield Prompt(id="prompt", soft_wrap=True, tab_behavior="focus")
                                     yield Static(id="slash", markup=False)
                                     yield Static(id="role")
-                        yield Static("Inbox  [dim]↵ open   e learn   x archive   2 all[/]", id="attention-title")
+                        yield Static("Inbox  [dim]↵ read  ·  w go to agent  ·  x archive  ·  2 all[/]",
+                                     id="attention-title")
                     else:
                         yield Static(title, classes="heading", id=f"head-{page}")
                     if page in SPLIT_PAGES:
@@ -1243,9 +1274,6 @@ class HQ(App):
         self.cache = {}
         self.role_id = None
         self.thread = None
-        self.topic = ""
-        self.topic_finding = None
-        self.subject = (None, None)
         self.latest_reply = ""
         self.query_one("#slash").display = False
         for page in HIDDEN_PAGES:
@@ -1257,6 +1285,7 @@ class HQ(App):
         self.history = False
         self.previews = {}
         self.archived_tasks = {}
+        self.memo_index = {}
         self.board = self.screen
         self.action_refresh_data()
         self.focus_page("briefing")
@@ -1286,7 +1315,6 @@ class HQ(App):
 
     def action_briefing(self):
         if self.screen is self.board:
-            self.leave_topic()
             self.query_one(TabbedContent).active = "briefing"
             self.briefing = not self.briefing
             self.thread = None
@@ -1330,16 +1358,6 @@ class HQ(App):
         if page == "briefing" and key == "y":
             self.copy_text(self.latest_reply)
             return
-        if page == "briefing" and self.topic and (key in study.KEYS or key == "escape"):
-            event.stop()
-            event.prevent_default()
-            if key == "escape" and self.search:
-                self.clear_search()
-            elif key == "escape":
-                self.leave_topic()
-            else:
-                await self.thread_action(study.KEYS[key])
-            return
         if key in [str(n) for n in range(1, len(TAB_PAGES) + 1)]:
             tabs.active = TAB_PAGES[int(key) - 1]
         elif key in ("h", "l"):
@@ -1355,7 +1373,6 @@ class HQ(App):
         elif key == "u":
             self.push_screen(Updates(), self.open_notice)
         elif key == "b":
-            self.leave_topic()
             tabs.active = "briefing"
             self.briefing = page != "briefing" or not self.briefing
             self.thread = None
@@ -1368,14 +1385,16 @@ class HQ(App):
             self.forms.get(page, self.action_new_task)()
         elif page == "tasks" and key == "v":
             self.switch_list(page)
-        elif page == "tasks" and key in ("p", "s"):
-            await self.manage(page, "pin" if key == "p" else "stop")
+        elif page == "tasks" and key == "s":
+            await self.manage(page, "stop")
         elif key in ("x", "delete") and page in ("briefing", "decisions", "tasks") and table.display:
             await self.manage(page, "archive")
         elif key == "r" and page == "archive":
             await self.manage(page, "restore")
-        elif key in ("e", "d") and page != "context" and table.display:
-            self.inspect_row(page, "learn" if key == "e" else "decide")
+        elif key == "d" and page != "context" and table.display:
+            self.inspect_row(page, "decide")
+        elif key == "w" and page in ("briefing", "decisions", "archive") and table.display:
+            self.inspect_row(page, "agent")
         elif page == "context" and key == "v":
             self.toggle_context()
         elif page == "context" and key == "x" and table.row_count:
@@ -1416,7 +1435,7 @@ class HQ(App):
         for offset in range(1, len(rows) + 1):
             index = (table.cursor_row + (-offset if reverse else offset)) % len(rows)
             item = rows[index]
-            extra = self.findings.get(item[0], {}).get("memo", "") if page == "decisions" else ""
+            extra = self.memo_index.get(item[0], {}).get("body", "") if page == "decisions" else ""
             if query.casefold() in (" ".join(map(str, item[1:])) + " " + extra).casefold():
                 self.search = query
                 self.query_one("#mode", Static).update("/" + query[:15])
@@ -1445,12 +1464,6 @@ class HQ(App):
 
     def show_role(self):
         agent = self.roles[self.role_id]
-        if self.topic:
-            _, task = self.subject
-            label = f"Ask, or tell #{task['id']}'s agent what to do" if task else "Ask about this item"
-            line = Text(label, style="bold cyan")
-            self.query_one("#role", Static).update(line)
-            return
         line = Text("Ctrl+T  " + backends.label(agent["model"]) + " ▾", "dim")
         self.query_one("#role", Static).update(line)
 
@@ -1495,11 +1508,6 @@ class HQ(App):
             self.status_message(f"Unknown command {question} · type / to see commands")
             return
         prompt.recalled = -1
-        if self.topic:
-            if await self.thread_action("ask", question):
-                prompt.load_text("")
-                self.drafts.pop(self.topic, None)
-            return
         try:
             await self.write("chat", agent=self.role_id, question=question)
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1517,15 +1525,6 @@ class HQ(App):
     def refresh_chat(self):
         if self.screen is not self.board or not self.board.query("#transcript"):
             return
-        threaded = bool(self.topic)
-        self.query_one("#thread-bar").display = threaded
-        self.query_one("#learn-chips").display = threaded
-        if threaded:
-            self._waiting = []
-            self._sync_spinner()
-            self.refresh_thread()
-            return
-        self.query_one("#latest").display = False
         turns = self.rows(*chat.visible(
             "", self.role_id, self.directory,
             "question,answer,status,chosen_model,reported_model,replied,tokens,cost",
@@ -1610,32 +1609,34 @@ class HQ(App):
         """One dim, clickable hint line under the list: only the keys the selected row accepts."""
         key = self.selected_key(page)
         pairs = []
-        if page == "decisions" and key:
-            decidable = key in self.by_decision or key.isdigit() and int(key) in self.open_questions
-            pairs = [("enter", "open"), ("e", "learn")]
-            pairs += [("d", "decide")] if decidable else []
+        memo = self.memo_index.get(key) if key else None
+        if page == "decisions" and memo:
+            pairs = [("enter", "read")]
+            pairs += [("w", "go to agent")] if memo["task_id"] in self.by_task else []
+            pairs += [("d", "decide")] if self.decidable(memo) else []
             pairs += [("x", "archive")]
         elif page == "tasks" and self.history:
-            pairs = [("enter", "inspect or override"), ("e", "learn"), ("v", "work")]
+            pairs = [("enter", "inspect or override"), ("v", "agents")]
         elif page == "tasks":
             state = self.task_states.get(key)
-            pairs = [("enter", "inspect"), ("e", "learn"), ("p", "add to inbox")] if key else []
+            pairs = [("enter", "details")] if key else []
+            pairs += [("d", "decide")] if key and int(key) in self.open_questions else []
             pairs += [("s", "stop")] if state in ("running", "queued") else []
             pairs += [("x", "archive")] if state and state not in ("running", "stopping") else []
             pairs += [("n", "new"), ("v", "history")]
         elif page == "archive" and key:
-            pairs = [("r", "restore")] + ([] if key.startswith("t") else [("e", "learn")])
+            pairs = ([] if key.startswith("t") else [("enter", "read")]) + [("r", "restore")]
         # Narrow terminals drop the secondary keys first; ? keys still lists everything.
         while pairs and sum(len(n) + len(lbl) + 6 for n, lbl in pairs) > self.size.width - 8:
-            secondary = [p for p in pairs if p[0] in ("n", "v", "p", "e")]
+            secondary = [p for p in pairs if p[0] in ("n", "v", "w")]
             pairs.remove(secondary[-1] if secondary else pairs[-1])
-        line = Text()
-        for i, (name, label) in enumerate(pairs):
-            if i:
-                line.append("  ·  ", "dim")
-            line.append(Text.from_markup(f"[@click=app.hint('{name}')]{'↵' if name == 'enter' else name}[/]"))
-            line.append(" " + label, "dim")
-        self.query_one("#hints-" + page, Static).update(line)
+        self.query_one("#hints-" + page, Static).update(hint_line(pairs))
+
+    def decidable(self, memo):
+        """A memo you can answer with d: an open question, or work paused on one."""
+        if memo["kind"] == "question":
+            return memo["state"] != "Made"
+        return memo["task_id"] in self.open_questions
 
     async def action_hint(self, name):
         page = self.query_one(TabbedContent).active
@@ -1654,15 +1655,17 @@ class HQ(App):
             return
         table = self.query_one("#" + PAGES[page][1], Rows)
         table.mark_item(key)
-        finding = self.findings.get(key)
-        decision = self.by_decision.get(key)
-        if key.startswith("t"):
+        memo = self.memo_index.get(key) if page != "tasks" else None
+        if memo:
+            content = reader.memo_view(memo, self.by_decision.get(key))
+        elif key.startswith("t"):
             task = self.archived_tasks.get(int(key[1:]))
+            content = reader.preview(key, task, None, None, {}, work_model(task) if task else "")
         else:
-            tid = finding["task_id"] if finding else decision["task_id"] if decision else int(key)
-            task = self.by_task.get(tid)
-        content = reader.preview(key, task, decision, finding, self.open_questions,
-                                 work_model(task) if task else "")
+            decision = self.by_decision.get(key)
+            task = self.by_task.get(decision["task_id"] if decision else int(key))
+            content = reader.preview(key, task, decision, None, self.open_questions,
+                                     work_model(task) if task else "")
         previous = self.previews.get(page)
         if previous != (key, content):
             self.query_one("#copy-" + page, Static).update(content)
@@ -1696,7 +1699,11 @@ class HQ(App):
             table.labels = {}
             table.marked = None
             table.add_column("", key="item", width=max(12, width))
-            for i, (key, line, height) in enumerate(reader.lines(rows, max(12, width))):
+            if page == "decisions":
+                listed = reader.memo_lines(rows, max(12, width))
+            else:
+                listed = reader.lines(rows, max(12, width), aside=page == "tasks")
+            for i, (key, line, height) in enumerate(listed):
                 table.labels[key] = line
                 table.add_row(line, key=key, height=height)
                 if key == selected:
@@ -1735,20 +1742,21 @@ class HQ(App):
                            FROM tasks t JOIN agents a ON a.id=t.agent_id
                            WHERE t.deleted=0 ORDER BY t.status='done',t.priority,t.id""")
         decisions = inbox.ledger(self.rows)
-        active, dismissed, self.open_questions, self.findings = inbox.items(
+        active, archived, self.open_questions, self.findings = inbox.memos(
             self.rows, tasks=tasks, decisions=decisions
         )
+        self.memo_index = {str(m["key"]): m for m in archived + active}
         self.by_task = {t["id"]: t for t in tasks}
         self.by_decision = {str(-d["id"]): d for d in decisions}
         archived_tasks = self.rows("""SELECT t.*,a.name,a.model,NULL AS waiting FROM tasks t
                                       JOIN agents a ON a.id=t.agent_id WHERE t.deleted=1 ORDER BY t.id DESC""")
         self.archived_tasks = {t["id"]: t for t in archived_tasks}
-        archive = [(f"t{t['id']}", "work", t["title"], t["status"])
+        archive = [(f"t{t['id']}", "work", f"Agent #{t['id']} · {t['title']}", t["status"])
                    for t in archived_tasks]
+        groups = {"task": "work", "question": "decision", "finding": "finding"}
         for group in ("work", "decision", "finding"):
-            archive += [(key, group, title, detail) for key, _, title, detail in dismissed
-                        if group == ("finding" if isinstance(key, str) else "decision" if key < 0 else "work")]
-        active = reader.inbox_rows(active)
+            archive += [(str(m["key"]), group, m["headline"], m["sender"]) for m in archived
+                        if groups[m["kind"]] == group]
         pending = sum(not d["answer"] for d in decisions)
         counts = Counter(t["status"] for t in tasks)
         heartbeat = self.rows("SELECT value FROM meta WHERE key='heartbeat'")
@@ -1795,10 +1803,13 @@ class HQ(App):
              work_model(t))
             for t in tasks
         ]
-        columns = [("", .16), ("Item", .49), ("From", .35)]
-        self.fill("briefing", columns,
-                  [(key, reader.group(state), title, detail) for key, state, title, detail in active], "")
-        self.fill("decisions", columns, active, "Nothing needs you.")
+        now = reader.utcnow()
+        self.fill("briefing", [("", .14), ("Memo", .5), ("From", .26), ("Age", .1)],
+                  [(str(m["key"]), reader.group(m["state"]), m["headline"], m["sender"],
+                    reader.age(m["at"], now)) for m in active], "")
+        self.fill("decisions", [], [(str(m["key"]), m["state"], m["headline"], m["sender"],
+                                     reader.age(m["at"], now)) for m in active],
+                  "No memos  ·  agents' reports, questions and blocked work arrive here")
         self.heading("decisions", "Inbox", len(active))
         if self.history:
             self.fill("tasks", [("Source", .17), ("Decision", .4), ("Choice", .43)],
@@ -1807,8 +1818,8 @@ class HQ(App):
                       "No decisions made yet.")
         else:
             self.fill("tasks", [], rows, "No work yet  ·  n to assign some")
-        self.heading("tasks", "Operations", len(rows), ("work", "history"), "history" if self.history else "work")
-        self.fill("archive", [], archive, "Archive is empty  ·  x archives an item from Inbox or Operations")
+        self.heading("tasks", "Agents", len(rows), ("agents", "history"), "history" if self.history else "agents")
+        self.fill("archive", [], archive, "Archive is empty  ·  x archives a memo or an agent's task")
         self.heading("archive", "Archive", len(archive))
         self.task_states = {str(t["id"]): t["status"] for t in tasks}
         for page in SPLIT_PAGES:
@@ -1902,14 +1913,6 @@ class HQ(App):
             save,
         )
 
-    def learning_background(self):
-        async def save(values):
-            await self.write("context", category="Knowledge", **values)
-
-        self.form("Learning background · manage later through HQ chat", [
-            ("body", "What do you know already? What should HQ explain?\nOnly used by Learn.", "", True)
-        ], save)
-
     def edit_context(self, row=None):
         row = row or {}
 
@@ -1955,7 +1958,7 @@ class HQ(App):
         scope = f"Only task #{row['task_id']}" if row.get("task_id") else "Shared across HQ"
         if row.get("category") == "Knowledge":
             fields = [field for field in fields if field[0] != "involvement"]
-            scope = "Learning background · used only by Learn"
+            scope = "Knowledge · unused since Learn was removed"
         self.form(f"Context · {scope}", fields, save)
 
     def decision(self, row=None, *, on_saved=None):
@@ -2052,10 +2055,7 @@ class HQ(App):
         if not key or (page == "tasks" and self.history):
             return
         try:
-            if action == "pin":
-                await self.write("inbox", key=key, add=True)
-                self.status_message("Added to Inbox.")
-            elif action == "stop":
+            if action == "stop":
                 await self.write("transition", id=int(key), status="stop", note="Paused by operator.")
                 self.status_message("Stop requested.")
             elif action == "archive":
@@ -2088,37 +2088,72 @@ class HQ(App):
         if page == "context":
             self.edit_context(self.rows("SELECT * FROM context WHERE id=?", (int(key),))[0])
             return
-        finding = self.findings.get(key)
-        item = finding["task_id"] if finding else int(key)
-        if item < 0:
-            row = self.rows("SELECT * FROM decisions WHERE id=?", (-item,))[0]
-            if action == "decide" or (action == "open" and row["answer"]):
-                self.decision(row)
+        if page == "tasks":
+            item = int(key)
+            if item < 0:  # Decision history
+                self.decision(self.rows("SELECT * FROM decisions WHERE id=?", (-item,))[0])
+            elif action == "decide":
+                self.decide_for(item)
             else:
-                self.learn(f"decision:{-item}")
-        elif action == "decide":
-            if item in self.open_questions:
-                self.decision(self.open_questions[item])
-            else:
-                self.status_message("No open decision on this work.")
-        elif action == "learn" or finding:
-            self.learn(f"task:{item}", finding)
+                self.open_notice(item)
+            return
+        memo = self.memo_index.get(key)
+        if not memo:
+            return
+        if action == "decide":
+            self.decide_memo(memo)
+        elif action == "agent":
+            self.show_agent(memo["task_id"])
         else:
-            self.open_notice(item)
+            self.push_screen(MemoView(memo, reader.memo_view(memo, self.by_decision.get(key)),
+                                      memo["task_id"] in self.by_task, self.decidable(memo)),
+                             self.after_memo)
 
-    def learn(self, topic, finding=None):
-        """Open an item's discussion as a thread in the Chat tab."""
-        self.keep_draft()
-        self.topic, self.topic_finding = topic, finding
-        if self.cloud:
-            self.cloud.topic = topic
-        self.restore_draft()
-        self.thread = None
-        self.briefing = False
-        self.query_one(TabbedContent).active = "briefing"
-        self.refresh_chat()
-        self.show_role()
-        self.screen.set_focus(None)
+    def decide_for(self, tid):
+        if tid in self.open_questions:
+            self.decision(self.open_questions[tid])
+        else:
+            self.status_message("No open decision for this agent.")
+
+    def decide_memo(self, memo):
+        if memo["kind"] == "question":
+            self.decision(self.rows("SELECT * FROM decisions WHERE id=?", (memo["decision_id"],))[0])
+        else:
+            self.decide_for(memo["task_id"])
+
+    async def after_memo(self, result):
+        if not result:
+            return
+        action, memo = result
+        if action == "agent":
+            self.show_agent(memo["task_id"])
+        elif action == "decide":
+            self.decide_memo(memo)
+        elif action == "archive":
+            try:
+                await self.write("inbox", key=str(memo["key"]), add=False)
+                self.status_message("Archived  ·  4 to view, r to restore.")
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.status_message(str(exc))
+            self.action_refresh_data()
+
+    def show_agent(self, tid):
+        """Jump to the agent that wrote a memo, selected in Agents."""
+        if tid not in self.by_task:
+            self.status_message("No agent for this memo in Agents  ·  its task may be archived.")
+            return
+        if self.history:
+            self.history = False
+        self.query_one(TabbedContent).active = "tasks"
+        self.action_refresh_data()
+        table = self.query_one("#task-table", DataTable)
+        try:
+            table.move_cursor(row=table.get_row_index(str(tid)), animate=False)
+        except Exception:  # noqa: BLE001 - the row may have just been archived
+            pass
+        self.focus_page("tasks")
+        self.preview("tasks")
+        self.hints("tasks")
 
     async def run_command(self, command):
         if command == "/run":
@@ -2137,7 +2172,7 @@ class HQ(App):
         else:
             action = {"/clear": "clear", "/stop": "stop_turn", "/retry": "retry"}[command]
             try:
-                result = await self.write(action, agent=self.role_id, topic=self.topic)
+                result = await self.write(action, agent=self.role_id)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 self.status_message(str(exc))
                 return
@@ -2155,122 +2190,15 @@ class HQ(App):
         await self.run_command("/stop")
 
     def sent_messages(self):
-        """Your own messages in the open thread, newest first, without repeats."""
-        sql, args = chat.visible(self.topic, self.role_id, self.directory, "question", limit=50)
+        """Your own HQ chat messages, newest first, without repeats."""
+        sql, args = chat.visible("", self.role_id, self.directory, "question", limit=50)
         return list(dict.fromkeys(
             r["question"] for r in self.rows(sql, args) if r["question"].strip()
         ))
 
-    def leave_topic(self):
-        if not self.topic:
-            return
-        self.keep_draft()
-        self.topic, self.topic_finding = "", None
-        if self.cloud:
-            self.cloud.topic = ""
-        self.restore_draft()
-        self.thread = None
-        self.refresh_chat()
-        self.show_role()
-
-    def keep_draft(self):
-        text = self.query_one("#prompt", Prompt).text
-        if text:
-            self.drafts[self.topic] = text
-        else:
-            self.drafts.pop(self.topic, None)
-
-    def restore_draft(self):
-        self.query_one("#prompt", Prompt).load_text(self.drafts.get(self.topic, ""))
-
-    async def thread_action(self, mode, question=""):
-        """Run a Learn action in the open item thread. Returns True when a turn was queued."""
-        decision, task = self.subject
-        if mode == "ask" and not question:
-            self.action_prompt()
-            return False
-        if mode == "choose":
-            if decision:
-                self.decision(decision)
-            else:
-                self.status_message("No open decision on this item.")
-            return False
-        if mode == "work":
-            if task:
-                self.push_screen(Detail(task["id"]), self.after_detail)
-            return False
-        if mode == "background":
-            self.learning_background()
-            return False
-        try:
-            await self.write(
-                "learn", subject=self.topic, question=question,
-                finding=self.topic_finding["id"] if self.topic_finding else None,
-            )
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            self.status_message(str(exc))
-            return False
-        self.refresh_chat()
-        self.call_after_refresh(self.query_one("#conversation").scroll_end, animate=False)
-        self.start_chat_worker()
-        return True
-
-    def refresh_thread(self):
-        try:
-            data = study.load(self.rows, self.topic, self.topic_finding)
-        except (ValueError, IndexError):
-            self.leave_topic()
-            self.status_message("That item is no longer available.")
-            return
-        decision, task, questions, findings, turns = data
-        # Data refreshes re-show the inbox table on their own schedule: hide it every time.
-        for widget in ("#attention", "#attention-title", "#recent", "#feed"):
-            self.query_one(widget).display = False
-        self.query_one("#conversation").display = True
-        self.query_one("#welcome").set_class(True, "compact")
-        self.query_one("#chat-column").set_class(False, "compact")
-        connected = not self.cloud or self.cloud.connected
-        snapshot = ("topic", self.topic, data, connected)
-        if snapshot == self.thread:
-            return
-        follow = self.thread is not None and self.thread[1] == self.topic and self.thread[2][4] != turns
-        area = self.query_one("#conversation", VerticalScroll)
-        at_end = area.scroll_y >= area.max_scroll_y
-        self.thread = snapshot
-        chosen = decision or (questions[0] if questions else None)
-        if self.subject != (chosen, task):
-            self.subject = chosen, task
-            self.show_role()
-        self.query_one("#lesson-work").display = bool(task)
-        self.query_one("#lesson-choose").display = bool(chosen)
-        self.query_one("#lesson-choose", Button).label = (
-            "d override" if decision and decision["answer"] else "d decide"
-        )
-        info = study.scope(task) if connected else "reconnecting · cached"
-        self.query_one("#thread-title", Static).update(Text(
-            f"LEARN · {study.title(decision, task, self.topic_finding)} · {info}", "bold " + ACCENT
-        ))
-        earlier, latest = study.discussion(turns)
-        self.query_one("#transcript", Static).update(Group(*study.card(decision, task, findings), *earlier))
-        reply = self.query_one("#latest", Static)
-        reply.display = latest is not None
-        if latest is not None:
-            reply.update(latest)
-        self.latest_reply = turns[0]["answer"] if turns and turns[0]["status"] == "sent" else ""
-        # A new answer opens at its beginning, not at the end of a long explanation.
-        if follow and at_end and turns and turns[0]["status"] in ("sent", "failed"):
-            self.call_after_refresh(
-                lambda: area.scroll_to(y=max(0, reply.virtual_region.y - 1), animate=False)
-            )
-
     def after_detail(self, tid):
         self.action_refresh_data()
-        if isinstance(tid, tuple):
-            if self.screen is self.board:
-                self.learn(tid[1])
-            else:
-                self.call_after_refresh(self.learn, tid[1])
-        elif tid and tid < 0:
+        if tid and tid < 0:
             self.decision(self.rows("SELECT * FROM decisions WHERE id=?", (-tid,))[0])
         elif tid:
             self.form(
@@ -2302,11 +2230,7 @@ class HQ(App):
 
     async def on_button_pressed(self, event):
         action, page = event.button.id.split("-", 1)
-        if action == "leave":
-            self.leave_topic()
-        elif action == "lesson":
-            await self.thread_action(page)
-        elif action == "toggle":
+        if action == "toggle":
             self.toggle_context()
         elif action == "new":
             self.forms[page]()

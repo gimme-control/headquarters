@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from hq import chat, inbox, memory, store
-from hq.ui import HQ, Form
+from hq.ui import HQ, Form, MemoView
 from hq.worker import run_task
 
 
@@ -291,6 +291,8 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("m", "enter")
+            self.assertIsInstance(app.screen, MemoView)  # The memo first, then its agent.
+            await pilot.press("w", "enter")
             self.assertEqual(app.screen.tid, tid)
             await pilot.press("q", "b")
             self.assertTrue(app.query_one("#attention").display)
@@ -337,7 +339,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         async with app.run_test(size=(100, 36)) as pilot:
             for view in ("chat", "evidence"):
                 if view == "evidence":
-                    await pilot.press("b", "enter")
+                    await pilot.press("b", "enter", "w", "enter")
                 await pilot.pause()
                 strips = app.screen._compositor.render_strips()
                 visible = "\n".join(line.text for line in strips)
@@ -385,7 +387,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         path.write_text("line\n" * 100)
         app = HQ()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("enter", "g", "g", "ctrl+d")
+            await pilot.press("enter", "w", "enter", "g", "g", "ctrl+d")
             log = app.screen.query_one("#log")
             position = log.scroll_y
             self.assertGreater(position, 0)
@@ -407,7 +409,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("4", "i", *"hjklqi", "escape")
             self.assertEqual(app.query_one("#prompt", TextArea).text, "hjklqi")
-            await pilot.press("enter", "g", "g", "j")
+            await pilot.press("enter", "w", "enter", "g", "g", "j")
             log = app.screen.query_one("#log")
             self.assertEqual(log.scroll_y, 1)
             await pilot.press("G")
@@ -430,7 +432,7 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
             app.action_refresh_data()
             await pilot.pause()
             self.assertEqual(table.cursor_row, 1)
-            await pilot.press("enter")
+            await pilot.press("enter", "w", "enter")
             self.assertIn(
                 "p95 is 18ms", "\n".join(s.text for s in app.screen._compositor.render_strips())
             )
@@ -554,8 +556,8 @@ else:
             self.assertEqual((memo["message"], memo["status"]), ("Which region?", "needs-you"))
             self.assertIn("I'd pick EU", memo["memo"])
             self.assertFalse(store.rows("SELECT * FROM decisions"))
-            active, *_ = inbox.items(store.rows)
-            self.assertEqual([i[0] for i in active], ["u1"])
+            active, *_ = inbox.memos(store.rows)
+            self.assertEqual([m["key"] for m in active], ["u1"])
             # You handle it in the session yourself, then retry with guidance.
             with store.connect() as db:
                 store.apply_transition(db, tid, "queued", "EU only")

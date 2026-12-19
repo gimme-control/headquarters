@@ -114,7 +114,7 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(100, 24)) as pilot:
             await pilot.press("2")
             await pilot.pause()
-            self.assertIn("Needs you", visible(app))
+            self.assertIn("needs you", visible(app))
             self.assertIn("Region?", visible(app))
             self.assertIn("I recommend EU.", visible(app))
 

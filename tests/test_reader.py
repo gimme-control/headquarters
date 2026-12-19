@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timedelta
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -125,18 +126,40 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(table.scroll_y, 3)
                 self.assertEqual(table.cursor_row, 0)
 
-    def test_lists_show_no_times_or_memo_numbers(self):
-        rows = [("u1", "needs-you", "Pick a plan", ""), ("3", "running", "Build", ""),
-                ("u2", "memo", "Shipped", "")]
-        text = "".join(line.plain for _, line, _ in reader.lines(reader.inbox_rows(rows), 60))
-        self.assertEqual([h for h in ("Needs you", "Working", "Done") if h in text],
-                         ["Needs you", "Working", "Done"])
+    def test_agents_list_has_no_times_and_inbox_rows_read_like_email(self):
+        rows = [("3", "running", "Build", "", "claude-code/opus"),
+                ("4", "done", "Ship", "", "")]
+        listed = list(reader.lines(rows, 60, aside=True))
+        text = "".join(line.plain for _, line, _ in listed)
+        self.assertEqual([h for h in ("Working", "Done") if h in text], ["Working", "Done"])
+        agent, title = listed[0][1].plain.splitlines()[-2:]
+        self.assertTrue(agent.startswith(" ● Agent #3") and agent.endswith("claude-code/opus"))
+        self.assertEqual(title.strip(), "Build")
         self.assertNotRegex(text, r"\d+[mhd]\b|\bnow\b")
-        body = reader.preview("u1", dict(id=3, title="Build", status="blocked"), None,
-                              dict(id=7, message="Pick a plan", memo="A or B", status="needs-you"),
-                              {}, "").plain
+        now = reader.utcnow()
+        at = (now - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+        [(key, line, height)] = reader.memo_lines(
+            [("u1", "needs-you", "Pick a plan", "Agent #3 · Build", reader.age(at, now))], 50)
+        sender, headline = line.plain.split("\n")
+        self.assertEqual((key, height), ("u1", 2))
+        self.assertTrue(sender.startswith(" ● Agent #3 · Build"))
+        self.assertTrue(sender.endswith("3h"))
+        self.assertEqual(len(sender), 50)
+        self.assertEqual(headline.strip(), "Pick a plan")
+        memo = {"key": "u7", "kind": "finding", "state": "needs-you", "sender": "Agent #3 · Build",
+                "headline": "Pick a plan", "body": "A or B", "at": at, "task_id": 3,
+                "decision_id": None}
+        body = reader.memo_view(memo, now=now).plain
         self.assertNotIn("#7", body)
-        self.assertIn("from #3 Build", body)
+        self.assertIn("From Agent #3 · Build", body)
+        self.assertIn("A or B", body)
+
+    def test_ages(self):
+        now = datetime(2026, 12, 19, 12, 0, 0)
+        for at, expected in (("2026-12-19 11:59:30", "now"), ("2026-12-19 11:15:00", "45m"),
+                             ("2026-12-18 13:00:00", "23h"), ("2026-12-16 12:00:00", "3d"),
+                             ("2026-11-01 08:00:00", "01 Nov"), ("", "")):
+            self.assertEqual(reader.age(at, now), expected)
 
     async def test_archive_moves_items_out_and_back(self):
         self.finding("Limited coverage", "Measured wired clients only.")

@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import sqlite3
@@ -8,7 +9,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from hq import bridge, store, usage, worker
+from rich.console import Console
+
+from hq import bridge, store, ui, usage, worker
 
 # Two OpenCode steps with usage, one model event, then a result line.
 FAKE_OPENCODE = """#!/usr/bin/env python3
@@ -243,16 +246,27 @@ class Recording(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["tokens"], 1000 + 50 + 10 + 4000 + 200 + 100 + 5000 + 300)
         self.assertAlmostEqual(task["cost"], 0.03)
 
-    async def test_chat_and_learn_turns_are_attributed(self):
-        for topic, source in (("", "chat"), ("task:1", "learn")):
-            turn_id = self.add_turn(topic)
-            turn = dict(store.rows("SELECT * FROM turns WHERE id=?", (turn_id,))[0], model="")
-            await worker.invoke(turn, "t", "p", 10, on_text=lambda _: None)
-            self.assertEqual({r["source"] for r in store.rows(
-                "SELECT source FROM usage WHERE ref=? AND source!='task'", (turn_id,))}, {source})
-            self.assertGreater(store.rows("SELECT tokens FROM turns WHERE id=?",
-                                          (turn_id,))[0]["tokens"], 0)
+    async def test_chat_turns_are_attributed(self):
+        turn_id = self.add_turn()
+        turn = dict(store.rows("SELECT * FROM turns WHERE id=?", (turn_id,))[0], model="")
+        await worker.invoke(turn, "t", "p", 10, on_text=lambda _: None)
+        self.assertEqual({r["source"] for r in store.rows(
+            "SELECT source FROM usage WHERE ref=? AND source!='task'", (turn_id,))}, {"chat"})
+        self.assertGreater(store.rows("SELECT tokens FROM turns WHERE id=?",
+                                      (turn_id,))[0]["tokens"], 0)
         self.assertEqual(store.rows("SELECT DISTINCT model FROM usage")[0]["model"], "zen/big")
+
+    def test_past_learn_usage_stays_visible(self):
+        """Learn was removed; what it spent is still counted and shown under its own name."""
+        learn = self.add_turn("task:1")
+        usage.record("learn", learn, str(self.root), "zen/big", dict(usage.empty(), input=100, cost=0.5))
+        store.seed()  # The upgrade keeps the row.
+        data = usage.summary(store.rows, "all time")
+        self.assertEqual([(r["source"], r["calls"]) for r in data["sources"]], [("learn", 1)])
+        self.assertAlmostEqual(data["periods"]["all time"]["cost"], 0.5)
+        console = Console(width=200, record=True, file=io.StringIO())
+        console.print(ui.usage_tables(data, "all projects"))
+        self.assertIn("Learn (removed)", console.export_text())
 
     async def test_claude_records_per_model(self):
         tid = self.add_task("claude-code/opus")

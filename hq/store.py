@@ -197,6 +197,14 @@ def initialize(db):
         db.execute("""UPDATE relays SET status='cancelled',updated=datetime('now'),
                       receipt='Not sent · Learn now messages the agent directly; send it again'
                       WHERE status='pending'""")
+    # Learn was removed: a Learn message still waiting or running will never be answered.
+    # Its thread stays in the database, and its usage rows stay in the Usage view.
+    db.execute("""UPDATE turns SET status='failed',answer='Learn removed',replied=datetime('now')
+                  WHERE (topic LIKE 'task:%' OR topic LIKE 'decision:%')
+                  AND status IN ('queued','running','stopping')""")
+    if not any(r["name"] == "created" for r in db.execute("PRAGMA table_info(decisions)")):
+        # When a question was asked, so the Inbox can sort memos by age ('' for older rows).
+        db.execute("ALTER TABLE decisions ADD COLUMN created TEXT NOT NULL DEFAULT ''")
     # What chat last sent into each session, so later turns send only changes.
     db.execute("""CREATE TABLE IF NOT EXISTS chat_state (
         turn_id INTEGER PRIMARY KEY REFERENCES turns(id), state TEXT NOT NULL,
@@ -274,7 +282,7 @@ def trash(task_id, restore=False):
         db.execute("BEGIN IMMEDIATE")
         task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not task or bool(task["deleted"]) != restore:
-            raise ValueError("Task changed. Refresh Operations.")
+            raise ValueError("Task changed. Refresh Agents.")
         if task["status"] in ("running", "stopping"):
             raise ValueError("Stop the task before archiving it.")
         if restore:
@@ -413,9 +421,7 @@ def claim_turn():
         if previous and previous["status"] != "cleared" and not turn["topic"]:
             result["session"] = previous["session"]
         if turn["topic"]:
-            # Linked work answers in the task's own session; other items carry a short
-            # history in a fresh read-only session (see learning.run).
-            result["session"] = ""
+            result["session"] = ""  # A Learn message, now refused (see chat.run_turn).
         db.execute(
             "UPDATE turns SET status='running',session=? WHERE id=?",
             (result["session"], turn["id"]),

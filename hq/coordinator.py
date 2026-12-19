@@ -88,7 +88,7 @@ def wake(delay=2):
         if count >= MAX_ROUNDS or not budget_available(db, rid):
             db.execute("UPDATE handoffs SET turn=root WHERE root=? AND turn IS NULL", (rid,))
             db.execute("INSERT INTO notices(message) VALUES (?)",
-                       (f"HQ review limit reached for request #{rid}. Check Operations.",))
+                       (f"HQ review limit reached for request #{rid}. Check Agents.",))
             return
         turn = db.execute("""INSERT INTO turns(agent_id,directory,question,chosen_model,mode,origin)
             VALUES (?,?,'',?,'coordinate',?)""",

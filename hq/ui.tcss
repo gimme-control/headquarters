@@ -71,15 +71,11 @@ TextArea, TextArea:focus { height: 3; border: none; border-left: thick ansi_brig
 Input:focus, TextArea:focus, Select:focus SelectCurrent { border-left: thick ansi_yellow; }
 #log { height: 1fr; background: ansi_default; padding: 1 2; }
 #error { color: ansi_red; }
-#thread-bar { height: 1; margin-bottom: 1; }
-#thread-title { width: 1fr; height: 1; }
-#thread-bar Button { min-width: 0; margin: 0; }
-#latest { height: auto; }
-#learn-chips { height: 1; margin-bottom: 1; }
-#learn-chips Button { min-width: 0; margin-right: 1; padding: 0; background: ansi_default; color: ansi_default; }
 #slash { height: auto; margin-top: 1; }
-#learn-chips #lesson-choose { color: ansi_cyan; text-style: bold; }
 #session { width: 96%; height: 94%; }
+#memo { width: 90%; height: auto; max-height: 90%; padding: 1 2; }
+#memo > #memo-body { height: auto; max-height: 70vh; }
+#memo-hints { dock: bottom; }
 #session-head { height: auto; max-height: 6; margin-bottom: 1; }
 #session-log { height: 1fr; background: ansi_default; border: none; padding: 0 1; overflow-x: hidden; }
 #session-hint { height: auto; margin-top: 1; }

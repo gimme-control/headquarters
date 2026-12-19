@@ -1,5 +1,6 @@
 """Presentation only. Grouping never hides an item or changes task state."""
 from collections import Counter
+from datetime import datetime, timezone
 
 from rich.text import Text
 
@@ -32,7 +33,6 @@ GROUPS = {
     "memo": "Done", "Made": "Done", "done": "Done",
     "work": "Work", "decision": "Decisions", "finding": "Reports",
 }
-ORDER = ("Needs you", "Working", "Done")
 MARK = "▌"  # selected row: thin accent bar on the left
 
 
@@ -45,16 +45,55 @@ def group(state):
     return GROUPS.get(state, "Done")
 
 
-def inbox_rows(items):
-    """Needs you first, then Working, then Done; order within a group is kept."""
-    return sorted(items, key=lambda row: ORDER.index(group(row[1])))
+def utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def lines(rows, width=40):
-    """List rows: a small dim heading per group, then glyph and title."""
+def age(at, now=None):
+    """How long ago a UTC SQLite timestamp was: now, 5m, 3h, 2d, or the date."""
+    try:
+        then = datetime.fromisoformat(at)
+    except (TypeError, ValueError):
+        return ""
+    seconds = ((now or utcnow()) - then).total_seconds()
+    if seconds < 60:
+        return "now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h"
+    if seconds < 14 * 86400:
+        return f"{int(seconds // 86400)}d"
+    return then.strftime("%d %b")
+
+
+def clip(text, room):
+    text = " ".join(str(text).split())
+    return text if len(text) <= room else text[: max(1, room - 1)] + "…"
+
+
+def memo_lines(rows, width=40):
+    """Inbox rows like an email list, newest first: glyph, sender and age, then the headline."""
+    for key, state, headline, sender, when in rows:
+        line = Text(no_wrap=True, overflow="ellipsis")
+        room = max(4, width - 4 - len(when) - 2)
+        who = clip(sender, room)
+        line.append(" ")
+        line.append(glyph(state))
+        line.append(" " + who, "dim")
+        line.append(" " * max(2, width - 3 - len(who) - len(when)) + when, "dim")
+        line.append("\n   " + clip(headline, max(4, width - 4)))
+        yield str(key), line, 2
+
+
+def lines(rows, width=40, aside=False):
+    """List rows: a small dim heading per group, then glyph and title.
+    With aside (Agents), each row has two lines like the Inbox: glyph, `Agent #N` and the
+    row's fifth field (its model) dim, then the title."""
     counts = Counter(group(row[1]) for row in rows)
     previous = None
-    for key, state, title, *_ in rows:
+    for key, state, title, *rest in rows:
+        extra = " ".join(str(rest[1]).split()) if aside and len(rest) > 1 and rest[1] else ""
         heading = group(state)
         line = Text(no_wrap=True, overflow="ellipsis")
         if previous != heading:
@@ -62,6 +101,17 @@ def lines(rows, width=40):
                 line.append("\n")
             line.append(" " + heading, "dim")
             line.append(f"  {counts[heading]}\n", "dim")
+        if aside:
+            agent = f"Agent #{key}"
+            model = clip(extra, max(4, width - 6 - len(agent)))
+            line.append(" ")
+            line.append(glyph(state))
+            line.append(" " + agent, "dim")
+            line.append(" " * max(2, width - 3 - len(agent) - len(model)) + model, "dim")
+            line.append("\n   " + clip(title, max(4, width - 4)))
+            yield str(key), line, line.plain.count("\n") + 1
+            previous = heading
+            continue
         title = " ".join(str(title).split())
         room = max(4, width - 4)
         if len(title) > room:
@@ -119,7 +169,7 @@ def preview(key, task, decision, finding, questions, model):
         if task.get("deleted"):
             status = "archived · " + status
         body.append(task["title"], "bold")
-        meta(body, status, f"#{task['id']}", model, usage.brief(task.get("tokens"), task.get("cost")))
+        meta(body, status, f"Agent #{task['id']}", model, usage.brief(task.get("tokens"), task.get("cost")))
         question = questions.get(task["id"])
         if question:
             body.append("\n\n" + question["question"], "yellow")
@@ -129,4 +179,25 @@ def preview(key, task, decision, finding, questions, model):
         if note and note != "Awaiting decision":
             body.append("\n\n" + note.strip())
         section(body, "Success criteria", task["criteria"])
+    return body
+
+
+MEMO_KIND = {"finding": "report", "question": "question", "task": "status"}
+
+
+def memo_view(memo, decision=None, now=None):
+    """A memo in full: bold headline, one dim line (from, state, age), then the body."""
+    body = Text()
+    body.append(memo["headline"], "bold")
+    state = STATUS.get(memo["state"], ("", memo["state"], ""))[1]
+    meta(body, f"From {memo['sender']}", f"{MEMO_KIND[memo['kind']]} · {state}",
+         age(memo["at"], now))
+    if memo["body"].strip():
+        body.append("\n\n" + memo["body"].strip())
+    elif memo["kind"] == "task":
+        body.append("\n\nNo note yet. Press w to open this agent in Agents.", "dim")
+    if decision and decision["answer"]:
+        section(body, "Answer", decision["answer"])
+    if decision and decision["kind"] == "Required" and not decision["answer"] and decision["task_id"]:
+        body.append("\n\nAgent #%d is paused until you decide." % decision["task_id"], "yellow")
     return body

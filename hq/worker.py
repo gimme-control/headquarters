@@ -104,6 +104,23 @@ def evidence(task_id):
     return "\n".join(filter(None, output)) or "Waiting for output…"
 
 
+def tutor_env():
+    """Environment for a read-only OpenCode run: project reads only.
+
+    Plan mode alone still permits shell commands, so deny every tool except read, glob and
+    grep. OpenCode's own file permissions still apply."""
+    config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}")
+    config["policies"] = [
+        *config.get("policies", []),
+        {"action": "tool.use", "resource": "*", "effect": "deny"},
+        *(
+            {"action": "tool.use", "resource": f"{tool}:*", "effect": "allow"}
+            for tool in ("read", "glob", "grep")
+        ),
+    ]
+    return dict(os.environ, OPENCODE_CONFIG_CONTENT=json.dumps(config))
+
+
 def opencode_command(task, title, prompt, auto, plan=False):
     command = [backends.opencode(), "run", "--standalone", "--format", "json", "--title", title]
     if task["model"]:
@@ -114,8 +131,6 @@ def opencode_command(task, title, prompt, auto, plan=False):
         command += ["--auto"]
     if plan or task.get("read_only"):
         command += ["--agent", "plan"]
-    if task.get("topic") and plan:  # Standalone Learn answers stay out of session lists.
-        command += ["--archived"]
     return command + [prompt]
 
 
@@ -163,20 +178,19 @@ async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=
     plan = bool(on_text) if plan is None else plan
     restricted = bool(task.get("restricted") or task.get("verify_task") or (task.get("spawned") and task.get("read_only")))
     if restricted and not claude:
-        from .learning import tutor_env
         env = tutor_env()
     if claude:
         command = backends.claude_command(
             task, title, auto=auto and not task.get("read_only"),
             plan=plan or bool(task.get("read_only")),
-            read_tools=restricted or (bool(task.get("topic")) and plan),
+            read_tools=restricted,
         )
     else:
         command = opencode_command(task, title, prompt, auto, plan=plan)
     denials = [] if denials is None else denials
     collector = memos.Collector()
     process = None
-    source = "task" if log else ("learn" if task.get("topic") else "chat")
+    source = "task" if log else "chat"  # Past 'learn' rows stay in usage; none are added.
     where = task.get("project") or task["directory"]  # A worktree's usage belongs to its project.
     current_model = task.get("model") or ""
     run = usage.ClaudeRun() if claude else None
