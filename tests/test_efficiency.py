@@ -19,7 +19,7 @@ print(json.dumps({"type": "text", "sessionID": session,
                   "part": {"text": "ARGS " + json.dumps(args[:-1])}}), flush=True)
 print(json.dumps({"type": "text", "sessionID": session, "part": {"text": "PROMPT " + args[-1].replace("\\n", "\\nPROMPT ")}}))
 print(json.dumps({"type": "text", "sessionID": session,
-                  "part": {"text": 'HQ_RESULT {"status":"done","summary":"answered"}'}}))
+                  "part": {"text": 'HQ_REPORT done\\nSubject: answered\\nHQ_END'}}))
 """
 
 
@@ -104,7 +104,7 @@ class TaskResume(Base):
         self.assertEqual(task["id"], tid)
         prompt = worker.resume_prompt(task)
         self.assertIn("Also cover the error path", prompt)
-        self.assertIn("HQ_RESULT", prompt)
+        self.assertIn("HQ_REPORT", prompt)
         self.assertNotIn("Old rule", prompt)
         self.assertNotIn("Acceptance criteria", prompt)
         await worker.run_task(task, False, 10)

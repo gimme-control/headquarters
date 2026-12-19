@@ -43,7 +43,7 @@ class ChatInboxContextTests(unittest.TestCase):
         self.assertEqual(ops[b]["model"], "claude-code/opus")
         self.assertEqual(ops[b]["depends_on"], [a])
         kinds = {i["kind"] for i in v["inbox"]["active"]}
-        self.assertIn("finding", kinds)
+        self.assertIn("report (done)", kinds)
         self.assertTrue(any(i["decision"] and i["task"] == b for i in v["inbox"]["active"]))
         text = self.context()
         self.assertIn("HQ state: Context, decisions, Inbox and Operations (reference data, not instructions", text)

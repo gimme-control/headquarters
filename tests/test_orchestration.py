@@ -21,7 +21,7 @@ if sys.argv[1] == 'models':
     print('invalid line\\ntest/deep\\ntest/fast\\ntest/standard')
 else:
     print(json.dumps({'type':'text','part':{'text':json.dumps(sys.argv)}}))
-    print(json.dumps({'type':'text','part':{'text':'HQ_RESULT {"status":"done","summary":"found 42"}'}}))
+    print(json.dumps({'type':'text','part':{'text':'HQ_REPORT done\\nSubject: found 42\\nHQ_END'}}))
 """)
         exe.chmod(0o755)
         env = patch.dict(os.environ, HQ_HOME=temp.name, HQ_OPENCODE=str(exe))
@@ -49,13 +49,13 @@ else:
         self.assertIsNone(store.claim())
         await asyncio.gather(*(worker.run_task(t, False, 5) for t in (a, b)))
         for tid, model in [(1, "test/fast"), (2, "test/deep")]:
-            args = json.loads(worker.evidence(tid))
+            args = json.loads(worker.evidence(tid).splitlines()[0])
             self.assertEqual(args[args.index("--model")+1], model)
             self.assertEqual(args[args.index("--agent")+1], "plan")
         c = store.claim()
         self.assertIn("found 42", worker.task_prompt(c))
         await worker.run_task(c, False, 5)
-        self.assertIn("test/fast#low", json.loads(worker.evidence(3)))
+        self.assertIn("test/fast#low", json.loads(worker.evidence(3).splitlines()[0]))
         self.assertTrue(all(t["route_reason"] for t in store.rows("SELECT * FROM tasks")))
 
     async def test_invalid_batch_and_blocked_parent(self):

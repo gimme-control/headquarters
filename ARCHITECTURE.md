@@ -12,7 +12,8 @@ state. Closing a client does not end a request.
 2. SQLite claims runnable tasks under a write transaction. Parent results,
    open decisions, active workspace leases and task conversations affect
    eligibility. Separate Git worktrees let independent writers run together.
-3. A worker emits structured results, findings and decisions. Task state and
+3. A worker ends with one plain-text report (status, subject, body), stored and
+   shown verbatim. Task state and
    a bounded handoff commit together. Only a user-originated conversation or
    an automatic review can create another task.
 4. The daemon batches handoffs by request. It assigns each packet to one

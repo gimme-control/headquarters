@@ -117,9 +117,10 @@ class ChatStyle(unittest.IsolatedAsyncioTestCase):
         body, receipts = split_receipts(ANSWER)
         self.assertEqual(len(receipts), 2)
         self.assertNotIn("↳", body)
-        _, styled = render([turn()])
+        plain, styled = render([turn(reported_model="model-x")])
         local_time = datetime(2026, 1, 1, 10, tzinfo=timezone.utc).astimezone().strftime("%H:%M")
-        for marker in ("↳ #3", "Rejected context", f"m · {local_time}"):
+        self.assertNotIn(local_time, plain)  # replies carry no timestamps
+        for marker in ("↳ #3", "Rejected context", "model-x"):
             line = next(l for l in styled.splitlines() if marker in l)
             self.assertIn("\x1b[2m", line, marker)  # SGR 2 = dim
 

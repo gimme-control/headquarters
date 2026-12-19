@@ -1,10 +1,9 @@
-import json
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from hq import bridge, chat, coordinator, reader, store, worker
+from hq import chat, coordinator, memos, reader, store, worker
 from hq.ui import HQ
 from textual.events import MouseScrollDown, MouseScrollUp
 
@@ -20,59 +19,54 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         store.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,status)
                          VALUES ('Network audit',1,?,'Compare samples','running')""", (tmp.name,))
 
-    def finding(self, message, memo="", routine=False):
-        return store.execute("INSERT INTO findings(task_id,message,memo,routine) VALUES(1,?,?,?)",
-                             (message, memo, routine))
+    def finding(self, message, memo="", status=""):
+        return store.execute("INSERT INTO findings(task_id,message,memo,status) VALUES(1,?,?,?)",
+                             (message, memo, status))
 
-    def test_worker_memo_persists_all_paragraphs(self):
-        memo = "The trial covered wired clients only.\n\n" + "Evidence. " * 135 + "Cellular remains untested."
-        line = "HQ_UPDATE " + json.dumps(dict(message="Limited coverage", memo=memo))
-        store.transition(1, "review", report=[line])
-        self.assertEqual(store.rows("SELECT memo FROM findings")[0]["memo"], memo)
-        self.assertIn("tradeoffs", worker.resume_prompt(dict(id=1, attempt=1, note="")))
-        self.assertFalse(reader.routine(dict(message="Pushed the fix but tests failed")))
-        self.assertTrue(reader.routine(dict(message="Pushed abc123 to main")))
+    def test_worker_memo_is_stored_exactly_as_written(self):
+        body = ("The trial covered wired clients only. I recommend we go with option B.\n\n"
+                + "Evidence. " * 135 + "\n\nCellular remains untested. You should pick B.")
+        block = "HQ_REPORT needs-you\nSubject: Pick a rollout plan: B is the best option\n" + body
+        store.transition(1, "review", report=[block])
+        memo = store.rows("SELECT * FROM findings")[0]
+        self.assertEqual((memo["message"], memo["memo"], memo["status"]),
+                         ("Pick a rollout plan: B is the best option", body, "needs-you"))
+        task = store.rows("SELECT status,note FROM tasks")[0]
+        self.assertEqual(task["status"], "blocked")
+        self.assertTrue(task["note"].startswith("Pick a rollout plan"))
+        self.assertIn("HQ_REPORT", worker.resume_prompt(dict(id=1, attempt=1, note="")))
 
-    async def test_write_legacy_memo_once_read_only(self):
-        fid = self.finding("No cellular measurements")
-        bridge.perform("memo", dict(finding=fid))
-        with self.assertRaises(ValueError):
-            bridge.perform("memo", dict(finding=fid))
+    def test_collector_and_parse(self):
+        collect = memos.Collector()
+        self.assertEqual(collect.feed("Working on it.\nHQ_REPORT done\nSubject: Fixed"), [])
+        self.assertEqual(collect.feed("Body line one.\n\nBody two.\nHQ_END\nafter"),
+                         ["HQ_REPORT done\nSubject: Fixed\nBody line one.\n\nBody two."])
+        self.assertEqual(memos.parse("HQ_REPORT done\nSubject: Fixed\nBody line one.\n\nBody two."),
+                         ("done", "Fixed", "Body line one.\n\nBody two."))
+        collect.feed("HQ_REPORT Needs You\nNo subject line here\nrest")
+        self.assertEqual(memos.parse(collect.flush()[0]), ("needs-you", "No subject line here", "rest"))
+        self.assertEqual(memos.parse("HQ_REPORT finished\nSubject: x")[0], "blocked")
+        self.assertEqual(memos.strip_markers("Hi\nHQ_REPORT done\nSubject: x\nHQ_END"), "Hi\nSubject: x")
 
-        async def fake(agent, title, prompt, timeout, on_text, **kwargs):
-            self.assertTrue(agent["restricted"])
-            self.assertIn("No cellular measurements", prompt)
-            on_text("Launch readiness is unknown.\n\nA cellular test would resolve it.")
-
-        with patch("hq.worker.invoke", fake):
-            await chat.run_turn(store.claim_turn(), 5)
-        result = store.rows("SELECT * FROM findings")[0]
-        self.assertIn("cellular test", result["memo"])
-        self.assertEqual(result["message"], "No cellular measurements")
-        self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "running")
-        with self.assertRaises(ValueError):
-            bridge.perform("memo", dict(finding=fid))
-
-    async def test_review_can_only_fill_its_missing_memos(self):
+    async def test_review_receives_the_report(self):
         root = chat.send(1, self.directory, "Audit network")
         store.execute("UPDATE turns SET status='sent'")
         store.execute("UPDATE tasks SET origin=?", (root,))
-        store.transition(1, "review", report=['HQ_UPDATE {"message":"Sample is small"}'])
+        store.transition(1, "review", report=["HQ_REPORT done\nSubject: Sample is small\nOnly two devices."])
         coordinator.wake(0)
-        self.finding("Different finding")
 
         async def fake(agent, title, prompt, timeout, on_text):
-            self.assertIn("missing_memos", prompt)
-            on_text('HQ_MEMO {"id":1,"memo":"Only two devices were tested."}')
-            on_text('HQ_MEMO {"id":2,"memo":"Unrelated."}')
+            self.assertIn("Only two devices.", prompt)
+            self.assertNotIn("missing_memos", prompt)
+            on_text("Looks fine.")
 
         with patch("hq.chat.invoke", fake):
             await chat.run_turn(store.claim_turn(), 5)
         self.assertEqual([r["memo"] for r in store.rows("SELECT memo FROM findings ORDER BY id")],
-                         ["Only two devices were tested.", ""])
+                         ["Only two devices."])
 
     async def test_panes_and_selection(self):
-        self.finding("Deploy completed", "Copied the package.", True)
+        self.finding("Deploy completed", "Copied the package.", "done")
         self.finding("Limited coverage", "Measured wired clients only.\n\n" + "Evidence\n" * 45)
         store.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,status)
                          VALUES ('Old work',1,?,'Check results','done')""", (self.directory,))
@@ -116,7 +110,7 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_lists_scroll_without_changing_selection(self):
         for i in range(30):
-            self.finding(f"Update {i}", routine=True)
+            self.finding(f"Update {i}", status="done")
             store.execute("""INSERT INTO tasks(title,agent_id,directory,criteria,status)
                              VALUES (?,1,?,'Audit','done')""", (f"Result {i}", self.directory))
         app = HQ()
@@ -131,15 +125,18 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(table.scroll_y, 3)
                 self.assertEqual(table.cursor_row, 0)
 
-    def test_ago_is_short_and_relative(self):
-        from datetime import datetime, timezone
-        now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
-        self.assertEqual(reader.ago("2026-12-18 11:59:30", now), "now")
-        self.assertEqual(reader.ago("2026-12-18 11:55:00", now), "5m")
-        self.assertEqual(reader.ago("2026-12-18 09:00:00", now), "3h")
-        self.assertEqual(reader.ago("2026-12-16 12:00:00", now), "2d")
-        self.assertEqual(reader.ago("2026-10-01 12:00:00", now), "Oct 1")
-        self.assertEqual(reader.ago("", now), "")
+    def test_lists_show_no_times_or_memo_numbers(self):
+        rows = [("u1", "needs-you", "Pick a plan", ""), ("3", "running", "Build", ""),
+                ("u2", "memo", "Shipped", "")]
+        text = "".join(line.plain for _, line, _ in reader.lines(reader.inbox_rows(rows), 60))
+        self.assertEqual([h for h in ("Needs you", "Working", "Done") if h in text],
+                         ["Needs you", "Working", "Done"])
+        self.assertNotRegex(text, r"\d+[mhd]\b|\bnow\b")
+        body = reader.preview("u1", dict(id=3, title="Build", status="blocked"), None,
+                              dict(id=7, message="Pick a plan", memo="A or B", status="needs-you"),
+                              {}, "").plain
+        self.assertNotIn("#7", body)
+        self.assertIn("from #3 Build", body)
 
     async def test_archive_moves_items_out_and_back(self):
         self.finding("Limited coverage", "Measured wired clients only.")

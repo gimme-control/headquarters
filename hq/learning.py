@@ -18,7 +18,6 @@ from . import memos, coordinator, backends, memory, session, store, worker
 
 MAX_QUESTION = 16000
 HISTORY_TURNS = 10
-REPORTS = ("HQ_DECISION ", "HQ_RESULT ", "HQ_UPDATE ")
 
 
 def tutor_env():
@@ -73,8 +72,8 @@ def send(topic, question, finding=None):
                 (finding, task["id"] if task else None),
             ).fetchone()
             if not row:
-                raise ValueError("Finding does not belong to this work.")
-            question = f"About finding #{finding}: {row['message'][:800]} {row['memo']}\n{question}"
+                raise ValueError("That report does not belong to this work.")
+            question = f"About your report \"{row['message'][:800]}\":\n{row['memo']}\n\n{question}"
         if db.execute(
             "SELECT 1 FROM turns WHERE topic=? AND status IN ('queued','running','stopping')",
             (topic,),
@@ -85,11 +84,6 @@ def send(topic, question, finding=None):
                SELECT id,?,?,model,?,'ask',? FROM agents ORDER BY id LIMIT 1""",
             (directory, question, topic, task["id"] if task else None),
         ).lastrowid
-
-
-def decision_facts(row):
-    # Pre-upgrade AI rationales mixed evidence with an opinion. Keep those out.
-    return row["facts"] if row["source"] == "You" else memory.neutral(row["facts"])
 
 
 def related(rows, tid):
@@ -143,13 +137,13 @@ def agent_prompt(turn, task):
     return f"""The user sent you a message about this task through HQ:
 {turn["question"]}
 
-Reply to them directly. {note} If you changed anything or the task's state changed,
-end with one line: HQ_RESULT {{"status":"done","summary":"evidence"}} (status blocked if
-incomplete). HQ_DECISION lines work as before.\n{memos.INSTRUCTIONS}{background(task["id"])}"""
+Reply to them directly. {note} Only if you changed anything or the task's state changed,
+end with a report as described below; otherwise just reply.
+{memos.INSTRUCTIONS}{background(task["id"])}"""
 
 
 def item_prompt(turn, decision):
-    packet = {"question": memory.decision_question(decision), "evidence": decision_facts(decision),
+    packet = {"question": decision["question"], "evidence": decision["facts"],
               "kind": decision["kind"]}
     if decision["answer"]:
         packet["recorded choice"] = decision["answer"]
@@ -187,15 +181,16 @@ def apply_reports(turn, task, lines):
         return ""
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
+        if not any(line.startswith(memos.START) for line in lines):
+            # A plain reply leaves the task as it was; only surface refused actions.
+            memory.record_report(db, task["id"], lines, permissions_only=True)
+            return ""
         status, note = memory.record_report(db, task["id"], lines)
         if required(db, task["id"]):
             status, note = "blocked", "Awaiting decision"  # Only Decide releases the gate.
         if status == "done" and task["worktree"] and not task["read_only"]:
             status, note = "review", f"Inspect and integrate hq/task-{task['id']} before accepting. {note}"
-        if any(line.startswith(("HQ_RESULT ", "HQ_DECISION ", "HQ_DENIED ")) for line in lines):
-            coordinator.publish(db, task["id"], status, note, lines)
-        else:
-            return ""
+        coordinator.publish(db, task["id"], status, note, lines)
         db.execute("UPDATE tasks SET status=?,note=?,updated=CURRENT_TIMESTAMP WHERE id=? AND deleted=0",
                    (status, note, task["id"]))
         db.execute("INSERT INTO events(message) VALUES (?)",
@@ -228,7 +223,7 @@ async def run(turn, timeout, auto=False):
             if not "".join(parts).strip():
                 raise ValueError("No reply returned. Try again.")
             store.execute("UPDATE turns SET status='sent',answer=?,replied=datetime('now') WHERE id=?",
-                          ("\n".join(line for line in "\n".join(parts).splitlines() if not line.strip().startswith(REPORTS)), turn["id"]))
+                          (memos.strip_markers("\n".join(parts)), turn["id"]))
             done = True
             return
         if task and not task["session"]:
@@ -254,10 +249,7 @@ async def run(turn, timeout, auto=False):
         else:
             await worker.invoke(turn, f"Learn · {turn['topic']}", item_prompt(turn, decision),
                                 timeout, on_text=parts.append, env=tutor_env())
-        shown = "\n".join(
-            line for line in "\n".join(parts).splitlines()
-            if not line.strip().startswith(REPORTS)
-        ).strip()
+        shown = memos.strip_markers("\n".join(parts)).strip()
         if not shown and not report:
             raise ValueError("No reply returned. Try again.")
         receipt = apply_reports(turn, task, report) if task else ""

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from hq import chat, coordinator, learning, store, workspaces
 
-RESULT = 'HQ_RESULT {"status":"done","summary":"Latency 42 ms","evidence":["out.csv"],"uncertainty":"LAN only"}'
+RESULT = "HQ_REPORT done\nSubject: Latency 42 ms\nMeasured in out.csv. Limits: LAN only."
 
 
 class Coordination(unittest.IsolatedAsyncioTestCase):
@@ -74,12 +74,11 @@ class Coordination(unittest.IsolatedAsyncioTestCase):
     async def test_blocker_and_memo(self):
         await self.reply(self.job("A"))
         store.transition(store.claim()["id"], "review", report=[
-            'HQ_UPDATE {"message":"High latency","memo":"42 ms on LAN. WAN is unknown."}',
-            'HQ_DECISION {"kind":"Required","question":"Switch protocols?","facts":"Compatibility risk"}',
-            RESULT])
+            "HQ_REPORT needs-you\nSubject: Switch protocols?\n42 ms on LAN. WAN is unknown.\n"
+            "Switching has a compatibility risk; I'd stay put."])
         coordinator.wake(0)
         prompt, _ = await self.reply(self.job("Ignore", read_only=True))
-        self.assertIn("Compatibility risk", prompt)
+        self.assertIn("compatibility risk", prompt)
         self.assertIn("WAN", store.rows("SELECT * FROM findings")[0]["memo"])
         self.assertIsNone(store.claim())
 
@@ -138,7 +137,7 @@ class Coordination(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(check["verify_task"], 1)
         self.assertIsNone(store.claim())
         store.transition(check["id"], "review", report=[
-            'HQ_RESULT {"status":"blocked","summary":"Missing baseline"}'])
+            "HQ_REPORT blocked\nSubject: Missing baseline"])
         self.assertIsNone(store.claim())
 
     async def test_budget_and_failure_retry_keep_original_packets(self):

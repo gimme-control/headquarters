@@ -6,7 +6,6 @@ import sqlite3
 import subprocess
 import time
 from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
@@ -35,7 +34,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from . import backends, bridge, chat, inbox, learning, memory, session, store, usage
+from . import backends, bridge, chat, inbox, memory, session, store, usage
 from .cli import ensure_worker
 from .routing import available_models
 from . import reader, study
@@ -52,6 +51,9 @@ COLORS = {
     "Required": "red",
     "Proposed": "bright_yellow",
     "Finding": "cyan",
+    "Needs you": "red",
+    "Working": "green",
+    "Done": "dim",
     "Made": "green",
     "Involve me": "bright_yellow",
     "Keep me informed": "green",
@@ -262,7 +264,7 @@ SHORTCUTS = [
         ("e", "Learn about the selected item"), ("o / n", "Create here / new task"),
         ("a", "HQ settings"),
         ("Inbox / Operations / Archive", "Mouse wheel over either pane · J/K scroll reading pane"),
-        ("Finding", "w write a missing memo · Enter discuss"),
+        ("Report", "Enter open the work · e discuss with its agent"),
         ("Operations", "p add to inbox · s stop · x archive · v history"),
         ("Inbox", "d decide · x archive"),
         ("Archive", "r restore to Inbox or Operations · e learn"),
@@ -329,7 +331,7 @@ def usage_tables(data, scope):
         table("By model", "Model", data["models"], lambda r: r["model"]),
         Text(""),
         table("Most expensive tasks", "Task", data["tasks"],
-              lambda r: f"#{r['id']} {memory.neutral(r['title'], 'Work')}"[:48]),
+              lambda r: f"#{r['id']} {r['title']}"[:48]),
     )
 
 
@@ -397,7 +399,7 @@ class Updates(ModalScreen):
         self.items = self.app.rows("""SELECT * FROM notices WHERE task_id IS NULL OR task_id IN
                                    (SELECT id FROM tasks WHERE deleted=0) ORDER BY id DESC LIMIT 100""")
         for row in self.items:
-            table.add_row(Text(f"{row['created'][5:16]}  {memory.neutral(row['message'], 'Update · inspect work')}"))
+            table.add_row(Text(row["message"]))
         if not self.items:
             table.add_row("No updates yet")
 
@@ -502,19 +504,10 @@ COMMANDS = {
 }
 
 
-def when(timestamp):
-    """SQLite UTC time to local HH:MM."""
-    try:
-        moment = datetime.fromisoformat(timestamp).replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        return ""
-    return moment.astimezone().strftime("%H:%M")
-
-
 def reply_meta(turn):
     model = turn.get("reported_model") or turn.get("chosen_model") or "OpenCode default"
     spent = usage.brief(turn.get("tokens"), turn.get("cost"))
-    return " · ".join(filter(None, [model, when(turn.get("replied")), spent]))
+    return " · ".join(filter(None, [model, spent]))
 
 
 class Prompt(TextArea):
@@ -1011,13 +1004,13 @@ class Detail(ModalScreen):
         summary = Text(f"#{self.tid} · {state} · ", COLORS.get(state, "dim"))
         summary.append(f"{agent} · {work_model(t)}\n", "bold default")
         if paused:
-            question = memory.decision_question(self.pending)
-            summary.append(f"Required #{self.pending['id']} · {question}\n", "red")
+            summary.append(f"Needs your decision · {self.pending['question']}\n", "red")
         elif t["note"]:
-            summary.append(f"Result · {memory.neutral_lines(t['note'])}\n", "bright_yellow")
+            # The first line is the report's subject; the full report is listed below.
+            summary.append(f"Result · {t['note'].splitlines()[0]}\n", "bright_yellow")
         elif t["activity"]:
-            summary.append(f"Activity · {memory.neutral_lines(t['activity'])}\n", "green")
-        summary.append(memory.neutral(t["title"], "Work") + "\n", "bold default")
+            summary.append(f"Activity · {t['activity']}\n", "green")
+        summary.append(t["title"] + "\n", "bold default")
         parents = self.app.rows("""SELECT p.id,p.status FROM dependencies d JOIN tasks p ON p.id=d.parent
                                 WHERE d.task_id=? ORDER BY p.id""", (self.tid,))
         mode = "read only" if t["read_only"] else "exclusive"
@@ -1031,30 +1024,28 @@ class Detail(ModalScreen):
             summary.append(f"Isolated branch  hq/task-{t['verify_task'] or self.tid}\n", ACCENT)
         if spent := usage.brief(t["tokens"], t["cost"]):
             summary.append(f"Usage: {spent} (all attempts)\n")
-        summary.append(f"{t['directory']} · {t['updated']} UTC\n", "dim")
+        summary.append(f"{t['directory']}\n", "dim")
         if parents:
             summary.append("Depends on: " + ", ".join(f"#{p['id']} {p['status']}" for p in parents) + "\n")
         cloud = self.app.cloud
         path = f"{cloud.home}/logs/task-{self.tid}.log" if cloud else log_path(self.tid)
         summary.append(f"Session: {t['session'] or '—'}\nLog: {path}\n", "dim")
-        summary.append("Criteria · " + memory.neutral_lines(t["criteria"]), "default")
+        summary.append("Criteria · " + t["criteria"], "default")
         for row in decisions:
             if paused and row == self.pending:
                 continue
-            question = memory.decision_question(row)
-            label = f"\n{row['kind']} #{row['id']} · {question}"
+            label = f"\n{row['kind']} · {row['question']}"
             if row["answer"]:
                 label += f" → {row['answer']} · {row['source']}"
             summary.append(label, COLORS.get(row["kind"], "default"))
         for item in self.app.rows("SELECT * FROM findings WHERE task_id=? ORDER BY id DESC", (self.tid,)):
-            summary.append(f"\nFinding #{item['id']} · {memory.neutral(item['message'])}", "cyan")
+            summary.append(f"\n\nReport · {item['message']}", "cyan")
             if item.get("memo"):
                 summary.append("\n" + item["memo"])
         self.query_one("#summary", Static).update(summary)
         self.query_one("#summary").tooltip = str(path)
         area = self.query_one("#log", VerticalScroll)
         output = cloud.logs.get(self.tid, "Loading output…") if cloud else evidence(self.tid)
-        output = memory.neutral_lines(output) or "No neutral excerpt available. See raw log."
         if output == "Waiting for output…" and state not in ("running", "queued", "stopping"):
             output = "No additional output."
         if self.output != output:
@@ -1253,7 +1244,6 @@ class HQ(App):
         self.archived = False
         self.history = False
         self.previews = {}
-        self.ages = {}
         self.archived_tasks = {}
         self.board = self.screen
         self.action_refresh_data()
@@ -1317,16 +1307,6 @@ class HQ(App):
         if page in SPLIT_PAGES and key in ("J", "K"):
             pane = self.query_one("#reader-" + page, VerticalScroll)
             pane.scroll_relative(y=(1 if key == "J" else -1) * max(1, pane.size.height // 2), animate=False)
-            return
-        if page == "decisions" and key == "w":
-            finding = self.findings.get(self.selected_key(page))
-            if finding and not finding.get("memo"):
-                try:
-                    await self.write("memo", finding=finding["id"])
-                    self.start_chat_worker()
-                    self.action_refresh_data()
-                except (OSError, ValueError, sqlite3.Error) as exc:
-                    self.status_message(str(exc))
             return
         if page == "briefing" and conversation.display:
             y = motion(
@@ -1619,11 +1599,9 @@ class HQ(App):
         key = self.selected_key(page)
         pairs = []
         if page == "decisions" and key:
-            finding = self.findings.get(key)
             decidable = key in self.by_decision or key.isdigit() and int(key) in self.open_questions
             pairs = [("enter", "open"), ("e", "learn")]
             pairs += [("d", "decide")] if decidable else []
-            pairs += [("w", "write memo")] if finding and not finding.get("memo") else []
             pairs += [("x", "archive")]
         elif page == "tasks" and self.history:
             pairs = [("enter", "inspect or override"), ("e", "learn"), ("v", "work")]
@@ -1637,7 +1615,7 @@ class HQ(App):
             pairs = [("r", "restore")] + ([] if key.startswith("t") else [("e", "learn")])
         # Narrow terminals drop the secondary keys first; ? keys still lists everything.
         while pairs and sum(len(n) + len(lbl) + 6 for n, lbl in pairs) > self.size.width - 8:
-            secondary = [p for p in pairs if p[0] in ("n", "v", "p", "e", "w")]
+            secondary = [p for p in pairs if p[0] in ("n", "v", "p", "e")]
             pairs.remove(secondary[-1] if secondary else pairs[-1])
         line = Text()
         for i, (name, label) in enumerate(pairs):
@@ -1693,10 +1671,9 @@ class HQ(App):
             if split:
                 width = self.size.width - 10 if narrow else int((self.size.width - 6) * .4) - 4
                 headers = []
-        ages = {str(r[0]): self.ages.get(str(r[0]), "") for r in rows} if split else {}
-        if self.cache.get(page) == (width, rows, headers, empty, ages):
+        if self.cache.get(page) == (width, rows, headers, empty, split):
             return
-        self.cache[page] = width, rows, headers, empty, ages
+        self.cache[page] = width, rows, headers, empty, split
         selected = (
             table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
             if table.row_count
@@ -1707,7 +1684,7 @@ class HQ(App):
             table.labels = {}
             table.marked = None
             table.add_column("", key="item", width=max(12, width))
-            for i, (key, line, height) in enumerate(reader.lines(rows, max(12, width), ages)):
+            for i, (key, line, height) in enumerate(reader.lines(rows, max(12, width))):
                 table.labels[key] = line
                 table.add_row(line, key=key, height=height)
                 if key == selected:
@@ -1754,21 +1731,21 @@ class HQ(App):
         archived_tasks = self.rows("""SELECT t.*,a.name,a.model,NULL AS waiting FROM tasks t
                                       JOIN agents a ON a.id=t.agent_id WHERE t.deleted=1 ORDER BY t.id DESC""")
         self.archived_tasks = {t["id"]: t for t in archived_tasks}
-        archive = [(f"t{t['id']}", "work", memory.neutral(t["title"], f"Work #{t['id']}"), t["status"])
+        archive = [(f"t{t['id']}", "work", t["title"], t["status"])
                    for t in archived_tasks]
         for group in ("work", "decision", "finding"):
             archive += [(key, group, title, detail) for key, _, title, detail in dismissed
                         if group == ("finding" if isinstance(key, str) else "decision" if key < 0 else "work")]
-        active = reader.inbox_rows(active, self.findings)
+        active = reader.inbox_rows(active)
         pending = sum(not d["answer"] for d in decisions)
         counts = Counter(t["status"] for t in tasks)
-        self.ages = {str(t["id"]): reader.ago(t["updated"]) for t in tasks}
-        self.ages.update({f"t{t['id']}": reader.ago(t["updated"]) for t in archived_tasks})
-        self.ages.update({k: reader.ago(f["created"]) for k, f in self.findings.items()})
-        self.ages.update({str(-d["id"]): self.ages.get(str(d["task_id"]), "") for d in decisions})
         heartbeat = self.rows("SELECT value FROM meta WHERE key='heartbeat'")
-        online = heartbeat and time.time() - float(heartbeat[0]["value"]) < 8
-        worker = "[green]●[/] online" if online else "[bright_yellow]○[/] offline  ·  hq start"
+        # The worker beats every second. A few missed beats is a slow link, not an outage.
+        silence = time.time() - float(heartbeat[0]["value"]) if heartbeat else None
+        online = silence is not None and silence < 30
+        worker = ("[green]●[/] online" if online and silence < 8 else
+                  "[bright_yellow]◌[/] reconnecting…" if online else
+                  "[bright_yellow]○[/] offline  ·  hq start")
         if self.cloud:
             worker = ("[green]●[/] cloud" if online else "[bright_yellow]○[/] cloud · worker offline")
             if not self.cloud.connected:
@@ -1793,20 +1770,22 @@ class HQ(App):
             Text(self.feedback, ACCENT) if self.feedback else
             "" if room < 5 else folder if len(folder) <= room else "…" + folder[1 - room :]
         )
-        order = {"running": 0, "stopping": 1, "blocked": 2, "review": 3, "queued": 4, "done": 6}
+        # Needs you, then Working, then Done: each heading's rows stay together.
+        order = {"blocked": 0, "review": 1, "running": 2, "stopping": 3, "queued": 4, "done": 6}
         tasks = sorted(tasks, key=lambda t: (
             5 if t["status"] == "queued" and t["waiting"] else order.get(t["status"], 6),
             t["priority"], -t["id"] if t["status"] == "done" else t["id"]))
         rows = [
             (t["id"], "waiting" if t["waiting"] and t["status"] == "queued" else t["status"],
-             ("! " if t["priority"] == 1 else "") + memory.neutral(t["title"], f"Work #{t['id']}"),
+             ("! " if t["priority"] == 1 else "") + t["title"],
              "Needs #" + t["waiting"].replace(",", ", #") if t["waiting"] and t["status"] == "queued"
-             else memory.neutral_lines(t["activity"] if t["status"] in ("running", "stopping") else t["note"]),
+             else (t["activity"] if t["status"] in ("running", "stopping") else t["note"]),
              work_model(t))
             for t in tasks
         ]
-        columns = [("Type", .16), ("Decision / finding", .49), ("Evidence / next step", .35)]
-        self.fill("briefing", columns, active, "")
+        columns = [("", .16), ("Item", .49), ("From", .35)]
+        self.fill("briefing", columns,
+                  [(key, reader.group(state), title, detail) for key, state, title, detail in active], "")
         self.fill("decisions", columns, active, "Nothing needs you.")
         self.heading("decisions", "Inbox", len(active))
         if self.history:
@@ -1863,7 +1842,7 @@ class HQ(App):
         )
         events = self.rows("SELECT * FROM events ORDER BY id DESC LIMIT 4")
         self.query_one("#feed", Static).update(
-            "\n".join(f"{e['created'][5:16]}   {memory.neutral(e['message'], 'Update · inspect work')}" for e in events)
+            "\n".join(e["message"] for e in events)
         )
         self.refresh_chat()
 
@@ -1958,7 +1937,7 @@ class HQ(App):
                 "SELECT * FROM revisions WHERE entry=? ORDER BY id DESC", (row["id"],)
             )
             history = "\n\n".join(
-                f"{r['created']} UTC · {r['source']}\n{r['snapshot']}" for r in revisions
+                f"{r['source']}\n{r['snapshot']}" for r in revisions
             )
             fields.append(("history", "History", history, None))
         scope = f"Only task #{row['task_id']}" if row.get("task_id") else "Shared across HQ"
@@ -1977,9 +1956,9 @@ class HQ(App):
             fields = [
                 (
                     "answer",
-                    memory.decision_question(row)
+                    row["question"]
                     + "\n\n"
-                    + (row["options"] if row["origin_kind"] == "Made" else learning.decision_facts(row))
+                    + (row["options"] if row["origin_kind"] == "Made" else row["facts"])
                     + (
                         "\n\nChange the answer to override it. This does not undo completed work."
                         if row["answer"]

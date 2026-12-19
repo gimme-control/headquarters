@@ -22,7 +22,7 @@ emit({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": [
 emit({"type": "assistant", "message": {"content": [{"type": "text", "text":
     "PROMPT_OK" if "Acceptance criteria" in prompt else "NO_PROMPT"}]}})
 emit({"type": "assistant", "message": {"content": [{"type": "text", "text":
-    'HQ_RESULT {"status":"done","summary":"tests pass"}'}]}})
+    'HQ_REPORT done\\nSubject: tests pass\\nHQ_END'}]}})
 emit({"type": "result", "subtype": "success", "is_error": False, "result": "done",
       "permission_denials": DENIALS})
 """
@@ -34,7 +34,7 @@ if sys.argv[1] == "models":
     raise SystemExit
 print("\\x1b[93m\\x1b[1m! \\x1b[0mpermission requested: bash (rm -rf build); auto-rejecting",
       file=sys.stderr, flush=True)
-print(json.dumps({"type": "text", "part": {"text": 'HQ_RESULT {"status":"done","summary":"ok"}'}}))
+print(json.dumps({"type": "text", "part": {"text": 'HQ_REPORT done\\nSubject: ok\\nHQ_END'}}))
 """
 
 
@@ -101,16 +101,17 @@ class Backends(unittest.IsolatedAsyncioTestCase):
         await worker.run_task(self.task("claude-code/opus"), False, 10)
         row = store.rows("SELECT status,note FROM tasks")[0]
         self.assertEqual(row["status"], "review")
-        self.assertIn("Permission denied: Bash (git push origin)", row["note"])
-        finding = store.rows("SELECT message FROM findings")[0]["message"]
-        self.assertIn("Bash (git push origin)", finding)
+        self.assertEqual(row["note"], "tests pass")
+        memos = [r["message"] for r in store.rows("SELECT message FROM findings ORDER BY id")]
+        self.assertEqual(memos, ["tests pass", "Needs permission: Bash (git push origin)"])
 
     async def test_opencode_stderr_denial_is_surfaced(self):
         task = self.task("")
         await worker.run_task(task, False, 10)
         row = store.rows("SELECT status,note FROM tasks")[0]
         self.assertEqual(row["status"], "review")
-        self.assertIn("bash (rm -rf build)", row["note"])
+        memo = store.rows("SELECT message FROM findings WHERE status='needs-you'")[0]
+        self.assertIn("bash (rm -rf build)", memo["message"])
         self.assertNotIn("\x1b", worker.evidence(task["id"]))
 
     async def test_claude_error_blocks(self):
@@ -124,6 +125,9 @@ raise SystemExit(1)
         await worker.run_task(self.task("claude-code/opus"), False, 10)
         row = store.rows("SELECT status,note FROM tasks")[0]
         self.assertEqual((row["status"], row["note"]), ("blocked", "Not logged in"))
+        memo = store.rows("SELECT * FROM findings")[0]
+        self.assertEqual(memo["message"], "Session ended without a report")
+        self.assertIn("Not logged in", memo["memo"])
 
     def test_routing_lists_claude_but_routes_automatically_to_opencode(self):
         models = routing.available_models(self.root)

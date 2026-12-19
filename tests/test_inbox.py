@@ -101,12 +101,9 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         store.transition(
             1,
             "review",
-            report=[
-                'HQ_UPDATE {"message":"Timing changed"}',
-                'HQ_DECISION {"kind":"Made","question":"Format?","reason":"Portable","answer":"CSV"}',
-                'HQ_RESULT {"status":"done","summary":"Measured"}',
-            ],
+            report=["HQ_REPORT done\nSubject: Measured\nTiming changed."],
         )
+        store.request_decision("Format?", "Portable", 1, kind="Made", answer="CSV")
         self.assertEqual(self.active(), ["u1"])
         inbox.update("u1", False)
         inbox.update("-1", True)

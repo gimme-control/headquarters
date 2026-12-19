@@ -1,7 +1,6 @@
 """Shared context, its revision log and the decision ledger."""
 
 import json
-import re
 
 from . import store
 
@@ -11,45 +10,12 @@ KINDS = ("Required", "Proposed", "Made")
 
 POLICY = """Handle routine, reversible work within the user's scope on your own. Current Context
 overrides older session memories; archived or absent rules are not standing instructions.
-Involvement applies only to its stated subject: Handle it = proceed and record meaningful
-choices; Keep me informed = proceed and surface relevant findings; Involve me = ask before
-meaningful choices. Otherwise escalate only consequential, hard-to-reverse or genuinely
-ambiguous choices. Before making consequential architectural changes or unresolved product or taste tradeoffs,
-pause and ask. Explain the evidence, stakes and remaining uncertainty. A one-off decision is not blanket authorization.
-Record each meaningful product choice you make, with rationale, as one line:
-HQ_DECISION {"kind":"Made","question":"Which option?","reason":"Tradeoffs and rationale","answer":"Choice made"}
-When a step needs human judgment, use kind Required (stop that work) or Proposed
-(nonblocking) with facts and no answer; the user decides, so state facts without a pick:
-HQ_DECISION {"kind":"Required","question":"Which storage layout?","facts":"A: 20ms, 2GB. B: 32ms, 1GB. Test: local run.","reason":"Latency versus memory"}
-Never invent measurements or decisions. No duplicate or trivial decisions."""
-
-
-# Backstop for explicit endorsements, including those in pre-upgrade output.
-# Keeping original rationales out of open questions is independent of this filter.
-ADVICE = re.compile(
-    r"\b(?:recommend(?:s|ed|ing)?|recommendations?(?! (?:system|engine|model|algorithm)s?\b)|"
-    r"(?:you|we) should|(?:i|we)(?:'d|’d| would)? (?:pick|choose|go with|prefer|select|"
-    r"suggest|favor|favour|lean (?:to|toward|towards))|(?:i|we)(?:'d|’d| would) use|"
-    r"(?:best|better|preferred|suggested|obvious|clear) (?:option|choice|approach|pick|bet|winner)|"
-    r"(?:my|our) (?:pick|vote|choice|advice)|(?:the )?winner is|is (?:the )?best(?!\?))\b"
-    r"|(?:^|[.!:]\s+)(?:go with|pick|choose|opt for)\s+(?:option\s+)?\S+",
-    re.IGNORECASE,
-)
-
-
-def neutral(value, fallback=""):
-    plain = " ".join(value.replace("*", "").replace("_", "").split())
-    return fallback if ADVICE.search(plain) else value
-
-
-def neutral_lines(value):
-    return "\n".join(line for line in value.splitlines() if not line or neutral(line))
-
-
-def decision_question(row):
-    if row["source"] == "You":
-        return row["question"]
-    return neutral(row["question"], "Decision needed · inspect the linked work")
+Involvement applies only to its stated subject: Handle it = proceed; Keep me informed = proceed
+and mention it in your report; Involve me = ask before meaningful choices. Otherwise ask only
+about consequential, hard-to-reverse or genuinely ambiguous choices, such as architectural
+changes or unresolved product or taste tradeoffs. When you ask, explain the evidence, the
+options and what each costs, and say which you would pick and why. A one-off decision is not
+blanket authorization. Never invent measurements or decisions."""
 
 
 def text(data, key):
@@ -178,12 +144,8 @@ def record_decision(db, data, source, task_id=None, *, worker_report=False):
     question = text(data, "question")
     facts = text(data, "facts") if data.get("facts") else ""
     reason = text(data, "reason") if kind == "Made" or data.get("reason") or not facts else facts
-    if kind != "Made":
-        if source == "You":
-            facts = reason
-        else:
-            question = neutral(question, "Decision needed · inspect the linked work")
-            facts = neutral(facts)
+    if kind != "Made" and source == "You":
+        facts = reason
     answer = text(data, "answer") if kind == "Made" else ""
     if kind not in KINDS:
         raise ValueError("Invalid decision kind.")
@@ -262,49 +224,55 @@ def answer_decision(row, answer, share=False, resume=False):
             )
 
 
-def record_report(db, tid, lines, *, failure=None):
-    status, note = "review", "No verified completion reported. Check the evidence."
-    required = finished = False
-    error = None
+def save_memo(db, tid, status, subject, body):
+    db.execute("INSERT INTO findings(message,task_id,memo,status) VALUES(?,?,?,?)",
+               (subject, tid, body, status))
+    db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (subject, tid))
+
+
+def record_report(db, tid, entries, *, failure=None, permissions_only=False, stopped=False):
+    """Store the run's memo exactly as written and derive the task state from its status.
+
+    The last report wins. A run without one gets a plain note from HQ instead."""
+    from . import memos
+
+    report = None
     denied = []
-    for line in dict.fromkeys(lines):
-        try:
-            prefix, payload = line.split(" ", 1)
-            data = json.loads(payload)
-            if prefix == "HQ_DECISION":
-                record_decision(db, data, f"Task #{tid}", tid, worker_report=True)
-                required |= data["kind"].strip() == "Required"
-            elif prefix == "HQ_UPDATE":
-                message = neutral(text(data, "message"), f"New findings · Work #{tid}")
-                memo = data.get("memo")
-                memo = memo.strip() if isinstance(memo, str) else ""
-                db.execute("INSERT INTO findings(message,task_id,memo,routine) VALUES(?,?,?,?)",
-                           (message, tid, memo, data.get("routine") is True))
-                db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
-                db.execute("INSERT INTO events(message) VALUES(?)", (message,))
-            elif prefix == "HQ_DENIED":
-                denied = [str(a) for a in data["actions"]]
-                message = (f"Permission denied in work #{tid}: " + "; ".join(denied)[:400]
-                           + ". Allow it in the agent's permission settings, then retry.")
-                db.execute("INSERT INTO findings(message,task_id) VALUES(?,?)", (message, tid))
-                db.execute("INSERT INTO notices(message,task_id) VALUES(?,?)", (message, tid))
-            elif prefix == "HQ_RESULT":
-                if finished:
-                    raise ValueError("Conflicting worker results. Inspect the log.")
-                finished = True
-                status, note = text(data, "status"), text(data, "summary")
-                if status not in ("done", "blocked"):
-                    raise ValueError("Unknown result status.")
-        except (ValueError, TypeError) as exc:
-            # A broken result must not roll back valid choices or release a gate.
-            error = f"Invalid worker report: {exc}"
-    if required:
-        return "blocked", "Awaiting decision"
-    if failure is not None:
-        return "blocked", failure
-    if error:
-        return "blocked", error
-    if denied and status == "done":
+    for entry in entries:
+        if entry.startswith(memos.START):
+            report = memos.parse(entry)
+        elif entry.startswith("HQ_DENIED "):
+            try:
+                denied = [str(a) for a in json.loads(entry.removeprefix("HQ_DENIED "))["actions"]]
+            except (ValueError, TypeError, KeyError):
+                pass
+    if permissions_only or (stopped and not report):
+        # A plain chat reply (caller keeps the task as is) or a run you stopped yourself:
+        # nothing to tell you beyond any refused actions.
+        report, failure = None, None
+        state, note = "blocked", "Stopped by operator."
+    elif report:
+        status, subject, body = report
+        save_memo(db, tid, status, subject, body)
+        state = "done" if status == "done" else "blocked"
+        note = f"{subject}\n\n{body}".strip()
+    else:
+        body = ("This session ended without writing a report. Open the task (Enter) and "
+                "press l to see what happened.")
+        if failure:
+            body += f"\n\nWhat went wrong: {failure}"
+        # A clean exit can still be accepted after a look; a crash cannot.
+        save_memo(db, tid, "blocked" if failure else "needs-you",
+                  "Session ended without a report", body)
+        state = "blocked" if failure else "review"
+        note = failure or "Session ended without a report"
+    if failure is not None and report:
+        state, note = "blocked", f"{note}\n\nThe session then failed: {failure}"
+    for action in dict.fromkeys(denied):
+        save_memo(db, tid, "needs-you", f"Needs permission: {action}",
+                  f"The session tried to use {action} and was denied. Allow it in the "
+                  "agent's permission settings, then retry the task.")
+    if denied and state == "done":
         # A run that worked around a refused action needs a human look before it counts.
-        return "review", f"{note} · Permission denied: {'; '.join(denied)[:300]}"
-    return status, note
+        state = "review"
+    return state, note

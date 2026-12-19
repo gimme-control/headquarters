@@ -101,20 +101,22 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("new-region", worker.task_prompt(task))
         self.assertNotIn("old-region", chat.context(dict(task, question="Continue")))
 
-    async def test_required_before_process_exit_and_keyboard_resume(self):
+    async def test_needs_you_stops_before_process_exit_and_shows_verbatim(self):
         self.task()
-        report = 'HQ_DECISION {"kind":"Required","question":"Region?", "reason":"EU for latency"}'
+        report = ("HQ_REPORT needs-you\nSubject: Region?\n"
+                  "EU for latency, US for cost. I recommend EU.\nHQ_END")
         self.fake([{"type": "text", "part": {"text": report}}], wait=True)
         await worker.run_task(store.claim(), False, 1)
-        self.assertEqual(store.rows("SELECT note FROM tasks")[0]["note"], "Awaiting decision")
+        task = store.rows("SELECT status,note FROM tasks")[0]
+        self.assertEqual(task["status"], "blocked")
+        self.assertTrue(task["note"].startswith("Region?"))
         app = HQ()
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("3", "enter", "d")
+        async with app.run_test(size=(100, 24)) as pilot:
+            await pilot.press("2")
+            await pilot.pause()
+            self.assertIn("Needs you", visible(app))
             self.assertIn("Region?", visible(app))
-            self.assertNotIn("EU for latency", visible(app))
-            await pilot.press("E", "U", "ctrl+s")
-        self.assertIn("EU", worker.task_prompt(store.claim()))
-        self.assertNotIn("EU", memory.prompt())
+            self.assertIn("I recommend EU.", visible(app))
 
     async def test_link_chat_gate_to_assignment_only(self):
         async def reply(*args, on_text, **kwargs):
@@ -145,24 +147,17 @@ class Transparency(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Keep me informed", prompt.split("Current Context:")[1])
         self.assertNotIn("Involve me", prompt.split("Current Context:")[1])
 
-    async def test_valid_gate_survives_bad_result_and_multiple_answers(self):
+    async def test_last_report_wins_and_unknown_status_blocks(self):
         self.task()
         self.fake([{"type": "text", "part": {"text": "\n".join([
-            'HQ_DECISION {"kind":"Made","question":"Color?","reason":"Contrast","answer":"Black"}',
-            'HQ_DECISION {"kind":"Required","question":"Price?","reason":"Margins"}',
-            'HQ_DECISION {"kind":"Required","question":"Date?","reason":"Launch window"}',
-            'HQ_RESULT invalid',
+            "HQ_REPORT done", "Subject: First try", "HQ_END",
+            "HQ_REPORT finished", "Subject: Second try", "HQ_END",
         ])}}])
         await worker.run_task(store.claim(), False, 3)
-        rows = store.rows("SELECT * FROM decisions ORDER BY id")
-        self.assertEqual([r["kind"] for r in rows], ["Made", "Required", "Required"])
-        memory.answer_decision(rows[1], "$5", resume=True)
-        self.assertIsNone(store.claim())
-        memory.answer_decision(rows[2], "Tuesday", resume=True)
-        prompt = worker.task_prompt(store.claim())
-        self.assertIn("$5", prompt)
-        self.assertIn("Tuesday", prompt)
-        self.assertIn("Contrast", prompt)
+        task = store.rows("SELECT status,note FROM tasks")[0]
+        self.assertEqual((task["status"], task["note"]), ("blocked", "Second try"))
+        self.assertEqual([r["message"] for r in store.rows("SELECT message FROM findings")],
+                         ["Second try"])
 
     async def test_next_attempt_receives_only_current_subjects(self):
         tid = self.task()
@@ -212,35 +207,33 @@ print(json.dumps({'type':'text','part':{'text':json.dumps({e['body']:e.get('invo
             self.assertIn("Not launched", visible(app))
             self.assertIn("test/missing", visible(app))
 
-    async def test_process_error_keeps_made_decision_but_cannot_complete_work(self):
+    async def test_process_error_keeps_the_report_but_cannot_complete_work(self):
         self.task()
-        self.fake([{"type": "text", "part": {"text": (
-            'HQ_DECISION {"kind":"Made","question":"DB?","reason":"Local","answer":"SQLite"}\n'
-            'HQ_RESULT {"status":"done","summary":"finished"}'
-        )}}, {"type": "error", "error": {"message": "provider disconnected"}}])
+        self.fake([{"type": "text", "part": {"text": "HQ_REPORT done\nSubject: finished\nHQ_END"}},
+                   {"type": "error", "error": {"message": "provider disconnected"}}])
         await worker.run_task(store.claim(), False, 3)
-        self.assertEqual(store.rows("SELECT status,note FROM tasks"),
-                         [{"status": "blocked", "note": "provider disconnected"}])
-        self.assertEqual(store.rows("SELECT kind,answer,options FROM decisions"),
-                         [{"kind": "Made", "answer": "SQLite", "options": "Local"}])
+        task = store.rows("SELECT status,note FROM tasks")[0]
+        self.assertEqual(task["status"], "blocked")
+        self.assertIn("provider disconnected", task["note"])
+        self.assertEqual(store.rows("SELECT message,status FROM findings"),
+                         [{"message": "finished", "status": "done"}])
 
     async def test_older_terminal_replay_does_not_replace_completed_result(self):
         def stream(timestamp, status, summary):
-            result = json.dumps(dict(status=status, summary=summary))
             return [
                 dict(type="step_start", timestamp=timestamp, sessionID="ses_a", part={}),
                 dict(type="text", timestamp=timestamp+1, sessionID="ses_a",
-                     part={"text": "HQ_RESULT " + result}),
+                     part={"text": f"HQ_REPORT {status}\nSubject: {summary}\nHQ_END"}),
                 dict(type="step_finish", timestamp=timestamp+2, sessionID="ses_a",
                      part={"reason": "stop"}),
             ]
 
-        for when, status, expected in [(10, "done", "done"), (10, "blocked", "blocked"),
-                                       (30, "done", "blocked")]:
+        # An older replayed success is ignored; a failure never is; a newer report wins.
+        for when, status, expected in [(10, "done", ("done", "Latest proof")),
+                                       (10, "blocked", ("blocked", "Other proof")),
+                                       (30, "done", ("done", "Other proof"))]:
             tid = self.task()
             self.fake(stream(20, "done", "Latest proof") + stream(when, status, "Other proof"))
             await worker.run_task(store.claim(), False, 3)
             row = store.rows("SELECT status,note FROM tasks WHERE id=?", (tid,))[0]
-            self.assertEqual(row["status"], expected)
-            if expected == "done":
-                self.assertEqual(row["note"], "Latest proof")
+            self.assertEqual((row["status"], row["note"]), expected)

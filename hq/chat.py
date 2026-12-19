@@ -116,6 +116,12 @@ without changes. Optional depends_on: earlier keys in this reply or task IDs in 
 Optional objective_id: an active objective's objective_id. Include enough context to work
 independently. Add "model":"provider/model" (optional #variant) only when the user asks for a
 model, using their exact ID; if unclear, ask for it. Never guess a model or change defaults.
+Record each meaningful product choice you make, with rationale, as one line:
+HQ_DECISION {"kind":"Made","question":"Which option?","reason":"Tradeoffs and rationale","answer":"Choice made"}
+When a step needs the user's judgment use kind Required (holds the linked work) or Proposed
+(nonblocking), with the facts and your own recommendation:
+HQ_DECISION {"kind":"Required","question":"Which storage layout?","facts":"A: 20ms, 2GB. B: 32ms, 1GB. I'd pick A: latency matters more here."}
+No duplicate or trivial decisions.
 Never start a step that depends on an unresolved Required decision: emit its assignment first,
 then the Required HQ_DECISION with "task" set to that key. Omit task for standalone questions.
 To retry a review, blocked or done task of this project with new guidance (it resumes the same
@@ -143,7 +149,7 @@ def state(turn):
         if d["answer"]:
             item.update(question=d["question"], answer=d["answer"], reason=d["options"])
         else:
-            item.update(question=memory.decision_question(d), facts=learning.decision_facts(d))
+            item.update(question=d["question"], facts=d["facts"])
         compact.append(item)
     view = inbox.snapshot(store.rows, turn["directory"])
     extra = {t["id"]: t for t in store.rows(
@@ -155,14 +161,14 @@ def state(turn):
         if not row:
             continue
         if row["status"] == "running" and row["activity"]:
-            task["activity"] = memory.neutral_lines(row["activity"])[:200]
+            task["activity"] = row["activity"][:200]
         if row["route_reason"]:
             task["route"] = row["route_reason"]
         if finished < 5 and row["status"] in ("review", "done"):
             finished += 1
             output = evidence(task["id"])
             if output != "Waiting for output…":
-                task["result"] = memory.neutral_lines(output)[-1500:]
+                task["result"] = output[-1500:]
     updates = store.rows("""SELECT id,substr(answer,1,850) AS outcome FROM turns WHERE
         directory=? AND mode='coordinate' AND status='sent' AND id>coalesce(
         (SELECT max(id) FROM turns WHERE directory=? AND topic='' AND status='cleared'),0)
@@ -261,17 +267,6 @@ def retry_task(db, turn, data):
 
 
 def delegate(db, turn, line, keys=None, rejected=()):
-    if turn.get("origin") and line.startswith("HQ_MEMO "):
-        data = json.loads(line.removeprefix("HQ_MEMO "))
-        fid = data.get("id")
-        if type(fid) is not int or fid not in turn.get("memo_ids", ()):
-            raise ValueError("Finding outside this review")
-        saved = db.execute("""UPDATE findings SET memo=? WHERE id=? AND memo='' AND memo_state=''
-            AND task_id IN (SELECT id FROM tasks WHERE deleted=0 AND origin=?)""",
-            (memory.text(data, "memo"), fid, turn["origin"]))
-        if not saved.rowcount:
-            raise ValueError("Finding already handled")
-        return f"↳ Memo saved · finding #{fid}"
     if turn.get("origin"):
         coordinator.validate(db, turn, line)
     if line.startswith("HQ_CONTEXT "):
@@ -395,9 +390,6 @@ def delegate(db, turn, line, keys=None, rejected=()):
 
 
 async def run_turn(turn, timeout, auto=False):
-    if turn.get("mode") == "memo":
-        from . import memos
-        return await memos.write(turn, timeout)
     if turn.get("topic"):
         return await learning.run(turn, timeout, auto)
     parts = []
@@ -405,7 +397,7 @@ async def run_turn(turn, timeout, auto=False):
 
     def receive(text):
         for line in text.splitlines():
-            if line.strip().startswith(("HQ_TASK ", "HQ_RETRY ", "HQ_CONTEXT ", "HQ_DECISION ", "HQ_MEMO ")):
+            if line.strip().startswith(("HQ_TASK ", "HQ_RETRY ", "HQ_CONTEXT ", "HQ_DECISION ")):
                 assignments.append(line.strip())
             else:
                 parts.append(line)

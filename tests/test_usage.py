@@ -15,7 +15,7 @@ def emit(event):
 emit({"type": "step_start", "part": {}, "model": {"providerID": "zen", "modelID": "big"}})
 emit({"type": "step_finish", "part": {"reason": "tool-calls", "cost": 0.01,
       "tokens": {"input": 1000, "output": 50, "reasoning": 10, "cache": {"read": 4000, "write": 0}}}})
-emit({"type": "text", "part": {"text": 'HQ_RESULT {"status":"done","summary":"ok"}'}})
+emit({"type": "text", "part": {"text": 'HQ_REPORT done\\nSubject: ok\\nHQ_END'}})
 emit({"type": "step_finish", "part": {"reason": "stop", "cost": 0.02,
       "tokens": {"input": 200, "output": 100, "reasoning": 0, "cache": {"read": 5000, "write": 300}}}})
 """

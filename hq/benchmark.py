@@ -25,8 +25,7 @@ async def simulate(agent, title, prompt, timeout, **options):
     await asyncio.sleep(.08)
     if "report" in options:
         finding = FILES[agent["title"]]
-        options["report"].append("HQ_RESULT " + json.dumps(
-            {"status": "done", "summary": finding, "evidence": [agent["title"]]}))
+        options["report"].append(f"HQ_REPORT done\nSubject: {finding}\nEvidence: {agent['title']}")
     elif agent.get("origin"):
         if not all(fact in prompt for fact in FILES.values()):
             raise AssertionError("Dropped a finding")

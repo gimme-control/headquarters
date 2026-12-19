@@ -1,22 +1,20 @@
 """Presentation only. Grouping never hides an item or changes task state."""
-import re
 from collections import Counter
-from datetime import datetime, timezone
 
 from rich.text import Text
 
-from . import memory, usage
+from . import usage
 
 # One palette for every list, reading pane and the status bar: (glyph, label, colour).
 # ANSI names only, so the terminal theme decides the real colours. Yellow is the HQ accent.
 STATUS = {
+    "needs-you": ("●", "needs you", "red"),
     "Required": ("●", "needs you", "red"),
     "blocked": ("✗", "blocked", "red"),
     "review": ("◆", "ready for review", "yellow"),
-    "Proposed": ("○", "for discussion", "yellow"),
-    "pinned": ("▪", "added by you", "default"),
-    "Finding": ("◇", "findings", "cyan"),
-    "routine": ("·", "routine", "dim"),
+    "Proposed": ("○", "question", "yellow"),
+    "memo": ("◇", "done", "cyan"),
+    "Made": ("✓", "decided", "dim"),
     "running": ("●", "running", "green"),
     "stopping": ("●", "stopping", "yellow"),
     "waiting": ("◌", "waiting", "dim"),
@@ -24,8 +22,17 @@ STATUS = {
     "done": ("✓", "done", "dim"),
     "work": ("▪", "work", "dim"),
     "decision": ("○", "decisions", "dim"),
-    "finding": ("◇", "findings", "dim"),
+    "finding": ("◇", "reports", "dim"),
 }
+# Lists group rows under three plain headings (the Archive keeps its own by kind).
+GROUPS = {
+    "needs-you": "Needs you", "Required": "Needs you", "blocked": "Needs you",
+    "review": "Needs you", "Proposed": "Needs you",
+    "running": "Working", "stopping": "Working", "waiting": "Working", "queued": "Working",
+    "memo": "Done", "Made": "Done", "done": "Done",
+    "work": "Work", "decision": "Decisions", "finding": "Reports",
+}
+ORDER = ("Needs you", "Working", "Done")
 MARK = "▌"  # selected row: thin accent bar on the left
 
 
@@ -34,70 +41,36 @@ def glyph(state):
     return Text(mark, color)
 
 
-def ago(stamp, now=None):
-    """'now', '5m', '3h', '2d', or a short date for anything older than a month."""
-    if not stamp:
-        return ""
-    try:
-        when = datetime.strptime(str(stamp)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return ""
-    seconds = ((now or datetime.now(timezone.utc)) - when).total_seconds()
-    for limit, size, unit in ((60, 1, ""), (3600, 60, "m"), (86400, 3600, "h"), (86400 * 30, 86400, "d")):
-        if seconds < limit:
-            return "now" if not unit else f"{int(seconds // size)}{unit}"
-    return when.strftime("%b %-d")
+def group(state):
+    return GROUPS.get(state, "Done")
 
 
-# Only recognize unambiguous housekeeping in pre-memo records. Never drop caveats.
-HOUSEKEEPING = re.compile(
-    r"(?:pushed|committed|merged|deployed|restarted|installed|updated) [\w./@ -]{1,90}[.!]?$", re.I
-)
-CAVEAT = re.compile(r"\b(?:but|not|except|without|pending|failed|risk|warning|unknown|unverified|error)\b", re.I)
+def inbox_rows(items):
+    """Needs you first, then Working, then Done; order within a group is kept."""
+    return sorted(items, key=lambda row: ORDER.index(group(row[1])))
 
 
-def routine(finding):
-    message = finding["message"].strip()
-    return bool(finding.get("routine") or
-                (not finding.get("memo") and HOUSEKEEPING.fullmatch(message) and not CAVEAT.search(message)))
-
-
-def inbox_rows(items, findings):
-    groups = {}
-    for key, kind, title, detail in items:
-        if kind == "Finding":
-            kind = "routine" if routine(findings[key]) else kind
-        elif kind not in ("Required", "Proposed", "review", "blocked"):
-            kind = "pinned"
-        groups.setdefault(kind, []).append((key, kind, title, detail))
-    return [row for kind in ("Required", "blocked", "review", "Proposed", "pinned", "Finding", "routine")
-            for row in groups.get(kind, [])]
-
-
-def lines(rows, width=40, ages=None):
-    """List rows: a small dim label per group, then glyph, title and a dim age on the right."""
-    counts = Counter(row[1] for row in rows)
-    ages = ages or {}
+def lines(rows, width=40):
+    """List rows: a small dim heading per group, then glyph and title."""
+    counts = Counter(group(row[1]) for row in rows)
     previous = None
-    for key, group, title, *_ in rows:
+    for key, state, title, *_ in rows:
+        heading = group(state)
         line = Text(no_wrap=True, overflow="ellipsis")
-        if previous != group:
+        if previous != heading:
             if previous is not None:
                 line.append("\n")
-            line.append(" " + STATUS.get(group, ("", group, ""))[1], "dim")
-            line.append(f"  {counts[group]}\n", "dim")
-        age = ages.get(str(key), "")
-        title = " ".join(title.split())
-        room = max(4, width - 4 - (len(age) + 1 if age else 0))
+            line.append(" " + heading, "dim")
+            line.append(f"  {counts[heading]}\n", "dim")
+        title = " ".join(str(title).split())
+        room = max(4, width - 4)
         if len(title) > room:
             title = title[: room - 1] + "…"
         line.append(" ")
-        line.append(glyph(group))
+        line.append(glyph(state))
         line.append(" " + title)
-        if age:
-            line.append(" " * (room - len(title) + 1) + age, "dim")
         yield str(key), line, line.plain.count("\n") + 1
-        previous = group
+        previous = heading
 
 
 def mark(line):
@@ -121,24 +94,20 @@ def meta(body, *parts):
 
 
 def preview(key, task, decision, finding, questions, model):
-    """Reading pane: bold title, one dim meta line, the body, then sections with content."""
+    """Reading pane: bold title, one dim meta line, the body, then sections with content.
+    Memos and decisions carry no number; only work does."""
     body = Text()
     if finding:
         body.append(finding["message"].strip(), "bold")
-        meta(body, "routine finding" if routine(finding) else "finding", f"#{finding['id']}",
-             ago(finding["created"]))
+        state = finding.get("status") or "done"
+        meta(body, STATUS.get(state, ("", state, ""))[1],
+             f"from #{task['id']} {task['title']}" if task else "")
         if finding.get("memo"):
             body.append("\n\n" + finding["memo"].strip())
-        elif finding.get("memo_state") == "queued":
-            body.append("\n\nWriting memo…", "yellow")
-        elif finding.get("memo_state") == "failed":
-            body.append("\n\nMemo unavailable.", "yellow")
-        if task:
-            section(body, "Work", f"#{task['id']}  {task['title']}")
     elif decision:
-        state = "decided" if decision["answer"] else STATUS.get(decision["kind"], ("", "decision", ""))[1]
-        body.append(memory.decision_question(decision), "bold")
-        meta(body, state, f"#{decision['id']}", decision["source"] if decision["source"] != "You" else "")
+        state = "decided" if decision["answer"] else STATUS.get(decision["kind"], ("", "question", ""))[1]
+        body.append(decision["question"], "bold")
+        meta(body, state, decision["source"] if decision["source"] != "You" else "")
         section(body, "Answer", decision["answer"])
         section(body, "Facts", decision["facts"])
         if task:
@@ -150,11 +119,10 @@ def preview(key, task, decision, finding, questions, model):
         if task.get("deleted"):
             status = "archived · " + status
         body.append(task["title"], "bold")
-        meta(body, status, f"#{task['id']}", model, ago(task["updated"]),
-             usage.brief(task.get("tokens"), task.get("cost")))
+        meta(body, status, f"#{task['id']}", model, usage.brief(task.get("tokens"), task.get("cost")))
         question = questions.get(task["id"])
         if question:
-            body.append("\n\n" + memory.decision_question(question), "yellow")
+            body.append("\n\n" + question["question"], "yellow")
         if status == "waiting":
             body.append("\n\nWaiting on #" + task["waiting"].replace(",", ", #"))
         note = task["activity"] if status in ("running", "stopping") else task["note"]

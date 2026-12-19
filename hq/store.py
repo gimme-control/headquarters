@@ -5,6 +5,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 HQ_INSTRUCTIONS = (
+    "Act independently within agreed limits. Distinguish facts from assumptions."
+)
+# Earlier default that forbade recommending a choice. Replaced on startup unless edited.
+OLD_INSTRUCTIONS = (
     "Act independently within agreed limits. Explain tradeoffs without recommending "
     "a choice. Distinguish facts from assumptions."
 )
@@ -172,6 +176,11 @@ def initialize(db):
         db.execute("ALTER TABLE findings ADD COLUMN routine INTEGER NOT NULL DEFAULT 0")
     if "memo_state" not in finding_columns:
         db.execute("ALTER TABLE findings ADD COLUMN memo_state TEXT NOT NULL DEFAULT ''")
+    if "status" not in finding_columns:
+        # A finding row is a worker memo: done, blocked or needs-you ('' for older rows).
+        db.execute("ALTER TABLE findings ADD COLUMN status TEXT NOT NULL DEFAULT ''")
+    db.execute("UPDATE agents SET instructions=? WHERE instructions=?",
+               (HQ_INSTRUCTIONS, OLD_INSTRUCTIONS))
     if "recovered" not in turn_columns:
         db.execute("ALTER TABLE turns ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0")
     if "origin" not in turn_columns:
@@ -292,7 +301,8 @@ def apply_transition(db, task_id, status, note="", *, report=None, share=False):
         if current not in ("running", "stopping"):
             raise ValueError("Task is no longer running.")
         failure = note if status == "blocked" else None
-        status, note = record_report(db, task_id, report, failure=failure)
+        status, note = record_report(db, task_id, report, failure=failure,
+                                     stopped=current == "stopping")
     if status == "done" and report is not None:
         run = db.execute("SELECT worktree,read_only FROM tasks WHERE id=?", (task_id,)).fetchone()
         if run["worktree"] and not run["read_only"]:

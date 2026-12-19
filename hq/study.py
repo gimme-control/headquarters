@@ -4,7 +4,7 @@ from rich.console import Group
 from rich.markdown import Markdown
 from rich.text import Text
 
-from . import chat, learning, memory
+from . import chat, learning
 
 # Chat keys in an item thread. Digits stay reserved for switching views.
 KEYS = {"d": "choose", "w": "work", "K": "background"}
@@ -46,8 +46,8 @@ def card(decision, task, findings):
     """The item under discussion: question, evidence, linked work and findings."""
     content = []
     if decision:
-        content.append(Text(memory.decision_question(decision), "bold #ffffff"))
-        facts = learning.decision_facts(decision)
+        content.append(Text(decision["question"], "bold #ffffff"))
+        facts = decision["facts"]
         if facts:
             content.append(Text(f"Evidence · {decision['source']}\n", "#8dcaba") + Text(facts))
         if decision["answer"]:
@@ -58,15 +58,15 @@ def card(decision, task, findings):
             content.append(Text(f"{state} · Only Decide saves an answer.", "#bbbbbb"))
     if task:
         content.append(Text(
-            f"Work #{task['id']} · {task['status']} · {memory.neutral(task['title'], 'Linked task')}",
+            f"Work #{task['id']} · {task['status']} · {task['title']}",
             "bold #8dcaba",
         ))
-        content.append(Text(memory.neutral_lines(task["criteria"])))
+        content.append(Text(task["criteria"]))
         if task["note"] and task["note"] != "Awaiting decision":
-            content.append(Text(memory.neutral_lines(task["note"]), "#bbbbbb"))
+            content.append(Text(task["note"], "#bbbbbb"))
         for finding in findings[:3]:
             content.append(Text(
-                f"Finding #{finding['id']} · {memory.neutral(finding['message'])}", "#b9d5cd"
+                f"Report · {finding['message']}", "#b9d5cd"
             ))
             if "memo" in finding.keys() and finding["memo"]:
                 content.extend([Text(finding["memo"]), Text("")])

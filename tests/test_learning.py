@@ -32,17 +32,13 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
             (temp.name,),
         )
         worker.log_path(1).write_text("Run 42: 8 clients\nI recommend the secret option\n")
-        store.transition(
-            1,
-            "review",
-            report=[
-                (
-                    'HQ_DECISION {"kind":"Required","question":"Which layout?",'
-                    '"reason":"The secret option wins","facts":"Cache: 20 ms. Index: 32 ms."}'
-                ),
-                'HQ_UPDATE {"message":"Cold starts are unmeasured."}',
-            ],
-        )
+        store.transition(1, "review",
+                         report=["HQ_REPORT blocked\nSubject: Cold starts are unmeasured."])
+        # HQ chat raised a Required question on this work; it holds the task until decided.
+        with store.connect() as db:
+            memory.record_decision(db, {"kind": "Required", "question": "Which layout?",
+                                        "reason": "The secret option wins",
+                                        "facts": "Cache: 20 ms. Index: 32 ms."}, "Chat #1", 1)
 
     def fake(self, reply):
         self.exe.write_text(f"""#!/usr/bin/env python3
@@ -96,14 +92,14 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
 
     async def test_report_lines_update_the_task(self):
         self.unblock("done")
-        turn = await self.ask('Covered it.\nHQ_RESULT {"status":"done","summary":"error path tested"}',
+        turn = await self.ask("Covered it.\nHQ_REPORT done\nSubject: error path tested\nHQ_END",
                               "Also cover the error path")
-        self.assertEqual(turn["answer"], "Covered it.\n\n↳ #1 is now done")
+        self.assertEqual(turn["answer"], "Covered it.\nSubject: error path tested\n\n↳ #1 is now done")
         self.assertEqual((self.task()["status"], self.task()["note"]), ("done", "error path tested"))
         self.assertIsNone(store.claim())  # answered in place, not re-queued
 
     async def test_required_decision_keeps_the_task_paused(self):
-        turn = await self.ask('Done anyway.\nHQ_RESULT {"status":"done","summary":"x"}', "Why paused?")
+        turn = await self.ask("Done anyway.\nHQ_REPORT done\nSubject: x", "Why paused?")
         self.assertEqual(turn["status"], "sent")
         self.assertEqual((self.task()["status"], self.task()["note"]), ("blocked", "Awaiting decision"))
 
@@ -111,7 +107,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         self.unblock("running")
         learning.send("task:1", "Also add cold starts")
         self.assertIsNone(store.claim_turn())
-        store.transition(1, "review", report=['HQ_RESULT {"status":"done","summary":"p95 12 ms"}'])
+        store.transition(1, "review", report=["HQ_REPORT done\nSubject: p95 12 ms"])
         turn = store.claim_turn()
         self.assertEqual(turn["question"], "Also add cold starts")
         store.execute("UPDATE tasks SET status='queued' WHERE id=1")
@@ -220,7 +216,7 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             self.assertIn("same load", visible(app))
             await pilot.press("escape", "w")
             self.assertIn("Run 42", visible(app))
-            self.assertNotIn("secret option", visible(app))
+            self.assertIn("I recommend the secret option", visible(app))  # the log is not filtered
             await pilot.press("q", "d")
             self.assertEqual(app.screen.query_one("#answer").text, "")
             await pilot.press("escape")
@@ -315,8 +311,9 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
             await pilot.press("2", "G", "enter", "i", *"Why?", "enter")
             turn = store.claim_turn()
             self.assertEqual(turn["topic"], "task:1")
-            self.assertIn("Cold starts", turn["question"])
-            self.assertNotIn("Memory cost doubled", turn["question"])
+            # G focuses the last report (Done sorts after Needs you); the message cites it.
+            self.assertIn("Memory cost doubled", turn["question"])
+            self.assertNotIn("Cold starts", turn["question"])
             self.assertIsNone(store.claim())
 
     def test_upgrade_preserves_open_evidence_and_legacy_sessions(self):
@@ -333,8 +330,8 @@ print(json.dumps({{'type':'text','sessionID':'tutor-session','part':{{'text':{re
         store.seed()
         store.seed()
         old, user = store.rows("SELECT * FROM decisions ORDER BY id")
-        self.assertEqual(learning.decision_facts(old), "")
-        self.assertEqual(learning.decision_facts(user), "Two alternatives")
+        self.assertEqual(old["facts"], "")
+        self.assertEqual(user["facts"], "Two alternatives")
         self.assertEqual(self.relays(), [])
         self.assertIsNone(store.claim())
         chat.send(1, str(self.root), "Back")

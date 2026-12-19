@@ -132,7 +132,7 @@ sys.stdin.read()
 for event in EVENTS:
     print(json.dumps(dict(event, session_id="c0ffee")), flush=True)
 print(json.dumps({"type": "assistant", "session_id": "c0ffee", "message": {"content": [
-    {"type": "text", "text": 'HQ_RESULT {"status":"done","summary":"ok"}'}]}}), flush=True)
+    {"type": "text", "text": 'HQ_REPORT done\\nSubject: ok\\nHQ_END'}]}}), flush=True)
 print(json.dumps({"type": "result", "subtype": "success", "session_id": "c0ffee"}), flush=True)
 """
 

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hq import chat, memory, store
+from hq import chat, inbox, memory, store
 from hq.ui import HQ, Form
 from hq.worker import run_task
 
@@ -532,45 +532,38 @@ print(json.dumps({"sessionID":"ses_chat","type":"text","part":{"text":text}}))
         self.assertEqual(turn["status"], "sent")
         self.assertIn("Rejected context", turn["answer"])
 
-    async def test_worker_escalation_resume_and_autonomous_completion(self):
+    async def test_worker_asks_then_finishes_after_retry(self):
         tid = self.task()
         exe = Path(self.temp.name) / "fake"
         exe.write_text("""#!/usr/bin/env python3
 import sys, json
-def emit(prefix, **data):
-    print(json.dumps({"type":"text","part":{"text":prefix+" "+json.dumps(data)}}))
+def say(text):
+    print(json.dumps({"type":"text","part":{"text":text}}))
 if "EU only" not in sys.argv[-1]:
-    emit("HQ_DECISION",kind="Required",question="Region?",reason="EU or US")
-    emit("HQ_DECISION",kind="Proposed",question="Cache?",reason="Faster but costs more")
+    say("Looked into regions.\\nHQ_REPORT needs-you\\nSubject: Which region?\\n"
+        "EU is faster for most users; US is cheaper. I'd pick EU.\\nHQ_END")
 else:
-    emit("HQ_DECISION",kind="Made",question="Database?",answer="Postgres",reason="Already available")
-    emit("HQ_UPDATE",message="Latency improved")
-emit("HQ_RESULT",status="done",summary="p95 measured at 10ms")
+    say("HQ_REPORT done\\nSubject: p95 measured at 10ms\\nRan the benchmark in eu-west.\\nHQ_END")
 """)
         exe.chmod(0o755)
         with patch.dict(os.environ, {"HQ_OPENCODE": str(exe)}):
             await run_task(store.claim(), False, 5)
-            self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "blocked")
-            app = HQ()
-            async with app.run_test(size=(80, 24)) as pilot:
-                await pilot.press("enter", "d")
-                app.screen.query_one("#answer").load_text("EU only")
-                await pilot.press("ctrl+s")
-            self.assertIn("EU only", memory.prompt(tid))
-            self.assertNotIn("EU only", memory.prompt())
+            task = store.rows("SELECT status FROM tasks")[0]
+            self.assertEqual(task["status"], "blocked")
+            memo = store.rows("SELECT * FROM findings")[0]
+            self.assertEqual((memo["message"], memo["status"]), ("Which region?", "needs-you"))
+            self.assertIn("I'd pick EU", memo["memo"])
+            self.assertFalse(store.rows("SELECT * FROM decisions"))
+            active, *_ = inbox.items(store.rows)
+            self.assertEqual([i[0] for i in active], ["u1"])
+            # You handle it in the session yourself, then retry with guidance.
+            with store.connect() as db:
+                store.apply_transition(db, tid, "queued", "EU only")
             await run_task(store.claim(), False, 5)
-        self.assertEqual(store.rows("SELECT status FROM tasks")[0]["status"], "done")
-        self.assertEqual(
-            [d["kind"] for d in store.rows("SELECT * FROM decisions ORDER BY id")],
-            ["Made", "Proposed", "Made"],
-        )
-        self.assertTrue(store.rows("SELECT * FROM notices WHERE message='Latency improved'"))
-        row = store.rows("SELECT * FROM decisions WHERE question='Database?'")[0]
-        memory.answer_decision(row, "SQLite", share=True)
-        self.assertIn("SQLite", memory.prompt())
-        self.assertIn(
-            "Postgres", store.rows("SELECT source FROM revisions ORDER BY id DESC")[0]["source"]
-        )
+        task = store.rows("SELECT status,note FROM tasks")[0]
+        self.assertEqual(task["status"], "done")
+        self.assertTrue(task["note"].startswith("p95 measured at 10ms"))
+        self.assertTrue(store.rows("SELECT * FROM notices WHERE message='p95 measured at 10ms'"))
 
     async def test_hq_settings_and_task_guidance_scope(self):
         tid = self.task()

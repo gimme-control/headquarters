@@ -38,7 +38,7 @@ Use the VPS service below for reboot recovery and continuous operation.
 Nobody is there to answer permission prompts, so runs never wait for one. Without
 `--auto`, anything your permission settings would *ask* about is denied at once and
 the agent continues without it. HQ records every denial: the run shows
-`! Permission denied: …` live, adds a finding to Inbox, and holds a run that reports
+`! Permission denied: …` live, adds a "Needs permission" note to Inbox, and holds a run that reports
 `done` in `review`. To allow an action, add it to the agent's permission rules
 (OpenCode `permission` config, or Claude Code `permissions.allow` in settings), then retry.
 `--auto` approves whatever isn't explicitly denied (OpenCode `--auto`, Claude Code
@@ -99,8 +99,8 @@ request. Each request has its own review session. Workers cannot delegate.
   diff, commit the desired changes there and integrate the branch `hq/task-ID`
   into your checkout before accepting the task. HQ doesn't commit, merge or
   remove these checkouts. Non-isolated work still uses one writer per repo.
-- Reports include evidence, checks and limits when supplied. In Inbox open a
-  finding to read the memo or press **w** in Learn to inspect the original work.
+- Each run ends with one report the agent writes like a short email (see
+  *Reports* below). Inbox shows it exactly as written.
 - Each request allows five automatic reviews and three extra assignments.
   `HQ_FOLLOWUP_TOKENS` defaults to 150000 reported tokens for these extra
   calls. This is a soft limit checked between batches. Already queued work,
@@ -161,14 +161,14 @@ Type `/` in the prompt to see the commands; **Tab** completes one.
 
 HQ can read, but not change, your Inbox and Operations state. Each chat turn includes a
 compact snapshot labelled as reference data (not instructions): active Inbox items (id,
-kind such as Required/Proposed question, blocked, review, finding or pinned, linked task or
+kind such as Required/Proposed question, blocked, review, report or pinned, linked task or
 decision, title), a count plus the latest few archived items, and every non-archived task in
 the project with status, note, model and dependencies, with archived tasks listed separately.
 It is bounded (25 Inbox items, 40 tasks, 10 archived); omitted items are reported as counts.
 To change Inbox or Operations, use the UI; chat has no write path to them.
 
 **Up / Down** in an empty prompt recall your earlier messages in that thread. Each reply
-shows the model that answered and the local time.
+shows the model that answered.
 
 ## The views
 
@@ -176,8 +176,8 @@ Use the top bar or press **1–4** to switch views.
 
 1. **Chat:** press **b** for the active inbox and recent activity. Updates are
    silent. Press **u** to see recent notifications.
-2. **Inbox:** open questions, blocked work, reviews, findings and items you
-   added. Press **x** to archive an item without acting on it. A **Required**
+2. **Inbox:** agents' reports and anything else that needs you, under three
+   headings: **Needs you**, **Working** and **Done**. Press **x** to archive an item without acting on it. A **Required**
    question still pauses linked work after archiving. A **Proposed** question
    never pauses work.
    Press **m** to open the active inbox or run `hq inbox` from the shell.
@@ -194,7 +194,7 @@ Use the top bar or press **1–4** to switch views.
    Press **v** for decision history. Enter inspects or overrides a recorded choice;
    an override changes future guidance, not past actions. **a** edits HQ settings.
 4. **Archive:** everything you archived from Inbox or Operations, grouped as work,
-   decisions and findings. **r** restores the selected item to where it came from.
+   decisions and reports. **r** restores the selected item to where it came from.
    Nothing in the Archive is deleted.
 **Context** (no tab): company facts, objectives, instructions, preferences, your
    decisions and optional **Knowledge** entries for Learn are managed through HQ chat.
@@ -221,12 +221,26 @@ Select an item with **j/k**, arrows or a click. Its full text appears beside
 the list, or below it in terminals narrower than 94 columns. Use **J/K** or the
 mouse wheel to scroll the reading pane. The line under the list shows only the keys
 the selected item accepts; click one to use it. **Enter** still opens the original discussion or work
-Workers write a headline and a short narrative explaining the evidence, impact,
-tradeoffs and remaining uncertainty. If a memo is missing, HQ can supply it
-during the normal review. Select an older finding and press **w** to request
-one read-only model call using the original finding, task information and a log
-excerpt. Browsing does not trigger inference. Inside Learn, **w** still opens
-the linked work.
+### Reports
+
+Each run ends with one report from the agent, written like a short email:
+
+```
+HQ_REPORT done
+Subject: Login bug fixed: session cookie expired too early
+The cookie lifetime was 5 minutes in auth/config.py. I changed it to 7 days
+and ran the auth tests (14 passed).
+HQ_END
+```
+
+HQ stores and shows it exactly as written: the subject is the Inbox title and the
+rest is the reading pane. Nothing is filtered or rewritten. The status word is the
+only part HQ reads: `done` finishes the task, `blocked` and `needs-you` stop it
+under **Needs you**. Agents may recommend an option when they ask you something.
+To follow up, open the task's session yourself (Enter, then the **Session** button),
+then retry or accept the task in Operations. A run that ends without a report gets
+a plain note saying so, and a refused action gets a "Needs permission" note naming it.
+Inside Learn, **w** opens the linked work.
 
 ### Manage work and your inbox
 
@@ -274,7 +288,7 @@ Press **?** for the shortcut sheet. The status bar shows NORMAL, INSERT or the c
 | `Ctrl-D` / `Ctrl-U` | Half page down / up |
 | `/`, `n` / `N` | Find text in the list, next / previous match; Esc clears |
 | `Enter`, `q` | Open selected row, back from details or quit the UI |
-| `e` | Learn about selected work, a finding or a decision |
+| `e` | Learn about selected work, a report or a decision |
 | `v` in Operations | Toggle work / decision history |
 | `p`, `s`, `x` in Operations | Add to Inbox, stop, archive |
 | `d`, `x` in Inbox | Decide, archive |
