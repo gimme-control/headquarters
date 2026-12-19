@@ -184,19 +184,21 @@ def motion(key, previous, position, height, end):
 
 
 def work_model(task):
+    """Model and effort a task runs with, e.g. 'Opus 5.5 · low'."""
+    chosen = task["launch_model"] or task["chosen_model"] or ""
     if task["reported_model"]:
-        return task["reported_model"]
+        return backends.label(chosen, task["reported_model"])
     if task["launch_model"] is not None:
-        return task["launch_model"] or "OpenCode default · unreported"
+        return backends.label(chosen) if chosen else "OpenCode default · unreported"
     if task["attempt"] and task["status"] != "queued":
         return "Starting" if task["status"] == "running" else "Not launched"
     if task["chosen_model"]:
-        return task["chosen_model"]
+        return backends.label(task["chosen_model"])
     if task["attempt"] or task["route_reason"]:
         return "OpenCode default · unreported"
     if task["status"] != "queued":
         return "Unknown"
-    return "Auto at dispatch" if task["complexity"] else task["model"] or "OpenCode default"
+    return "Auto at dispatch" if task["complexity"] else backends.label(task["model"])
 
 
 class PaneWheel:
@@ -247,7 +249,7 @@ SHORTCUTS = [
     ("Chat", [
         ("i", "Write a message"), ("Enter / Ctrl-J", "Send / new line"),
         ("Up / Down", "Recall earlier messages"), ("Tab", "Complete a /command"),
-        ("Ctrl-X", "Stop the reply in progress"), ("Ctrl-T", "Choose the model"),
+        ("Ctrl-X", "Stop the reply in progress"), ("Ctrl-T", "Choose the model and effort"),
         ("y", "Copy the latest reply"), ("b / m / u", "Briefing / Inbox / updates"),
         ("/clear /stop /retry", "Fresh session, stop, resend failed"),
         ("/model /task /inbox /help", "Picker, new task, Inbox, this sheet"),
@@ -430,8 +432,9 @@ class ModelPicker(ModalScreen):
     def compose(self):
         with Vertical(classes="panel"):
             yield Label(self.heading, classes="heading", markup=False)
-            yield Label("Current: " + (self.current or self.default), markup=False)
-            yield Input(placeholder="Search or enter provider/model#variant")
+            current = backends.label(self.current) if self.current else self.default
+            yield Label("Current: " + current, markup=False)
+            yield Input(placeholder="Search or enter provider/model#effort")
             yield OptionList()
             yield Static("Loading models…", id="model-help")
 
@@ -470,9 +473,32 @@ class ModelPicker(ModalScreen):
             except ValueError:
                 pass
         options = self.query_one(OptionList)
-        options.clear_options().add_options([Text(m or self.default) for m in self.matches])
+        options.clear_options().add_options([self.option(m) for m in self.matches])
         if self.matches:
             options.highlighted = self.matches.index(query) if query in self.matches else 0
+
+    def option(self, model):
+        if not model:
+            return Text(self.default)
+        if not backends.is_claude(model):
+            return Text(model)
+        name = backends.model_name(model)
+        if backends.split(model)[1]:
+            name = backends.label(model)
+        return Text.assemble(name, ("  " + model, "dim"))
+
+    def choose(self, model):
+        """Claude Code models without an effort ask for one; the rest apply as chosen."""
+        if not backends.is_claude(model) or backends.split(model)[1]:
+            self.dismiss(model)
+            return
+        current = backends.effort(self.current) if backends.is_claude(self.current) else ""
+
+        def apply(level):
+            if level is not None:
+                self.dismiss(backends.with_effort(model, level))
+
+        self.app.push_screen(EffortPicker(backends.model_name(model), current), apply)
 
     def action_move(self, step):
         options = self.query_one(OptionList)
@@ -483,10 +509,38 @@ class ModelPicker(ModalScreen):
         event.stop()
         index = self.query_one(OptionList).highlighted
         if self.matches and index is not None:
-            self.dismiss(self.matches[index])
+            self.choose(self.matches[index])
 
     def on_option_list_option_selected(self, event):
-        self.dismiss(self.matches[event.option_index])
+        self.choose(self.matches[event.option_index])
+
+
+class EffortPicker(ModalScreen):
+    """Second step of choosing a Claude Code model: its effort, medium unless changed."""
+
+    BINDINGS: ClassVar = [("escape", "dismiss", "Cancel")]
+
+    def __init__(self, name, current=""):
+        super().__init__()
+        self.model_name, self.current = name, current or backends.DEFAULT_EFFORT
+
+    def compose(self):
+        with Vertical(classes="panel"):
+            yield Label(f"{self.model_name} · Effort", classes="heading", markup=False)
+            yield OptionList(*[
+                level + ("  (default)" if level == backends.DEFAULT_EFFORT else "")
+                for level in backends.EFFORTS
+            ])
+            yield Static("↑ ↓ select   Enter apply   Esc cancel")
+
+    def on_mount(self):
+        options = self.query_one(OptionList)
+        options.highlighted = backends.EFFORTS.index(self.current) \
+            if self.current in backends.EFFORTS else backends.EFFORTS.index(backends.DEFAULT_EFFORT)
+        options.focus()
+
+    def on_option_list_option_selected(self, event):
+        self.dismiss(backends.EFFORTS[event.option_index])
 
 
 COMMANDS = {
@@ -494,7 +548,7 @@ COMMANDS = {
     "/clear": "Start fresh: hide this thread and begin a new session",
     "/stop": "Stop the reply in progress",
     "/retry": "Resend your last failed message",
-    "/model": "Choose the chat model",
+    "/model": "Choose the chat model and effort",
     "/task": "New task form",
     "/inbox": "Open Inbox",
     "/usage": "Tokens and cost by model, chat and task",
@@ -512,7 +566,7 @@ def when(timestamp):
 
 
 def reply_meta(turn):
-    model = turn.get("reported_model") or turn.get("chosen_model") or "OpenCode default"
+    model = backends.label(turn.get("chosen_model") or "", turn.get("reported_model") or "")
     spent = usage.brief(turn.get("tokens"), turn.get("cost"))
     return " · ".join(filter(None, [model, when(turn.get("replied")), spent]))
 
@@ -1025,7 +1079,10 @@ class Detail(ModalScreen):
         summary.append(f"{mode} · {t['complexity'] or 'legacy'} · "
                        f"{reason if t['complexity'] else 'saved setting'}\n")
         if t["launch_model"] is not None:
-            summary.append(f"Attempt {t['attempt']} · CLI: {t['launch_model'] or 'default'}"
+            cli = t["launch_model"] or "default"
+            if backends.is_claude(cli):
+                cli += f" · effort {backends.effort(cli)}"
+            summary.append(f"Attempt {t['attempt']} · CLI: {cli}"
                            f" · Reported: {t['reported_model'] or 'unknown'}\n")
         if t["worktree"]:
             summary.append(f"Isolated branch  hq/task-{t['verify_task'] or self.tid}\n", ACCENT)
@@ -1459,7 +1516,7 @@ class HQ(App):
             line = Text(label, style="bold cyan")
             self.query_one("#role", Static).update(line)
             return
-        line = Text("Ctrl+T  " + (agent["model"] or "OpenCode default") + " ▾", "dim")
+        line = Text("Ctrl+T  " + backends.label(agent["model"]) + " ▾", "dim")
         self.query_one("#role", Static).update(line)
 
     @on(Click, "#role")
@@ -1478,7 +1535,7 @@ class HQ(App):
 
         self.push_screen(
             ModelPicker(
-                "HQ · Chat model",
+                "HQ · Chat model and effort",
                 agent["model"],
                 self.directory,
             ),

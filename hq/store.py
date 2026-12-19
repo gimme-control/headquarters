@@ -4,6 +4,8 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+from .backends import check_effort
+
 HQ_INSTRUCTIONS = (
     "Act independently within agreed limits. Explain tradeoffs without recommending "
     "a choice. Distinguish facts from assumptions."
@@ -15,7 +17,7 @@ def model_id(value):
         value and not re.fullmatch(r"[\w][\w.-]*/[^\s/#]+(?:/[^\s/#]+)*(?:#[^\s/#]+)?", value)
     ):
         raise ValueError("Use provider/model or provider/model#variant.")
-    return value
+    return check_effort(value)
 
 
 def home():

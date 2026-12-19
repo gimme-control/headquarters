@@ -9,14 +9,70 @@ import re
 import shutil
 
 CLAUDE = "claude-code/"
-# Aliases Claude Code resolves to its latest models; full model names work as well.
-CLAUDE_MODELS = ("haiku", "sonnet", "opus", "fable")
+# Full model names, so a choice pins one version. Claude Code also accepts its aliases,
+# which follow its latest models; ALIASES only labels them.
+CLAUDE_MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2")
+ALIASES = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5",
+           "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
+# Claude Code's --effort levels. A Claude Code run with no effort chosen uses DEFAULT_EFFORT,
+# never the CLI's own default, which may be higher.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_EFFORT = "medium"
+VERSIONED = re.compile(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 OPENCODE_DENIAL = re.compile(r"permission requested: (.+?); auto-rejecting")
 
 
 def is_claude(model):
     return bool(model) and model.startswith(CLAUDE)
+
+
+def split(model):
+    """`provider/model#variant` → (provider/model, variant)."""
+    base, _, variant = (model or "").partition("#")
+    return base, variant
+
+
+def effort(model):
+    """Effort a run of `model` uses: the chosen one, else medium on Claude Code.
+    OpenCode variants are model-specific, so an OpenCode model without one gets none."""
+    variant = split(model)[1]
+    return variant or (DEFAULT_EFFORT if is_claude(model) else "")
+
+
+def check_effort(model):
+    variant = split(model)[1]
+    if is_claude(model) and variant and variant not in EFFORTS:
+        raise ValueError(f"Claude Code effort must be one of {', '.join(EFFORTS)}.")
+    return model
+
+
+def with_effort(model, level):
+    return f"{split(model)[0]}#{level}" if level else split(model)[0]
+
+
+def model_name(model):
+    """claude-code/claude-opus-5-5 or claude-code/opus → 'Opus 5.5'; others unchanged."""
+    base = split(model)[0]
+    if not is_claude(base):
+        return base
+    name = base.removeprefix(CLAUDE)
+    match = VERSIONED.fullmatch(ALIASES.get(name, name))
+    if not match:
+        return name
+    family, major, minor = match.groups()
+    return f"{family.capitalize()} {major}" + (f".{minor}" if minor else "")
+
+
+def label(model, reported=""):
+    """What the UI shows for a chosen model: 'Opus 5.5 · medium'. A structured model
+    report from the run names the exact version; the chosen ID carries the effort."""
+    if not model and not reported:
+        return "OpenCode default"
+    if not is_claude(model or reported):  # OpenCode IDs and variants are shown as given.
+        return reported or model
+    name = model_name(reported if is_claude(reported) else model)
+    return f"{name} · {effort(model or reported)}"
 
 
 def opencode():
@@ -33,7 +89,7 @@ def claude_models():
 
 def claude_command(task, title, *, auto, plan, read_tools):
     """Headless run. Anything that would need a prompt is denied, never left waiting."""
-    name, _, effort = task["model"].removeprefix(CLAUDE).partition("#")
+    name = split(check_effort(task["model"]))[0].removeprefix(CLAUDE)
     if plan:
         mode = "plan"
     elif auto:
@@ -43,10 +99,8 @@ def claude_command(task, title, *, auto, plan, read_tools):
     command = [
         claude(), "-p", "--output-format", "stream-json", "--verbose",
         "--permission-mode", mode, "--permission-prompts", "none",
-        "--model", name, "--name", title,
+        "--model", name, "--effort", effort(task["model"]), "--name", title,
     ]
-    if effort:
-        command += ["--effort", effort]
     if task["session"]:
         command += ["--resume", task["session"]]
     if read_tools:

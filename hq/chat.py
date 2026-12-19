@@ -3,7 +3,7 @@
 import json
 import re
 
-from . import coordinator, workspaces, inbox, learning, memory, routing, store
+from . import backends, coordinator, workspaces, inbox, learning, memory, routing, store
 from .worker import evidence, invoke
 
 
@@ -115,7 +115,10 @@ high-risk work. priority: 1 critical, 2 high, 3 normal. read_only true only for 
 without changes. Optional depends_on: earlier keys in this reply or task IDs in this project.
 Optional objective_id: an active objective's objective_id. Include enough context to work
 independently. Add "model":"provider/model" (optional #variant) only when the user asks for a
-model, using their exact ID; if unclear, ask for it. Never guess a model or change defaults.
+model or effort, using their exact ID; if unclear, ask for it. Never guess a model or change
+defaults. Claude Code: "model":"claude-code/<model>#<effort>", effort one of EFFORTS
+(omitted: DEFAULT_EFFORT). Pin the version the user names: MODEL_NAMES. E.g. "an Opus 5.5
+low-effort agent" → "model":"claude-code/claude-opus-5-5#low".
 Never start a step that depends on an unresolved Required decision: emit its assignment first,
 then the Required HQ_DECISION with "task" set to that key. Omit task for standalone questions.
 To retry a review, blocked or done task of this project with new guidance (it resumes the same
@@ -126,6 +129,11 @@ queued or completed yourself; Headquarters displays the actual receipts."""
 # Resend the full rules and state this often within one session, in case the CLI
 # compacted the session's early turns away.
 FULL_EVERY = 25
+
+RULES = (RULES.replace("EFFORTS", ", ".join(backends.EFFORTS))
+         .replace("DEFAULT_EFFORT", backends.DEFAULT_EFFORT)
+         .replace("MODEL_NAMES", ", ".join(
+             f"{backends.model_name(backends.CLAUDE + m)} = {m}" for m in backends.CLAUDE_MODELS)))
 
 
 def state(turn):
@@ -378,7 +386,8 @@ def delegate(db, turn, line, keys=None, rejected=()):
             raise ValueError("Isolation only applies to editing tasks")
         workspaces.allocate(db, tid, turn["directory"])
     db.executemany("INSERT INTO dependencies VALUES (?,?)", [(tid, p) for p in parents])
-    receipt = f"↳ #{tid} → Agent #{tid} · {model or 'Auto · ' + level} · {title}"
+    shown = backends.label(model) if model else "Auto · " + level
+    receipt = f"↳ #{tid} → Agent #{tid} · {shown} · {title}"
     if verify:
         reviewer = db.execute("""INSERT INTO tasks(directory,agent_id,title,criteria,priority,
             chosen_model,complexity,read_only,origin,verify_task,worktree)
