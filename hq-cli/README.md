@@ -81,7 +81,7 @@ Claude desktop, in claude_desktop_config.json:
 }
 ```
 
-ChatGPT desktop, in `%USERPROFILE%\.codex\config.toml`:
+For the Codex client on Windows, in `%USERPROFILE%\.codex\config.toml`:
 
 ```toml
 [mcp_servers.hq]
@@ -89,7 +89,32 @@ command = 'C:\Windows\System32\wsl.exe'
 args = ["-d", "Ubuntu", "--exec", "python3", "/path/to/hq-cli/mcp/server.py", "--repo", "/path/to/repo"]
 ```
 
-Each app starts its own server process. Both use the same database in `~/.local/state/hq-cli`, so they share one inbox and can run at the same time. Use `--home` to pick another folder and `--bin` for another hq-cli binary. The server always uses the local database and ignores `HQ_CONNECT`.
+Each app starts its own server process. By default clients use the local database in `~/.local/state/hq-cli`. Use `--home` to pick another folder and `--bin` for another hq-cli binary. The server ignores inherited `HQ_CONNECT`. Pass `--connect SSH_ALIAS` at startup to use the Oracle human SSH alias configured in WSL. Remote inbox calls are project-only. The adapter runs Git in the local repo, so the local checkout must be registered with the correct project.
+
+ChatGPT Desktop local chats use a separate plugin installation. The personal hq-emergence.zip bundles the adapter and references the existing WSL user, Emergence path and SSH alias. It contains no private keys. Use Plugins → Add ZIP file where available, then enable it in the desktop app. Test in a local chat with “Use HQ to list workers only.” Check that the results match the Oracle queue before delegating. Rebuild the ZIP after adapter changes. Keep this machine-specific package private.
+
+## Oracle starts its own workers
+
+Run this once on Oracle, as the user that owns the HQ database. It serves one project.
+
+```sh
+bash scripts/setup-oracle.sh OWNER/REPO PROJECT
+```
+
+Then sign in the agents' own user. Repeat this only if a job says it is not logged in.
+
+```sh
+sudo -iu hq-agent claude auth login
+sudo -iu hq-agent codex login --device-auth
+```
+
+* Each `assign` or `retry` makes systemd start a worker, which exits when nothing is queued. At most two jobs run at once. Jobs keep going after SSH disconnects. A timer picks up queued jobs every minute, which covers reboots. A job that was running during a reboot ends as stopped or lost and needs `retry`.
+* `--agent` is `claude` (default) or `codex`. `--machine laptop` sends the job to a polling worker named `laptop` or `laptop-AGENT` instead. It waits if that machine is off.
+* Every Oracle job starts from the newest commit on the repo's default branch, whatever commit the caller has checked out.
+* The agent runs as `hq-agent` on a private copy of the repo, without access to the HQ database, keys or tokens. Its final message becomes the memo, unedited. HQ applies its changes as a patch and pushes them to the job's own `hq/*` branch, never forced. If the push fails, the job says so and keeps the work on Oracle. The deploy key itself can write to any branch, so protect `main` on GitHub too.
+* Jobs can't use the mailbox commands (`block`, `reply`) on Oracle. Stopping a job leaves its copy in `/var/lib/hq-agent/jobs`.
+
+The MCP server can run there too, with `--repo ~/.local/state/hq-cli/repos/PROJECT --pull`. Give it its own SSH key with that command forced in `authorized_keys`, and have the desktop app run `ssh`.
 
 ## Laptop and SSH
 
@@ -186,7 +211,7 @@ Data commands accept `--json` and emit arrays of objects with string values. Emp
 ## Results and recovery
 
 * Each attempt creates a unique branch and `$HQ_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `runs ID` and `logs ID --run RUN` for history.
-* Only enable `--auto-merge --check PROGRAM --check-arg ARG` on an explicitly authorized local worker. Repeat --check-arg as needed. Use a dedicated, exclusively managed target checkout. HQ checks the candidate in its worktree, verifies cleanliness and commit identities, renews the lease and allows only a fast-forward from the pinned base. A missing or failed check, conflict, changed candidate or moved target leaves work for review. Consider deployment triggers before enabling integration. HQ never pushes or deploys.
+* Only enable `--auto-merge --check PROGRAM --check-arg ARG` on an explicitly authorized local worker. Repeat --check-arg as needed. Use a dedicated, exclusively managed target checkout. HQ checks the candidate in its worktree, verifies cleanliness and commit identities, renews the lease and allows only a fast-forward from the pinned base. A missing or failed check, conflict, changed candidate or moved target leaves work for review. Consider deployment triggers before enabling integration. HQ never deploys, and pushes only `hq/*` branches from workers started with `--github`.
 * For a remote result, inspect the branch on the worker. For example, use `git bundle create /tmp/result.bundle refs/heads/BRANCH`, transfer securely and run `git fetch /path/to/result.bundle refs/heads/BRANCH` in the target clone. Inspect FETCH_HEAD and test the exact intended result. Uncommitted work and ignored artifacts need separate transfer. After human review or manual integration, record the decision with `resolve ID TEXT`. Resolve only updates the coordinator.
 * Stop requests end the supervised process group or dedicated tmux server. SIGINT and SIGTERM stop the worker. A crash or lost SSH response can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. Inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry creates a fresh attempt from the original base and retains the thread and run history. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
 * Retention is manual. Monitor disk space on both machines. Archive results and remove reviewed clean worktrees with Git when safe.

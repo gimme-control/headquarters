@@ -64,10 +64,11 @@ int run(Args input) {
   if (o.args.empty() || o.flag("--help")) {
     std::cout
         << "hq [--json] COMMAND [--project NAME] [--connect SSH_ALIAS]\n"
-           "init | assign PROMPT [--agent NAME] [--requires TAGS] [--private]\n"
+           "init | assign PROMPT [--agent NAME] [--machine NAME] [--requires TAGS] [--private]\n"
            "list | workers | inbox [--all] | show/thread/runs/stop/retry/attach ID\n"
            "logs ID [--run RUN] | send/memo/block/resume/resolve ID TEXT\n"
-           "worker [--name NAME] [--once] [--interactive] [--concurrency N] -- PROGRAM ARGS...\n"
+           "worker [--name NAME] [--once] [--interactive] [--concurrency N]\n"
+           "       [--drain] [--github] -- PROGRAM ARGS...\n"
            "serve [--worker NAME | --mailbox] [--project NAME]\n";
     return 0;
   }
@@ -113,6 +114,7 @@ int run(Args input) {
   };
   if (op == "assign") {
     p["agent"] = o.get("--agent", "default");
+    p["machine"] = o.get("--machine");
     p["tags"] = o.get("--requires");
     p["private"] = o.flag("--private") ? "1" : "0";
     p["prompt"] = body();

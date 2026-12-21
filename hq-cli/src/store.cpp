@@ -123,6 +123,11 @@ void tags(const string &s) {
     i = end + 1;
   }
 }
+void commit(const string &s) {
+  require((s.size() == 40 || s.size() == 64) &&
+              s.find_first_not_of("0123456789abcdef") == string::npos,
+          "invalid commit");
+}
 const string view =
     R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,
  r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status
@@ -137,6 +142,18 @@ void expire(DB &db) {
         "UPDATE tasks SET status='lost',memo=CASE WHEN status='blocked' OR memo='' "
         "THEN 'Lease expired. Inspect before retry.' ELSE memo END WHERE id=:task AND current=:id",
         run);
+}
+// A project with this file starts its own workers. See scripts/setup-oracle.sh.
+fs::path launcher(const string &project) { return home / "launch" / project; }
+void launch(const string &project) {
+  if (!fs::is_regular_file(launcher(project)))
+    return;
+  // The job is already saved, so a failed start must not look like a failed request.
+  try {
+    require(!exec({launcher(project).string()}).code, "launcher failed");
+  } catch (const std::exception &e) {
+    std::cerr << "hq: queued, but no worker started yet: " << e.what() << '\n';
+  }
 }
 Rows handle(DB &db, Row &p, const string &worker) {
   auto op = p.at("op");
@@ -190,12 +207,30 @@ Rows handle(DB &db, Row &p, const string &worker) {
     if (p["private"].empty())
       p["private"] = "0";
     number(p["private"], 0, 1);
+    // A job for one machine carries the tag "@machine". Only its workers offer that tag.
+    auto &machine = p["machine"];
+    bool own = fs::is_regular_file(launcher(project)) && (machine.empty() || machine == "oracle");
+    if (own)
+      machine = "oracle";
+    if (!machine.empty() && p["agent"] == "default")
+      p["agent"] = "claude";
     name(p.at("agent"));
     tags(p.at("tags"));
-    auto base = p.at("base");
-    require((base.size() == 40 || base.size() == 64) &&
-                base.find_first_not_of("0123456789abcdef") == string::npos,
-            "invalid commit");
+    if (own) {
+      require(p["agent"] == "claude" || p["agent"] == "codex",
+              "Oracle runs claude or codex, name a machine for other agents");
+      require(p["tags"].empty(), "Oracle has no tags, name a machine to use --requires");
+    } else if (!machine.empty()) {
+      name(machine);
+      require(!q("SELECT 1 FROM workers WHERE project=:project AND "
+                 "(name=:machine OR name=:machine||'-'||:agent) AND "
+                 "instr(','||agent||',',','||:agent||',')>0")
+                   .empty(),
+              "no " + p["agent"] + " worker on " + machine + " has ever joined, see hq workers");
+    }
+    if (!machine.empty())
+      p["tags"] += (p["tags"].empty() ? "@" : ",@") + machine;
+    commit(p.at("base"));
     require(p.at("prompt").find_first_not_of(" \t\r\n") != string::npos, "empty assignment");
     return q("INSERT INTO tasks(private,project,prompt,agent,tags,base) "
              "VALUES(:private,:project,:prompt,:agent,:tags,:base) RETURNING id,status");
@@ -217,7 +252,8 @@ Rows handle(DB &db, Row &p, const string &worker) {
   }
   if (op == "claim") {
     name(p.at("worker"));
-    name(p.at("agent"));
+    require(!p.at("agent").empty(), "missing agent");
+    tags(p.at("agent"));
     tags(p.at("tags"));
     number(p.at("slots"), 1, 128);
     if (!p["host"].empty())
@@ -235,10 +271,14 @@ Rows handle(DB &db, Row &p, const string &worker) {
     }
     q("INSERT OR REPLACE INTO workers "
       "VALUES(:worker,:project,:agent,:tags,:slots,:host,:interactive,CAST(strftime('%s','now') AS INTEGER))");
-    auto jobs = q(R"SQL(SELECT id,prompt,base FROM tasks
- WHERE project=:project AND status='queued' AND agent=:agent
+    // laptop-claude answers to both "laptop-claude" and "laptop".
+    p["offers"] = p["tags"] + ",@" + p["worker"];
+    if (p["worker"].ends_with("-" + p["agent"]))
+      p["offers"] += ",@" + p["worker"].substr(0, p["worker"].size() - p["agent"].size() - 1);
+    auto jobs = q(R"SQL(SELECT id,prompt,base,agent FROM tasks
+ WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||agent||',')>0
  AND NOT EXISTS(SELECT 1 FROM json_each('["'||replace(tags,',','","')||'"]')
- WHERE value!='' AND instr(','||:tags||',',','||value||',')=0)
+ WHERE value!='' AND instr(','||:offers||',',','||value||',')=0)
  ORDER BY id LIMIT 1)SQL");
     if (jobs.empty())
       return {};
@@ -275,6 +315,10 @@ Rows handle(DB &db, Row &p, const string &worker) {
       q("INSERT OR IGNORE INTO logs(run,chunk,offset) VALUES(:run,:chunk,:offset)");
     }
     if (op == "beat") {
+      if (!p["base"].empty()) {
+        commit(p["base"]);
+        q("UPDATE tasks SET base=:base WHERE id=:id");
+      }
       q("UPDATE runs SET expires=CAST(strftime('%s','now') AS INTEGER)+60 WHERE id=:run");
       return q("SELECT status FROM tasks WHERE id=:id");
     }
@@ -425,6 +469,7 @@ Rows dispatch(Row req, const string &restricted_worker) {
   const auto &op = req.at("op");
   bool read = op == "list" || op == "inbox" || op == "thread" || op == "show" || op == "logs" ||
               op == "runs" || op == "workers";
+  bool committed = false;
   db.script(read ? "BEGIN" : "BEGIN IMMEDIATE");
   try {
     // Readers normally use a WAL snapshot without taking the single writer lock.
@@ -440,9 +485,13 @@ Rows dispatch(Row req, const string &restricted_worker) {
       expire(db);
     auto result = handle(db, req, restricted_worker);
     db.script("COMMIT");
+    committed = true;
+    if (op == "assign" || op == "retry")
+      launch(req.at("project"));
     return result;
   } catch (...) {
-    db.script("ROLLBACK");
+    if (!committed)
+      db.script("ROLLBACK");
     throw;
   }
 }

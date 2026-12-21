@@ -13,7 +13,7 @@ struct Config {
   Row claim;
   Args cmd, check;
   string mailbox, target;
-  bool interactive, merge;
+  bool interactive, merge, github;
 };
 
 Args tmux(const string &label, Args args) {
@@ -101,6 +101,8 @@ struct Attempt {
     Environment vars{{"HQ_BIN", exe},
                      {"HQ_HOME", home},
                      {"HQ_ID", job["id"]},
+                     {"HQ_AGENT", job["agent"]},
+                     {"HQ_BRANCH", job["branch"]},
                      {"HQ_PROJECT", lease.project},
                      {"HQ_MAIL", job["mail"]},
                      {"HQ_CONNECT", cfg.mailbox},
@@ -187,7 +189,18 @@ struct Attempt {
     }
     return 130;
   }
+  // Start from the newest commit on GitHub's default branch. This moves no local
+  // refs, so jobs that start together cannot collide.
+  void update() {
+    auto head = git(".", {"ls-remote", "--exit-code", "origin", "HEAD"});
+    auto commit = head.substr(0, head.find('\t'));
+    git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", commit});
+    beat({{"base", commit}});
+    job["base"] = commit;
+  }
   void execute() {
+    if (cfg.github)
+      update();
     require(!exec({"git", "cat-file", "-e", job["base"] + "^{commit}"}).code,
             "missing base " + job["base"] + ", fetch on worker before retry");
     git(".", {"worktree", "add", "-q", "-b", job["branch"], tree, job["base"]});
@@ -222,6 +235,17 @@ struct Attempt {
       return;
     }
     detail = "changes retained for review";
+    if (cfg.github) {
+      // Only ever this job's own branch, and never forced.
+      auto ref = "refs/heads/" + job["branch"];
+      require(ref.starts_with("refs/heads/hq/hq-"), "invalid branch");
+      if (!ready())
+        return;
+      if (exec({"git", "push", "-q", "origin", candidate + ":" + ref}).code)
+        detail = "push failed, changes retained for review";
+      else
+        detail = "pushed " + job["branch"] + " for review";
+    }
     if (!cfg.merge || !ready())
       return;
     require(!cfg.check.empty(), "no check configured");
@@ -336,13 +360,17 @@ int attach(const Row &r) {
 }
 void worker(Client c, Options o) {
   bool once = o.flag("--once");
+  // Keep going until nothing is queued, then exit.
+  bool drain = o.flag("--drain");
   int slots = number(o.get("--concurrency", "1"), 1, 128);
   Config cfg{};
   cfg.client = c;
   cfg.cmd = o.cmd;
   cfg.merge = o.flag("--auto-merge");
+  cfg.github = o.flag("--github");
   cfg.interactive = o.flag("--interactive");
   cfg.mailbox = o.get("--mailbox");
+  require(!cfg.github || (!cfg.merge && c.host.empty()), "--github needs a local worker without --auto-merge");
   if (!c.host.empty()) {
     require(!cfg.merge, "remote integration requires local review");
     require(!cfg.mailbox.empty(), "remote worker requires --mailbox SSH_ALIAS");
@@ -387,7 +415,7 @@ void worker(Client c, Options o) {
           std::cerr << "worker: " << e.what() << '\n';
           errors = true;
         }
-        if (once)
+        if (once || drain)
           return;
         for (int j = 0; j < 20 && !quitting; ++j)
           std::this_thread::sleep_for(100ms);

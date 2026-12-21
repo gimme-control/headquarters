@@ -26,7 +26,7 @@ TOOLS = [
 
 
 class Client:
-    def __init__(self, test, binary=HQ, **env):
+    def __init__(self, test, binary=HQ, extra=(), **env):
         self.p = subprocess.Popen(
             [
                 sys.executable,
@@ -37,6 +37,7 @@ class Client:
                 binary,
                 "--home",
                 test.home,
+                *extra,
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -142,7 +143,9 @@ class MCPTest(unittest.TestCase):
             ("assign", {"prompt": "a\0b", "agent": "a"}),
             ("assign", {"prompt": "\ud800", "agent": "a"}),
             ("assign", {"prompt": "x" * 65537, "agent": "a"}),
-            ("assign", {"prompt": "x"}),
+            ("assign", {"agent": "a"}),
+            ("assign", {"prompt": "x", "machine": "--connect"}),
+            ("assign", {"prompt": "x", "machine": "nowhere"}),
             ("show", {"id": "1"}),
             ("show", {"id": True}),
             ("show", {"id": 0}),
@@ -208,6 +211,26 @@ class MCPTest(unittest.TestCase):
             c.tool("resume", id=1, text="yes")
             job.result(20)
         self.assertIn("completed", c.tool("show", id=1))
+
+    def test_machine_and_latest_commit(self):
+        origin = str(self.tmp / "origin.git")
+        self.sh("git", "clone", "-q", "--bare", self.repo, origin)
+        self.sh("git", "remote", "add", "origin", origin)
+        self.sh("git", "fetch", "-q", "origin")
+        self.sh("git", "branch", "-q", "-u", "origin/main")
+        self.sh("git", "commit", "-q", "--allow-empty", "-m", "newer")
+        self.sh("git", "push", "-q", "origin", "main")
+        newest = self.sh("git", "rev-parse", "HEAD").decode().strip()
+        self.sh("git", "reset", "-q", "--hard", "HEAD~")
+        self.sh(HQ, "worker", "--once", "--name", "laptop", "--agent", "claude", "--", "true")
+        c = Client(self, extra=["--pull"])
+        c.tool("assign", prompt="x", machine="laptop")
+        row = json.loads(self.sh(HQ, "--json", "show", "1"))[0]
+        self.assertEqual(
+            (row["agent"], row["tags"], row["base"]), ("claude", "@laptop", newest)
+        )
+        self.sh("git", "remote", "set-url", "origin", "/nowhere")
+        self.assertIn("nothing was assigned", c.tool("assign", ok=False, prompt="x"))
 
     def test_refuses_to_run_inside_a_job(self):
         c = Client(self, HQ_MAIL="m-token")

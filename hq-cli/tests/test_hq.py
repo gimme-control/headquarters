@@ -930,6 +930,185 @@ open('result','w').write('ok')
             b"".join(bytes.fromhex(r["chunk"]) for r in self.hq("logs", 1)), expected
         )
 
+    def oracle(self, code, slots="2"):
+        """Start a worker for every assignment, like scripts/setup-oracle.sh does."""
+        origin = self.home.parent / "origin.git"
+        self.git("clone", "-q", "--bare", str(self.repo), str(origin))
+        self.git("remote", "add", "origin", str(origin))
+        self.started = self.home / "started"
+        launch = self.home / "launch" / "demo"
+        launch.parent.mkdir()
+        self.oracle_worker = [HQ, "worker", "--name", "oracle"]
+        self.oracle_worker += ["--agent", "claude,codex", "--concurrency", slots]
+        self.oracle_worker += ["--drain", "--github", "--", PY, "-uc", code]
+        launch.write_text(
+            f"#!{PY}\nimport subprocess\n"
+            f"p=subprocess.Popen({self.oracle_worker!r},cwd={str(self.repo)!r},"
+            "start_new_session=True,stdin=-3,stdout=-3,stderr=-3)\n"
+            f"print(p.pid,file=open({str(self.started)!r},'a'))\n"
+        )
+        launch.chmod(0o700)
+        self.addCleanup(self.oracle_idle)
+
+    def oracle_idle(self):
+        def gone(pid):
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z"
+            except FileNotFoundError:
+                return True
+
+        pids = self.started.read_text().split() if self.started.exists() else []
+        for _ in range(300):
+            if all(map(gone, pids)):
+                return
+            time.sleep(0.05)
+        self.fail("a worker did not exit")
+
+    def test_oracle_starts_two_and_queues_the_rest(self):
+        go = self.home / "go"
+        self.oracle(
+            "import os,pathlib,time\n"
+            f"while not pathlib.Path({str(go)!r}).exists(): time.sleep(.02)\n"
+            "print(os.environ['HQ_AGENT'])"
+        )
+        self.assertEqual(self.hq("assign", "one")[0]["status"], "queued")
+        for n in range(4):
+            self.hq("assign", str(n), "--agent", "codex")
+
+        def count(status):
+            return [r["status"] for r in self.hq("list")].count(status)
+
+        self.until(lambda: count("running") == 2)
+        time.sleep(0.5)
+        self.assertEqual((count("running"), count("queued")), (2, 3))
+        go.touch()
+        self.until(lambda: count("completed") == 5)
+        self.oracle_idle()
+        logs = [self.run_cmd(HQ, "logs", str(n)) for n in (1, 2)]
+        self.assertEqual(logs, ["claude\n", "codex\n"])
+        # Nothing is running now, so another job has to start its own worker.
+        self.hq("assign", "later")
+        self.until(lambda: count("completed") == 6)
+
+    def test_oracle_queue_survives_a_failed_start(self):
+        self.oracle("print(1)")
+        launch = self.home / "launch/demo"
+        launch.write_text("#!/bin/sh\nexit 1\n")
+        self.hq("assign", "one")
+        self.assertEqual(self.show()["status"], "queued")
+        # The timer does this after a reboot.
+        self.run_cmd(*self.oracle_worker)
+        self.assertEqual(self.show()["status"], "completed")
+
+    def test_oracle_routing(self):
+        self.oracle("print(1)")
+        (self.home / "launch/demo").write_text("#!/bin/sh\n")
+        laptop = ("--name", "laptop-claude", "--agent", "claude", "--tags", "gpu")
+        self.hq("assign", "x", "--machine", "laptop", ok=False)
+        self.worker("print(1)", *laptop)
+        self.hq("assign", "for oracle")
+        self.hq("assign", "for laptop", "--machine", "laptop")
+        self.hq("assign", "by name", "--machine", "laptop-claude", "--requires", "gpu")
+        self.hq("assign", "x", "--machine", "laptop", "--agent", "codex", ok=False)
+        self.hq("assign", "x", "--agent", "opencode", ok=False)
+        self.hq("assign", "x", "--requires", "gpu", ok=False)
+        self.run_cmd(*self.oracle_worker)
+        self.assertEqual([r["worker"] for r in self.hq("list")], ["", "", "oracle"])
+        self.worker("print(1)", *laptop)
+        self.worker("print(1)", *laptop)
+        self.assertEqual(
+            [r["worker"] for r in self.hq("list")],
+            ["laptop-claude", "laptop-claude", "oracle"],
+        )
+
+    def test_oracle_uses_latest_commit_and_pushes_only_its_branch(self):
+        self.oracle("open('result','w').write('done')")
+        (self.home / "launch/demo").write_text("#!/bin/sh\n")
+        other = self.home.parent / "other"
+        origin = self.home.parent / "origin.git"
+        self.git("clone", "-q", str(origin), str(other))
+        author = ("-c", "user.name=T", "-c", "user.email=t@example.invalid")
+        self.git("-C", str(other), *author, "commit", "--allow-empty", "-qm", "newer")
+        self.git("-C", str(other), "push", "-q", "origin", "main")
+        newest = self.git("-C", str(other), "rev-parse", "HEAD")
+        self.hq("assign", "edit")
+        self.run_cmd(*self.oracle_worker)
+        job = self.show()
+        self.assertEqual((job["status"], job["base"]), ("review", newest))
+        self.assertIn("pushed", job["detail"])
+        refs = self.git("-C", str(origin), "for-each-ref", "--format=%(refname)")
+        self.assertEqual(
+            refs.split(), ["refs/heads/" + job["branch"], "refs/heads/main"]
+        )
+        self.assertEqual(self.git("-C", str(origin), "rev-parse", "main"), newest)
+        parent = self.git("-C", str(origin), "rev-parse", job["branch"] + "^")
+        self.assertEqual(parent, newest)
+        # A failed push keeps the work and says so.
+        hook = origin / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o700)
+        self.hq("assign", "edit")
+        self.run_cmd(*self.oracle_worker)
+        self.assertEqual(self.show(2)["status"], "review")
+        self.assertIn("push failed", self.show(2)["detail"])
+
+    def test_oracle_job_script(self):
+        # Stand-ins for sudo, systemd-run and the agents. The real ones need root.
+        tools = self.home.parent / "tools"
+        jobs = self.home.parent / "agent home/jobs"
+        jobs.mkdir(parents=True)
+        tools.mkdir()
+        agent = (
+            f"#!{PY}\nimport os,sys\n"
+            "assert not [k for k in os.environ if k.startswith('HQ_')]\n"
+            "print('working',file=sys.stderr)\n"
+            "prompt=sys.stdin.read()\n"
+            "assert prompt.startswith('say \"hi\" $(id)\\n')\n"
+            "if 'edit' in prompt: open('new','wb').write(bytes(range(256)))\n"
+            "print('memo: it\\'s $HOME')\n"
+            "sys.exit(3 if 'fail' in prompt else 0)\n"
+        )
+        sudo = (
+            f"#!{PY}\nimport os,sys\na=sys.argv[2:]\n"
+            "if a[0]!='systemd-run': sys.exit()\n"
+            "i=a.index('--')\n"
+            "for o in a[:i]:\n"
+            " if o.startswith('--working-directory='): os.chdir(o.split('=',1)[1])\n"
+            "env={k:v for k,v in os.environ.items() if not k.startswith('HQ_')}\n"
+            "os.execvpe(a[i+1],a[i+1:],env)\n"
+        )
+        for name, text in (("claude", agent), ("codex", agent), ("sudo", sudo)):
+            (tools / name).write_text(text)
+            (tools / name).chmod(0o700)
+        self.env.update(
+            PATH=f"{tools}:{self.env['PATH']}",
+            ORACLE_AGENT_HOME=str(jobs.parent),
+            ORACLE_UNIT="test.service",
+        )
+        self.oracle("")
+        (self.home / "launch/demo").write_text("#!/bin/sh\n")
+        script = Path(__file__).resolve().parent.parent / "scripts/oracle-job.sh"
+        worker = [*self.oracle_worker[:-3], "bash", str(script)]
+        start = 'say "hi" $(id)\n'
+        self.hq("assign", start + "read")
+        self.hq("assign", start + "edit", "--agent", "codex")
+        self.hq("assign", start + "edit then fail")
+        self.run_cmd(*worker)
+        rows = [self.show(n) for n in (1, 2, 3)]
+        self.assertEqual(
+            [r["status"] for r in rows], ["completed", "review", "failed"]
+        )
+        self.assertEqual({r["memo"] for r in rows}, {"memo: it's $HOME"})
+        self.assertIn("working", self.run_cmd(HQ, "logs", "1"))
+        self.git("fetch", "-q", "origin", rows[1]["branch"])
+        new = subprocess.check_output(
+            ["git", "show", "FETCH_HEAD:new"], cwd=self.repo, env=self.env
+        )
+        self.assertEqual(new, bytes(range(256)))
+        kept = self.home / "runs" / rows[2]["session"] / "work/new"
+        self.assertEqual(kept.stat().st_size, 256)
+        self.assertEqual(list(jobs.iterdir()), [])
+
     def test_race(self):
         self.hq("assign", "one")
         with concurrent.futures.ThreadPoolExecutor(6) as pool:
