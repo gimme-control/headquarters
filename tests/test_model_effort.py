@@ -16,7 +16,9 @@ sys.stdin.read()
 def emit(event):
     print(json.dumps(dict(event, session_id="s1")), flush=True)
 emit({"type": "system", "subtype": "init", "model": "claude-opus-5-5"})
-text = REPLY if "--permission-mode" in sys.argv and "plan" in sys.argv else (
+if "Headquarters · HQ" in sys.argv:
+    assert sys.argv[sys.argv.index("--permission-mode") + 1] == "acceptEdits"
+text = REPLY if "Headquarters · HQ" in sys.argv else (
     "HQ_REPORT done\\nSubject: ARGS " + " ".join(sys.argv[1:]) + "\\nHQ_END")
 emit({"type": "assistant", "message": {"model": "claude-opus-5-5",
       "content": [{"type": "text", "text": text}]}})

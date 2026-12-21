@@ -53,8 +53,11 @@ class ChatDelta(Base):
         first = await self.ask("hello")
         self.assertIn("HQ_TASK", first["answer"])  # full rules in the first prompt
         self.assertIn("HQ state:", first["answer"])
+        self.assertNotIn('"--agent", "plan"', first["answer"])
         second = await self.ask("again")
         self.assertNotIn("HQ_TASK {", second["answer"])
+        self.assertIn("When delegating, append HQ_TASK", second["answer"])
+        self.assertNotIn('"--agent", "plan"', second["answer"])
         self.assertIn("No HQ state changes since your last turn.", second["answer"])
         self.assertIn('"--session", "ses_new"', second["answer"])
         tid = self.task("New work")
@@ -63,6 +66,16 @@ class ChatDelta(Base):
         self.assertIn("New work", third["answer"])
         self.assertNotIn("HQ_CONTEXT {", third["answer"])
         self.assertTrue(tid)
+
+    async def test_restricted_turn_still_uses_plan(self):
+        chat.send(1, self.dir, "Inspect files")
+        turn = store.claim_turn()
+        turn["restricted"] = True
+        output = []
+        await worker.invoke(turn, "Review", "Inspect files", 10, on_text=output.append, auto=True)
+        args = json.loads(output[0].removeprefix("ARGS "))
+        self.assertEqual(args[args.index("--agent") + 1], "plan")
+        self.assertNotIn("--auto", args)
 
     async def test_full_resend_after_clear(self):
         await self.ask("hello")

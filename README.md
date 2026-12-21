@@ -75,11 +75,12 @@ Tasks run through OpenCode by default. To run one through the Claude Code CLI, g
 a `claude-code/<model>` ID: an alias such as `claude-code/opus` (Claude Code's latest of that
 family) or a full model name, optionally with `#<effort>`. HQ passes the name straight to
 `claude --model`. In chat, say e.g. “Use `claude-code/opus` for the refactor”. Setting HQ's
-chat model to one also runs chat through Claude Code (plan mode).
+chat model to one also runs chat through Claude Code. HQ uses the normal backend mode
+for interactive chat and delegates assignments through its queue.
 
 Claude Code runs headless: `claude -p --output-format stream-json --permission-prompts none`.
-Its permission mode is `acceptEdits` (or `auto` with `--auto`). Read-only work and chat use
-`plan`. Automatic reviews use Read, Glob and Grep.
+Its permission mode is `acceptEdits` (or `auto` with `--auto`). Read-only work and automatic
+reviews use `plan`. Automatic reviews use Read, Glob and Grep.
 Override the modes with `HQ_CLAUDE_MODE` and
 `HQ_CLAUDE_AUTO_MODE`. Your `~/.claude` and project settings, including `permissions.allow`,
 apply.

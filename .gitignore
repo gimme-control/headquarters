@@ -7,3 +7,15 @@ __pycache__/
 *.pem
 *.db
 *.log
+build/
+dist/
+*.db-*
+*.sqlite3*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.agents/
+.aws/
+.claude/
+.codex/

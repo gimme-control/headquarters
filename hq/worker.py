@@ -119,15 +119,15 @@ def restricted_env():
     return dict(os.environ, OPENCODE_CONFIG_CONTENT=json.dumps(config))
 
 
-def opencode_command(task, title, prompt, auto, plan=False):
+def opencode_command(task, title, prompt, auto, *, plan):
     command = [backends.opencode(), "run", "--standalone", "--format", "json", "--title", title]
     if task["model"]:
         command += ["--model", task["model"]]
     if task["session"]:
         command += ["--session", task["session"]]
-    if auto and not task.get("read_only"):
+    if auto:
         command += ["--auto"]
-    if plan or task.get("read_only"):
+    if plan:
         command += ["--agent", "plan"]
     return command + [prompt]
 
@@ -165,24 +165,24 @@ async def finish(process, keep):
 
 
 async def invoke(task, title, prompt, timeout, *, auto=False, log=None, on_text=None, report=None,
-                 env=None, denials=None, raw_log=None, plan=None):
+                 env=None, denials=None, raw_log=None):
     """Run one agent turn. No human answers permission prompts here: both backends deny
     them immediately and the agent continues. Each denial is appended to `denials`.
     `raw_log`, if given, receives the backend's raw output lines as read.
-    `plan` defaults to plan mode for conversation turns (`on_text`).
+    Only restricted or read-only runs require plan mode.
     Usage is recorded per OpenCode step as it arrives, and per Claude Code run at the end,
     including runs stopped early (see usage.py)."""
     if on_text:
         await routing.preflight(task["model"], task["directory"], task.get("inventory"))
     claude = backends.is_claude(task["model"])
-    plan = bool(on_text) if plan is None else plan
     restricted = bool(task.get("restricted") or task.get("verify_task") or (task.get("spawned") and task.get("read_only")))
+    plan = restricted or bool(task.get("read_only"))
+    auto = auto and not plan
     if restricted and not claude:
         env = restricted_env()
     if claude:
         command = backends.claude_command(
-            task, title, auto=auto and not task.get("read_only"),
-            plan=plan or bool(task.get("read_only")),
+            task, title, auto=auto, plan=plan,
             read_tools=restricted,
         )
     else:
