@@ -1,0 +1,196 @@
+# HQ CLI
+
+Run independent processes against pinned Git commits. A human assigns work, reads one current memo per assignment and can join a live terminal. A worker supplies the command and capacity. HQ needs no model account.
+
+## Build and verify
+
+Use Linux with glibc 2.35+, GCC with C++20, CMake 3.20+, SQLite 3.37+ development files with JSON, Git, coreutils, OpenSSH, tmux and Python 3.9+ for tests. Build from this directory on each machine.
+
+```sh
+cmake -S . -B /tmp/hq-release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/hq-release -j
+ctest --test-dir /tmp/hq-release --output-on-failure
+python3 tests/bench.py /tmp/hq-release/hq
+python3 -B tests/bench_remote.py /tmp/hq-release/hq --sshd=/usr/sbin/sshd
+cmake --install /tmp/hq-release --prefix "$HOME/.local"
+H="$HOME/.local/bin/hq-cli"
+```
+
+The build produces `hq`. Installation uses `hq-cli` to preserve Python HQ. The tests use absolute binary paths and disposable repositories. They require PTYs and Unix sockets. To include real OpenSSH tests, set `HQ_TEST_SSHD=/usr/sbin/sshd` before CTest. They run an unprivileged sshd over pipes with temporary keys, without a network listener. The lost-response, malformed stream and deadline tests use simulated SSH commands. Use verbose CTest output to see the individual cases and skips. The timeout test deliberately waits 25 seconds. For ASan and UBSan, use a fresh Debug build with `-DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -no-pie"`.
+
+The remote benchmark requires GNU time at /usr/bin/time. Omit --sshd to run the simulated transport alone. The OpenSSH mode runs a disposable local sshd over pipes. Both modes count newline JSON bytes in each direction before SSH framing and encryption. Timings include worker startup, claim, checkout, process execution, uploads and finish. The benchmark reads the logs back separately and compares every byte. Peak RSS is GNU time's maximum for the command and its children. Pause and resume timings run from the human command launch until Linux reports the corresponding process state.
+
+## One coordinator
+
+Use a dedicated account on Oracle. Keep its SQLite database and WAL on local Linux storage. The default directory is `~/.local/state/hq-cli`. If setting `HQ_HOME`, use a private absolute directory outside all repositories, separate from Python HQ. Use the same path for all coordinator invocations including forced commands. Each worker has its own local artifact directory.
+
+In a committed clone on Oracle, configure Git author identity and choose a unique, stable project name. HQ saves it in local Git config shared by linked worktrees. Other clones must opt into the same name. Use a distinct worker name per command and machine.
+
+```sh
+H="$HOME/.local/bin/hq-cli"
+unset HQ_CONNECT HQ_PROJECT
+"$H" init --project emergence
+"$H" worker --name oracle-cpu --tags cpu --concurrency 2 -- python3 -c 'import sys; print(sys.argv[1])' '{prompt}'
+```
+
+In another Oracle terminal in the same repo, set H as above. The CPU job can finish while the GPU worker is offline. Replace sample IDs below with the IDs returned by assign.
+
+```sh
+"$H" assign "Run five seeds" --agent sim --requires gpu,cuda
+"$H" assign "CPU smoke test" --requires cpu
+"$H" list --json
+"$H" workers
+"$H" show 1
+"$H" send 1 "Use smaller batches"
+"$H" thread 1
+"$H" logs 2
+"$H" inbox
+"$H" inbox --all
+"$H" runs 2
+```
+
+Workers poll for the oldest compatible job matching project, agent (default `default`) and every required tag. `--once` polls once per slot and waits for claimed jobs. A successful worker command can report a failed assignment. Check show or runs. Arguments after `--` go directly to the program. An entire `{prompt}` argument is replaced literally. Use `"$H" assign -- '--json'` for text resembling options. Never use prompt text as program source.
+
+## Desktop apps (MCP)
+
+`mcp/server.py` lets Claude, ChatGPT or any other MCP client use HQ over stdio. It needs only Python 3.9+ and offers assign, list, show, logs, inbox, thread, send, resume, stop and workers. There is no shell tool. Log output is cut to its last 3000 characters by default, stripped of control characters and marked as untrusted.
+
+First start the workers and leave them running. This registers the repo with HQ if needed.
+
+```sh
+bash scripts/headless-workers.sh /path/to/repo
+```
+
+It serves two agents, `claude-headless` and `codex-headless`. Jobs run in worktrees and end with a memo.
+
+* Claude can edit files and save its memo. Everything else follows your Claude settings, and anything that would ask is refused. To let it run tests, add an allow rule such as `Bash(python3 test_*)` to your Claude settings.
+* Codex runs in its workspace-write sandbox with the HQ database folder also writable, because saving a memo writes there. A Codex job can therefore change that folder, including other jobs' worktrees.
+
+Then add the server to each app. Replace `Ubuntu`, `/path/to/hq-cli` and `/path/to/repo`, and use the same values in both. `--repo` is the repo jobs start from.
+
+Claude desktop, in claude_desktop_config.json:
+
+```json
+{
+  "mcpServers": {
+    "hq": {
+      "command": "C:\\Windows\\System32\\wsl.exe",
+      "args": ["-d", "Ubuntu", "--exec", "python3", "/path/to/hq-cli/mcp/server.py", "--repo", "/path/to/repo"]
+    }
+  }
+}
+```
+
+ChatGPT desktop, in `%USERPROFILE%\.codex\config.toml`:
+
+```toml
+[mcp_servers.hq]
+command = 'C:\Windows\System32\wsl.exe'
+args = ["-d", "Ubuntu", "--exec", "python3", "/path/to/hq-cli/mcp/server.py", "--repo", "/path/to/repo"]
+```
+
+Each app starts its own server process. Both use the same database in `~/.local/state/hq-cli`, so they share one inbox and can run at the same time. Use `--home` to pick another folder and `--bin` for another hq-cli binary. The server always uses the local database and ignores `HQ_CONNECT`.
+
+## Laptop and SSH
+
+Use separate SSH keys for the human, worker and mailbox. On Oracle place the following forced commands on their respective lines in the coordinator account's authorized_keys. Substitute the installation path and real public keys. The human key grants full coordinator authority. Keep it off worker accounts.
+
+```text
+restrict,command="/home/hq/.local/bin/hq-cli serve" ssh-ed25519 HUMAN_PUBLIC_KEY
+restrict,command="/home/hq/.local/bin/hq-cli serve --worker laptop --project emergence" ssh-ed25519 WORKER_PUBLIC_KEY
+restrict,command="/home/hq/.local/bin/hq-cli serve --mailbox --project emergence" ssh-ed25519 MAIL_PUBLIC_KEY
+```
+
+Configure SSH aliases with pinned host keys and the matching private key files. Only configure the human alias on trusted human clients. For example, use these entries in ~/.ssh/config with your Oracle hostname.
+
+```text
+Host oracle-human
+    IdentityFile ~/.ssh/hq-human
+Host oracle-worker
+    IdentityFile ~/.ssh/hq-worker
+Host oracle-mail
+    IdentityFile ~/.ssh/hq-mail
+Host oracle-human oracle-worker oracle-mail
+    HostName oracle.example.org
+    User hq
+    IdentitiesOnly yes
+    BatchMode yes
+```
+
+A remote human runs `export HQ_CONNECT=oracle-human` and `"$H" init --project emergence` in their clone. Commands can override defaults with `--connect` and `--project`. The client requests `hq-cli serve` over SSH. The forced command runs the absolute binary, reads versioned newline JSON on stdin and exits on EOF. No HQ daemon or shared network database is needed.
+
+On the laptop, in a separate clone containing experiment.py and the exact submitted commit, run
+
+```sh
+H="$HOME/.local/bin/hq-cli"
+git config --local hq.project emergence
+git fetch origin
+"$H" worker --connect oracle-worker --mailbox oracle-mail --name laptop \
+  --tags gpu,cuda --concurrency 1 --agent sim -- python3 experiment.py '{prompt}'
+```
+
+The submitting clone pins HEAD. Uncommitted changes, local-only commits, datasets, dependencies and CUDA installations stay on their machines. Transfer missing commits via an authorized Git remote or bundle, verify with `git cat-file -e COMMIT^{commit}` on the worker and retry explicitly.
+
+## Live interaction and correspondence
+
+For a local terminal, start this worker in one shell and assign from another. Use an actual interactive harness in place of Python as needed.
+
+```sh
+"$H" worker --name console --agent repl --interactive -- python3 -i
+# From another shell
+"$H" assign "Inspect the data" --agent repl
+"$H" attach 3
+# In Python, try import os followed by print(os.environ["HQ_PROMPT"])
+# Press Ctrl-b then d
+"$H" attach 3
+# Detach again
+"$H" stop 3
+"$H" logs 3
+```
+
+Each interactive run has a dedicated tmux server and PTY from startup. For remote access add `--host laptop-shell` to the interactive worker and use `HQ_ATTACH=console=laptop-shell "$H" attach 3` with the actual worker name and an owner-configured SSH alias. It needs inbound SSH with PTY access to that worker account. If the laptop can only poll out, use a trusted human client on the laptop with `HQ_ATTACH=local` and coordinator access. Attach requires a running interactive session. Headless jobs have no terminal.
+
+Send appends to the thread. It never injects keystrokes. A harness can poll and use the following commands from its fresh worktree. HQ provides HQ_BIN, HQ_ID, HQ_RUN, HQ_PROJECT and HQ_PROMPT. Keep the run-scoped HQ_MAIL capability private.
+
+```sh
+"$HQ_BIN" thread --json
+"$HQ_BIN" reply "I reproduced the issue"
+"$HQ_BIN" list
+"$HQ_BIN" inbox
+"$HQ_BIN" show 2
+"$HQ_BIN" reply 2 "Evidence from my run"
+"$HQ_BIN" memo "Conclusion, evidence, rationale, next step and open question"
+"$HQ_BIN" block "May I change the public interface?"
+```
+
+Use `assign --private` to disable discovery in both directions. Only humans can delegate or read across projects. Inbox shows one current memo per assignment with blocked questions first, then reviews. Prior questions, answers and authored memos remain in the thread. Retry starts a fresh preview. Without a new memo, completion shows the operational result.
+
+### Human decisions
+
+```sh
+"$H" block 3 "Hold off on editing the public interface"
+"$H" send 3 "Here is another constraint"   # keeps it paused
+"$H" resume 3 "Keep the current interface and proceed"
+```
+
+Have the harness invoke block synchronously before a consequential action. The agent-side command waits for a human resume and the harness should check the decision in the thread before proceeding. Stop on command failure. A human can also initiate a pause. The worker checks for decisions on heartbeats at one-second intervals locally and four-second intervals over SSH. A healthy connection normally adds up to one interval plus round-trip time and scheduling delay. The headless supervisor sends SIGSTOP and SIGCONT to the command's process group. For interactive jobs a live pane supervisor controls a separate foreground group on the original PTY. This avoids tmux automatically continuing a stopped pane leader. The supervisor polls the local hold every 30 ms. The worker continues to renew the lease while paused. A hold during Git checkout gates command startup after checkout completes. The database records the request first. This is not an instantaneous interlock. External operations, independent process groups and remote services can continue. Restrict irreversible permissions separately.
+
+Only resume a live run. If the process has exited, send guidance and retry after inspection. A stopped terminal can still buffer input. Use the thread for decisions.
+
+### Transport
+
+Upgrade the coordinator before workers. Worker slots reuse an ordered SSH session across claims, uploads and results. A separate monitor connection handles heartbeats for long runs. Log records carry up to 128 KiB of raw output each. Each exchange has a 25-second deadline. A timeout, malformed reply or disconnect closes the stream. A fresh request opens a new session. HQ never replays a request after losing its acknowledgment. A lost upload reply can leave the attempt running in the coordinator until its lease expires. Inspect the worker's output file for any missing tail before retrying. Single CLI invocations still start their own SSH process.
+
+Data commands accept `--json` and emit arrays of objects with string values. Empty strings represent missing values. Diagnostics go to stderr and command errors return nonzero. Text fields are limited to 64 KiB. Logs stream raw bytes or JSON with hex chunks, ordered by log ID. The coordinator checks contiguous 64-bit byte offsets and rejects conflicting duplicates. Treat output as untrusted terminal data. Keep secrets out of prompts, output and terminal sessions.
+
+## Results and recovery
+
+* Each attempt creates a unique branch and `$HQ_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `runs ID` and `logs ID --run RUN` for history.
+* Only enable `--auto-merge --check PROGRAM --check-arg ARG` on an explicitly authorized local worker. Repeat --check-arg as needed. Use a dedicated, exclusively managed target checkout. HQ checks the candidate in its worktree, verifies cleanliness and commit identities, renews the lease and allows only a fast-forward from the pinned base. A missing or failed check, conflict, changed candidate or moved target leaves work for review. Consider deployment triggers before enabling integration. HQ never pushes or deploys.
+* For a remote result, inspect the branch on the worker. For example, use `git bundle create /tmp/result.bundle refs/heads/BRANCH`, transfer securely and run `git fetch /path/to/result.bundle refs/heads/BRANCH` in the target clone. Inspect FETCH_HEAD and test the exact intended result. Uncommitted work and ignored artifacts need separate transfer. After human review or manual integration, record the decision with `resolve ID TEXT`. Resolve only updates the coordinator.
+* Stop requests end the supervised process group or dedicated tmux server. SIGINT and SIGTERM stop the worker. A crash or lost SSH response can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. Inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry creates a fresh attempt from the original base and retains the thread and run history. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
+* Retention is manual. Monitor disk space on both machines. Archive results and remove reviewed clean worktrees with Git when safe.
+
+## Trust boundary
+
+Run only trusted harnesses, repositories, hooks and checks under the worker account. The coordinator restricts authenticated worker keys by name and project, and validates distinct live mailbox and lease credentials. The child receives mailbox access and no lease credential. A same-user process can still remove environment restrictions, read files, access SSH identities, edit shared Git metadata or escape a process group. Use separate OS accounts or containers with restricted mounts, keys and network access for untrusted code. Keep coordinator files, worker credentials, merge and deployment rights outside such environments. Worktrees isolate edits and provide no security boundary.

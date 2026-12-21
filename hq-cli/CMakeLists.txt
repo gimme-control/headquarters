@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.20)
+project(hq_cli VERSION 0.1.0 LANGUAGES CXX)
+add_executable(hq src/main.cpp src/store.cpp src/process.cpp src/transport.cpp src/worker.cpp)
+target_compile_features(hq PRIVATE cxx_std_20)
+set_target_properties(hq PROPERTIES CXX_EXTENSIONS OFF)
+find_package(SQLite3 3.37 REQUIRED)
+find_package(Threads REQUIRED)
+target_link_libraries(hq PRIVATE SQLite::SQLite3 Threads::Threads)
+target_compile_options(hq PRIVATE -Wall -Wextra -Wpedantic)
+
+include(CTest)
+if(BUILD_TESTING)
+  find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME acceptance COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hq.py $<TARGET_FILE:hq> -v)
+  add_test(NAME mcp COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mcp.py $<TARGET_FILE:hq> -v)
+endif()
+# Keep the existing Python hq command intact.
+install(PROGRAMS $<TARGET_FILE:hq> DESTINATION bin RENAME hq-cli)

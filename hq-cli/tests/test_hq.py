@@ -1,0 +1,954 @@
+"""Black-box acceptance suite. Only disposable repositories and HQ homes."""
+
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HQ = str(Path(sys.argv.pop(1)).resolve())
+PY = sys.executable
+if len(sys.argv) > 1 and sys.argv[1].startswith("--sshd="):
+    os.environ["HQ_TEST_SSHD"] = sys.argv.pop(1).split("=", 1)[1]
+
+
+class HQTest(unittest.TestCase):
+    def test_checkout_hold(self):
+        hook = self.repo / ".git/hooks/post-checkout"
+        hook.write_text(
+            '#!/bin/sh\ntouch "$HQ_HOME/checkout"\nwhile test ! -e "$HQ_HOME/go"; do sleep .05; done\n'
+        )
+        hook.chmod(0o700)
+        self.hq("assign", "hold")
+        p = self.start_worker("print('started')")
+        self.until(lambda: (self.home / "checkout").exists())
+        self.hq("block", 1, "hold checkout")
+        (self.home / "go").touch()
+        time.sleep(1.4)
+        self.assertFalse(
+            (self.home / "runs" / self.show()["session"] / "output").exists()
+        )
+        self.hq("resume", 1, "go")
+        self.assertEqual(p.wait(6), 0)
+        self.assertEqual(self.show()["status"], "completed")
+
+    def test_wal_snapshot(self):
+        import sqlite3
+
+        self.hq("assign", "one")
+        with sqlite3.connect(self.home / "hq.sqlite3") as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE tasks SET prompt='uncommitted'")
+            self.assertEqual(self.show()["prompt"], "one")
+        self.assertEqual(self.show()["prompt"], "uncommitted")
+
+    def test_inbox_roles(self):
+        for _ in range(3):
+            self.hq("assign", "x")
+        j = self.rpc(
+            "claim", worker="node", agent="default", slots="1", interactive="0"
+        )
+        self.hq("block", 1, "human hold")
+        for token in (j[0]["mail"], j[0]["token"]):
+            for op in (
+                "memo",
+                "resume",
+                "block",
+                "assign",
+                "send",
+                "retry",
+                "stop",
+                "resolve",
+            ):
+                self.assertIn(
+                    "error",
+                    self.rpc(op, worker="node", token=token, id="1", body="bypass"),
+                )
+        self.worker("open('result','w').write('yes')", "--auto-merge")
+        self.assertIn("no check", self.show(2)["detail"])
+        self.worker("print(1)")
+        self.assertEqual([r["id"] for r in self.hq("inbox")], ["1", "2", "3"])
+        self.assertEqual(self.show()["memo"], "human hold")
+        self.hq("resolve", 2, "reviewed")
+        self.assertEqual(self.show(2)["memo"], "reviewed")
+        self.hq(
+            "worker",
+            "--auto-merge",
+            "--connect",
+            "node",
+            "--mailbox",
+            "mail",
+            "--once",
+            "--",
+            "true",
+            ok=False,
+        )
+
+    def test_merge_fence(self):
+        import sqlite3
+
+        for n in (1, 2):
+            self.hq("assign", "edit")
+            p = self.start_worker(
+                "open('result','w').write('test')",
+                "--auto-merge",
+                "--check",
+                PY,
+                "--check-arg",
+                "-c",
+                "--check-arg",
+                "import time;print('checking',flush=True);time.sleep(.7)",
+            )
+            self.until(
+                lambda n=n: (
+                    self.show(n)["session"]
+                    and (
+                        self.home / "runs" / self.show(n)["session"] / "check"
+                    ).exists()
+                )
+            )
+            if n == 1:
+                self.hq("stop", n)
+            else:
+                with sqlite3.connect(self.home / "hq.sqlite3") as db:
+                    db.execute("UPDATE runs SET expires=0 WHERE status='running'")
+            p.wait(8)
+            self.assertEqual(self.show(n)["status"], "stopped" if n == 1 else "lost")
+            self.assertFalse((self.repo / "result").exists())
+
+    def test_lost_paused(self):
+        import sqlite3
+
+        self.hq("assign", "wait")
+        p = self.start_worker("import os,time;print(os.getpid());time.sleep(40)")
+        self.until(lambda: self.show()["run"] and self.run_cmd(HQ, "logs", "1").strip())
+        pid = int(self.run_cmd(HQ, "logs", "1"))
+        self.hq("block", 1, "question")
+        self.until(lambda: Path(f"/proc/{pid}/stat").read_text().split()[2] == "T")
+        with sqlite3.connect(self.home / "hq.sqlite3") as db:
+            db.execute("UPDATE runs SET expires=0")
+        p.wait(6)
+        self.assertEqual(self.show()["status"], "lost")
+        self.hq("resume", 1, "late", ok=False)
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def transport(self, code):
+        fake = self.home / "ssh"
+        fake.write_text(
+            "#!/usr/bin/python3\nimport sys,os,json,time,subprocess\nfrom pathlib import Path\nd=Path(os.environ['HQ_HOME'])\nwith (d/'connections').open('a') as f:print(os.getpid(),file=f)\n"
+            + code
+        )
+        fake.chmod(0o700)
+        self.env.update(PATH=str(self.home) + ":" + self.env["PATH"], TEST_BIN=HQ)
+        return ["--name", "node", "--connect", "fake", "--mailbox", "mail"]
+
+    def test_bad_stream_reconnect(self):
+        opts = self.transport("""if not (d/'bad').exists():
+    (d/'bad').touch()
+    sys.stdin.readline()
+    print("not JSON",flush=True)
+    for line in sys.stdin:print("[]",flush=True)
+else:os.execl(os.environ["TEST_BIN"],"hq","serve","--worker","node","--project","demo")
+""")
+        self.hq("assign", "one")
+        p = subprocess.Popen(
+            [HQ, "worker", *opts, "--", "true"], cwd=self.repo, env=self.env
+        )
+        try:
+            self.until(lambda: self.show()["status"] == "completed")
+        finally:
+            p.terminate()
+            p.wait(6)
+        self.assertEqual(len(self.hq("runs", 1)), 1)
+        self.assertEqual(len((self.home / "connections").read_text().splitlines()), 2)
+
+    def test_upload_disconnect(self):
+        opts = self.transport("""for line in sys.stdin:
+    req=json.loads(line)
+    result=subprocess.check_output([os.environ['TEST_BIN'],'serve','--worker','node','--project','demo'],input=line,text=True)
+    if req.get('chunk'):
+        with (d/'sent').open('a') as f: print(req['offset'],file=f)
+        break
+    print(result,end='',flush=True)
+""")
+        self.hq("assign", "one")
+        self.hq("worker", "--once", *opts, "--", "echo", "once", ok=False)
+        self.assertEqual((self.home / "sent").read_text().splitlines(), ["0"])
+        self.assertEqual(self.run_cmd(HQ, "logs", "1"), "once\n")
+
+    def test_timeout(self):
+        opts = self.transport("sys.stdin.readline()\ntime.sleep(60)")
+        start = time.monotonic()
+        self.hq("worker", "--once", *opts, "--", "true", ok=False)
+        self.assertTrue(24 <= time.monotonic() - start < 32)
+        pid = (self.home / "connections").read_text().strip()
+        self.assertFalse(Path("/proc", pid).exists())
+
+    def test_slow_transport_slots(self):
+        opts = self.transport("""alias=sys.argv[-3]
+os.environ.pop("HQ_MAIL",None)
+role=['--worker','node'] if alias=='fake' else ['--mailbox']
+p=subprocess.Popen([os.environ['TEST_BIN'],'serve',*role,'--project','demo'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+for line in sys.stdin.buffer:
+    p.stdin.write(line)
+    p.stdin.flush()
+    result=p.stdout.readline()
+    time.sleep(.025)
+    sys.stdout.buffer.write(result[:1]);sys.stdout.buffer.flush()
+    time.sleep(.01)
+    sys.stdout.buffer.write(result[1:]);sys.stdout.buffer.flush()
+p.stdin.close()
+p.wait()
+""")
+        for _ in range(2):
+            self.hq("assign", "one")
+        self.worker(
+            """import os,subprocess,sys
+h=os.environ['HQ_BIN']
+subprocess.check_call([h,'memo',os.environ['HQ_ID']],stdout=subprocess.DEVNULL)
+sys.stdout.write(os.environ['HQ_ID']*524288)
+""",
+            *opts,
+            "--concurrency",
+            "2",
+        )
+        for n in ("1", "2"):
+            self.assertEqual(self.show(n)["memo"], n)
+            self.assertEqual(self.run_cmd(HQ, "logs", n), n * 524288)
+        pids = (self.home / "connections").read_text().splitlines()
+        self.assertEqual(len(pids), 4)
+        for pid in pids:
+            self.assertFalse(Path("/proc", pid).exists())
+
+    def test_terminal_exit(self):
+        self.hq("assign", "hello")
+        self.worker("import sys;print(sys.argv[1]);sys.exit(7)", "--interactive")
+        self.assertEqual(self.show()["status"], "failed")
+        self.assertIn("exit 7", self.show()["detail"])
+        self.assertIn("hello", self.run_cmd(HQ, "logs", "1"))
+
+    def test_disconnect(self):
+        import shlex
+
+        self.hq("assign", "wait")
+        fake = self.home / "ssh"
+        # Simulate losing a response after the server committed the claim.
+        fake.write_text(
+            "#!/bin/sh\nIFS= read -r line\n"
+            + shlex.quote(HQ)
+            + " serve --worker node --project demo >/dev/null <<EOF\n$line\nEOF\nexit 255\n"
+        )
+        fake.chmod(0o700)
+        self.env["PATH"] = str(self.home) + ":" + self.env["PATH"]
+        self.hq(
+            "worker",
+            "--once",
+            "--name",
+            "node",
+            "--connect",
+            "fake",
+            "--mailbox",
+            "mail",
+            "--",
+            "true",
+            ok=False,
+        )
+        self.assertEqual(self.show()["status"], "running")
+        self.worker("exit(0)")
+        self.assertEqual(len(self.hq("runs", 1)), 1)
+        self.hq("retry", 1, ok=False)
+
+    def test_missing_base(self):
+        self.rpc("assign", prompt="missing", base="f" * 40, agent="default", tags="")
+        self.worker("exit(0)")
+        self.assertEqual(self.show()["status"], "failed")
+        self.assertIn("missing base", self.show()["detail"])
+
+    def test_malformed(self):
+        lines = [
+            "{}",
+            "not json",
+            '{"v":"1","v":"1"}',
+            "[]",
+            '{"v":"1","project":"demo","op":"list\\u0000"}',
+        ]
+        result = self.run_cmd(HQ, "serve", stdin="\n".join(lines) + "\n")
+        self.assertEqual(len(result.splitlines()), len(lines))
+        for line in result.splitlines():
+            self.assertIn("error", json.loads(line))
+
+    def test_private(self):
+        self.hq("assign", "shared")
+        self.hq("assign", "hidden", "--private")
+        self.hq("init", "--project", "second")
+        self.hq("assign", "other")
+        self.hq("memo", 3, "other memo")
+        self.hq("init", "--project", "demo")
+        job = self.rpc(
+            "claim", worker="x", tags="", agent="default", slots="1", interactive="0"
+        )[0]
+        token = job["mail"]
+        self.assertEqual(len(self.rpc("list", token=token)), 1)
+        for id in ("2", "3"):
+            for op in ("show", "reply", "memo", "thread"):
+                self.assertIn("error", self.rpc(op, id=id, body="x", token=token))
+        self.assertIn("error", self.rpc("list", token=token, project="second"))
+        self.assertIn("error", self.rpc("inbox", token=token, all="1"))
+        self.assertEqual(len(self.hq("inbox", "--all")), 1)
+        self.assertEqual(self.hq("inbox"), [])
+
+    def test_integration_guards(self):
+        (self.repo / "mine").write_text("unrelated")
+        self.hq("assign", "change")
+        self.worker("open('x','w').write('new')", "--auto-merge", "--check", "true")
+        self.assertIn("target dirty", self.show()["detail"])
+        self.assertEqual(self.git("status", "--short"), "?? mine")
+        (self.repo / "mine").unlink()
+        self.hq("assign", "change")
+        self.worker(
+            "open('x','w').write('new')",
+            "--auto-merge",
+            "--check",
+            PY,
+            "--check-arg",
+            "-c",
+            "--check-arg",
+            "open('x','w').write('different')",
+        )
+        self.assertIn("candidate changed", self.show(2)["detail"])
+        self.assertFalse((self.repo / "x").exists())
+
+    def test_paging(self):
+        self.hq("assign", "one")
+        for i in range(40):
+            self.hq("send", 1, str(i))
+        self.assertEqual(
+            [int(r["body"]) for r in self.hq("thread", 1)], list(range(40))
+        )
+
+    @unittest.skipUnless(
+        os.getenv("HQ_TEST_SSHD"), "set HQ_TEST_SSHD to an absolute sshd path"
+    )
+    def test_ssh(self):
+
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            self.git("clone", str(self.repo), str(d / "clone"))
+            self.git("-C", str(d / "clone"), "config", "hq.project", "demo")
+            self.ssh_config(d)
+            self.hq("assign", "gpu", "--requires", "gpu")
+            self.hq("assign", "cpu")
+            self.worker("print(42)")
+            self.assertEqual(self.show(2)["status"], "completed")
+            self.assertEqual(self.show()["status"], "queued")
+            self.repo = d / "clone"
+            self.env.update(
+                PATH=str(d) + ":" + self.env["PATH"], HQ_HOME=str(d / "worker")
+            )
+            self.worker(
+                """import os,subprocess
+print('remote')
+subprocess.check_call([os.environ['HQ_BIN'],'memo','results'])
+""",
+                "--connect",
+                "node",
+                "--mailbox",
+                "mail",
+                "--name",
+                "node",
+                "--tags",
+                "gpu",
+            )
+            self.env["HQ_HOME"] = str(self.home)
+            self.assertEqual(self.show()["memo"], "results")
+            self.assertEqual(self.show()["status"], "completed")
+            self.assertIn("remote", self.run_cmd(HQ, "logs", "1"))
+
+    def start_worker(self, code, *opts):
+        p = subprocess.Popen(
+            [HQ, "worker", "--once", *opts, "--", PY, "-uc", code],
+            env=self.env,
+            cwd=self.repo,
+        )
+
+        def cleanup():
+            if p.poll() is None:
+                p.terminate()
+                p.wait(8)
+
+        self.addCleanup(cleanup)
+        return p
+
+    def until(self, pre):
+        for _ in range(120):
+            if pre():
+                return
+            time.sleep(0.05)
+        self.fail(self.hq("list"))
+
+    def test_block_and_shutdown(self):
+        self.hq("assign", "wait", "--private")
+        p = self.start_worker("""import subprocess as s,os,time
+hq=os.environ['HQ_BIN']
+assert s.run([hq,'list']).returncode
+s.check_call([hq,'block','proceed?'])
+while b'yes' not in s.check_output([hq,'thread']):time.sleep(.05)
+s.check_call([hq,'memo','resumed'])
+time.sleep(60)""")
+        self.until(lambda: self.show()["status"] == "blocked")
+        self.hq("retry", 1, ok=False)
+        self.hq("send", 1, "yes")
+        self.assertEqual(self.show()["status"], "blocked")
+        self.hq("resume", 1, "approved")
+        self.until(lambda: self.show()["memo"] == "resumed")
+        p.terminate()
+        self.assertEqual(p.wait(6), 0)
+        self.assertEqual(self.show()["status"], "stopped")
+        self.assertEqual(self.show()["memo"], "resumed")
+
+    def test_human_pause_stops_uncooperative_program(self):
+        import sqlite3
+
+        for opts in [(), ("--interactive",)]:
+            with self.subTest(opts=opts):
+                n = self.hq("assign", "timer")[0]["id"]
+                worker = self.start_worker(
+                    """import os,time,signal
+signal.signal(signal.SIGHUP,signal.SIG_IGN)
+print(os.getpid(),flush=True)
+with open("progress","ab",buffering=0) as f:
+ while True:
+    f.write(b".")
+    time.sleep(.03)
+""",
+                    *opts,
+                )
+                self.until(
+                    lambda n=n: (
+                        self.show(n)["run"] and self.run_cmd(HQ, "logs", n).strip()
+                    )
+                )
+                pid = int(self.run_cmd(HQ, "logs", n).strip())
+                label = self.show(n)["session"]
+                progress = self.home / "runs" / label / "work" / "progress"
+                stat = Path(f"/proc/{pid}/stat")
+
+                def stopped(stat=stat):
+                    return stat.read_text().split()[2] == "T"
+
+                def expiry(n=n):
+                    with sqlite3.connect(self.home / "hq.sqlite3") as db:
+                        return db.execute(
+                            "SELECT expires FROM runs WHERE task=?", (n,)
+                        ).fetchone()[0]
+
+                for step in range(3):
+                    self.hq("block", n, "wait for me")
+                    self.until(stopped)
+                    if step == 2:
+                        break
+                    before = progress.stat().st_size
+                    end = expiry()
+                    self.hq("send", n, "unrelated comment")
+                    self.until(lambda expiry=expiry, end=end: expiry() > end)
+                    self.assertEqual(self.show(n)["status"], "blocked")
+                    self.assertEqual(progress.stat().st_size, before)
+                    self.hq("resume", n, "continue")
+                    self.until(
+                        lambda progress=progress, before=before: (
+                            progress.stat().st_size > before
+                        )
+                    )
+                    self.assertFalse(stopped())
+                self.hq("stop", n)
+                self.assertEqual(worker.wait(8), 0)
+                self.assertEqual(self.show(n)["status"], "stopped")
+                self.assertFalse(stat.exists())
+                if opts:
+                    self.run_cmd("tmux", "-L", label, "has-session", ok=False)
+
+    def test_escalation_waits_for_explicit_decision(self):
+        self.hq("assign", "wait")
+        w = self.start_worker("""import os,subprocess
+h=os.environ['HQ_BIN']
+subprocess.check_call([h,'block','ready?'])
+subprocess.check_call([h,'memo','after decision'])
+""")
+        self.until(lambda: self.show()["status"] == "blocked")
+        self.hq("send", 1, "one question")
+        time.sleep(1.4)
+        self.assertIsNone(w.poll())
+        self.assertEqual(self.hq("inbox")[0]["memo"], "ready?")
+        self.hq("resume", 1, "continue")
+        self.assertEqual(w.wait(8), 0)
+        self.assertEqual(self.show()["memo"], "after decision")
+        self.hq("resume", 1, "duplicate", ok=False)
+
+    def test_retry_replaces_stale_memo(self):
+        self.hq("assign", "retry")
+        self.worker(
+            "import os,subprocess;subprocess.check_call([os.environ['HQ_BIN'],'memo','old']);exit(1)"
+        )
+        self.hq("retry", 1)
+        self.assertEqual(self.hq("inbox"), [])
+        self.worker("print('new')")
+        self.assertIn("exit 0", self.hq("inbox")[0]["memo"])
+        self.assertEqual(self.hq("thread", 1)[0]["body"], "old")
+
+    def test_blocked_retry_preserves_only_history(self):
+        self.hq("assign", "needs a decision")
+        self.hq("assign", "other")
+        self.hq("memo", 2, "newer assignment")
+        j = self.rpc(
+            "claim", worker="x", tags="", agent="default", slots="1", interactive="0"
+        )[0]
+        self.rpc("block", token=j["mail"], body="continue?")
+        self.assertEqual(self.hq("inbox")[0]["memo"], "continue?")
+        self.assertIn("error", self.rpc("resume", token=j["mail"], body="yes"))
+        self.rpc(
+            "finish", token=j["token"], worker="x", status="completed", detail="exited"
+        )
+        self.assertEqual(self.show()["status"], "blocked")
+        self.hq("resume", 1, "late", ok=False)
+        self.hq("send", 1, "try again")
+        self.hq("retry", 1)
+        self.worker("print('done')")
+        self.assertEqual(self.show()["status"], "completed")
+        self.assertIn("exit 0", self.show()["memo"])
+        self.assertEqual(
+            [r["body"] for r in self.hq("thread", 1)], ["continue?", "try again"]
+        )
+
+    def test_reuse_worker_transport(self):
+        import shlex
+
+        self.hq("assign", "log")
+        fake = self.home / "ssh"
+        fake.write_text(
+            '#!/bin/sh\necho start >> "$HQ_HOME/connections"\n'
+            "exec " + shlex.quote(HQ) + " serve --worker node --project demo\n"
+        )
+        fake.chmod(0o700)
+        self.env["PATH"] = str(self.home) + ":" + self.env["PATH"]
+        self.worker(
+            "print('x'*1048576)",
+            "--connect",
+            "fake",
+            "--mailbox",
+            "mail",
+            "--name",
+            "node",
+        )
+        self.assertEqual(self.show()["status"], "completed")
+        self.assertEqual(self.run_cmd(HQ, "logs", "1"), "x" * 1048576 + "\n")
+        self.assertLessEqual(
+            len((self.home / "connections").read_text().splitlines()), 2
+        )
+
+    def test_overlap(self):
+        for _ in range(2):
+            self.hq("assign", "wait")
+        p = self.start_worker(
+            """import os,time,pathlib
+d=pathlib.Path(os.environ["HQ_HOME"])
+(d/("here"+os.environ["HQ_ID"])).touch()
+for i in range(60):
+ if len(list(d.glob("here*")))==2:break
+ time.sleep(.05)
+else:raise Exception("no overlap")
+""",
+            "--concurrency",
+            "2",
+        )
+        self.assertEqual(p.wait(7), 0)
+        self.assertEqual([r["status"] for r in self.hq("list")], ["completed"] * 2)
+
+    def ssh_config(self, d):
+        import shlex
+
+        config = d / "server"
+        config.write_text(
+            f"HostKey {d}/host\nAuthorizedKeysFile {d}/keys\nStrictModes no\nPasswordAuthentication no\n"
+        )
+        client = d / "client"
+        client.write_text(
+            f"Host *\n ProxyCommand {os.environ['HQ_TEST_SSHD']} -i -e -f {config}\n UserKnownHostsFile {d}/known\n StrictHostKeyChecking accept-new\n IdentitiesOnly yes\n IdentityFile {d}/%h\n"
+        )
+        for k in ("host", "node", "mail", "terminal"):
+            self.run_cmd(
+                "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / k)
+            )
+            if k in ("host", "terminal"):
+                continue
+            role = "--worker node" if k == "node" else "--mailbox"
+            cmd = f"ASAN_OPTIONS=detect_leaks=0 HQ_HOME={shlex.quote(str(self.home))} {shlex.quote(HQ)} serve --project demo {role}"
+            with (d / "keys").open("a") as f:
+                f.write(f'restrict,command="{cmd}" ' + (d / (k + ".pub")).read_text())
+        (d / "ssh").write_text(f'#!/bin/sh\nexec /usr/bin/ssh -F {client} "$@"\n')
+        (d / "ssh").chmod(0o700)
+
+    @unittest.skipUnless(os.getenv("HQ_TEST_SSHD"), "requires sshd")
+    def test_remote_attach(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.ssh_config(Path(folder))
+            self.attach_session(Path(folder))
+
+    def test_attach(self):
+        self.attach_session(None)
+
+    def attach_session(self, d):
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+
+        self.env["TERM"] = "xterm-256color"
+        self.hq("assign", "pty")
+        p = self.start_worker(
+            """import os
+assert os.isatty(0)
+import time,pathlib
+print("listening",os.getpid())
+for _ in range(2):print("received",input(),os.get_terminal_size().columns,os.getpid())
+while not pathlib.Path("../exit").exists():time.sleep(.05)
+print("bye")
+raise SystemExit(13)
+""",
+            "--interactive",
+            "--host",
+            "terminal" if d else "",
+        )
+        self.until(
+            lambda: (
+                "listening" in self.run_cmd(HQ, "logs", "1")
+                if self.show()["run"]
+                else False
+            )
+        )
+        if d:
+            self.hq("attach", 1, ok=False)
+            label = self.show()["session"]
+            with (d / "keys").open("a") as f:
+                f.write(
+                    f'restrict,pty,command="tmux -L {label} attach-session -t ={label}" '
+                    + (d / "terminal.pub").read_text()
+                )
+            self.env.update(
+                HQ_ATTACH="local=terminal", PATH=str(d) + ":" + self.env["PATH"]
+            )
+        pid = self.run_cmd(HQ, "logs", "1").split()[1]
+        for word, cols in (("first", 90), ("again", 105)):
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, cols, 0, 0))
+            with subprocess.Popen(
+                [HQ, "attach", "1"],
+                env=self.env,
+                cwd=self.repo,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+            ) as a:
+                try:
+                    buf = b""
+                    for _ in range(40):
+                        if select.select([master], [], [], 0.1)[0]:
+                            buf += os.read(master, 8192)
+                        if b"listening" in buf:
+                            break
+                    self.assertIn(b"listening", buf)
+                    os.write(master, word.encode() + b"\r")
+                    self.until(
+                        lambda word=word, cols=cols: (
+                            f"received {word} {cols} {pid}"
+                            in self.run_cmd(HQ, "logs", "1")
+                        )
+                    )
+                    os.write(master, b"\x02d")
+                    self.assertEqual(a.wait(4), 0)
+                finally:
+                    if a.poll() is None:
+                        a.kill()
+                    os.close(master)
+                    os.close(slave)
+            self.assertIsNone(p.poll())
+        (self.home / "runs" / self.show()["session"] / "exit").touch()
+        self.assertEqual(p.wait(6), 0)
+        self.assertIn("exit 13", self.show()["detail"])
+        self.assertIn("bye", self.run_cmd(HQ, "logs", "1"))
+        self.hq("attach", 1, ok=False)
+
+    def test_target_moved(self):
+        self.hq("assign", "edit")
+        (self.repo / "source").write_text("human")
+        self.git("add", "source")
+        self.git("commit", "-m", "human")
+        self.worker(
+            "open('source','w').write('agent')", "--auto-merge", "--check", "true"
+        )
+        self.assertEqual(self.show()["status"], "review")
+        self.assertIn("target moved", self.show()["detail"])
+        self.assertEqual((self.repo / "source").read_text(), "human")
+        self.hq("resolve", 1, "kept human version")
+        self.assertEqual(self.show()["status"], "completed")
+
+    def test_stop_tree(self):
+        self.hq("assign", "wait")
+        p = self.start_worker("""import subprocess as s,time
+print(s.Popen(['sleep','60']).pid)
+time.sleep(60)""")
+        self.until(lambda: self.show()["run"] and self.run_cmd(HQ, "logs", "1").strip())
+        pid = int(self.run_cmd(HQ, "logs", "1"))
+        self.hq("attach", 1, ok=False)
+        self.hq("stop", 1)
+        self.assertEqual(p.wait(6), 0)
+        path = Path(f"/proc/{pid}/stat")
+        self.assertTrue(not path.exists() or path.read_text().split()[2] == "Z")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="hq test ")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "state"
+        self.repo = Path(tmp.name) / "repo"
+        self.repo.mkdir()
+        self.env = {
+            k: v for k, v in os.environ.items() if not k.startswith(("HQ_", "GIT_"))
+        }
+        self.env.update(
+            HQ_HOME=str(self.home),
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_TERMINAL_PROMPT="0",
+        )
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("commit", "--allow-empty", "-m", "base")
+        self.hq("init", "--project", "demo")
+
+    def run_cmd(self, *cmd, ok=True, stdin=None):
+        r = subprocess.run(
+            cmd,
+            check=False,
+            cwd=self.repo,
+            env=self.env,
+            input=stdin,
+            encoding="utf8",
+            capture_output=True,
+            timeout=35,
+        )
+        self.assertEqual(r.returncode == 0, ok, (cmd, r.stdout, r.stderr))
+        return r.stdout
+
+    def git(self, *args):
+        return self.run_cmd("git", *args).strip()
+
+    def hq(self, *args, ok=True):
+        out = self.run_cmd(HQ, "--json", *map(str, args), ok=ok)
+        return json.loads(out) if ok else out
+
+    def worker(self, code, *opts):
+        return self.run_cmd(
+            HQ, "worker", "--once", *opts, "--", PY, "-c", code, "{prompt}"
+        )
+
+    def show(self, n=1):
+        return self.hq("show", n)[0]
+
+    def test_project_messages_and_stop(self):
+        self.hq("assign", "work")
+        self.hq("send", 1, "first")
+        self.hq("send", 1, "final")
+        self.assertEqual([m["body"] for m in self.hq("thread", 1)], ["first", "final"])
+        self.hq("init", "--project", "other")
+        self.assertEqual(self.hq("list"), [])
+        self.hq("show", 1, ok=False)
+        self.hq("stop", 1, ok=False)
+        self.hq("init", "--project", "demo")
+        self.hq("stop", 1)
+        self.assertEqual(self.show()["status"], "stopped")
+        self.hq("retry", 1)
+        self.assertEqual(self.show()["status"], "queued")
+        self.hq("retry", 1, ok=False)
+
+    def test_process(self):
+        prompt = 'a "quoted" path & $HOME ; $(exit 1)\nnext'
+        self.hq("assign", prompt, "--requires", "gpu,cuda")
+        self.worker("exit(1)", "--tags", "gpu")
+        self.assertEqual(self.show()["status"], "queued")
+        self.worker(
+            """import sys,subprocess,os
+print(sys.argv[1])
+hq=os.environ['HQ_BIN']
+r=subprocess.run([hq,'assign','illegal'],capture_output=True)
+assert r.returncode and b'access denied' in r.stderr
+subprocess.check_call([hq,'memo','draft'])
+subprocess.check_call([hq,'memo','conclusion'])
+open('result','w').write('ok')
+""",
+            "--tags",
+            "cuda,gpu",
+        )
+        self.assertEqual(self.show()["status"], "review")
+        self.assertFalse((self.repo / "result").exists())
+        self.assertIn(prompt, self.run_cmd(HQ, "logs", "1"))
+        self.assertEqual([m["memo"] for m in self.hq("inbox")], ["conclusion"])
+        self.assertEqual(len(self.hq("list")), 1)
+        self.assertEqual(len(self.hq("thread", 1)), 2)
+        self.assertIn("hq/", self.git("branch", "--list"))
+
+    def test_failed_retry(self):
+        self.hq("assign", "fail")
+        self.worker("print(123); exit(17)")
+        self.assertEqual(self.show()["status"], "failed")
+        self.hq("retry", 1)
+        self.worker("print('second')")
+        self.assertEqual(self.show()["status"], "completed")
+        self.assertEqual(len(self.hq("runs", 1)), 2)
+        self.assertEqual(self.run_cmd(HQ, "logs", "1", "--run", "1"), "123\n")
+        self.hq("stop", 1, ok=False)
+
+    def test_parallel(self):
+        for i in range(4):
+            self.hq("assign", str(i))
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            list(
+                pool.map(
+                    lambda i: self.worker(
+                        "import time; time.sleep(.2)", "--name", str(i)
+                    ),
+                    range(4),
+                )
+            )
+        self.assertEqual([r["status"] for r in self.hq("list")], ["completed"] * 4)
+        self.assertEqual(
+            len({self.hq("runs", i + 1)[0]["branch"] for i in range(4)}), 4
+        )
+
+    def test_merge(self):
+        for ok in (False, True):
+            self.hq("assign", "edit")
+            self.worker(
+                "open('merged','w').write('yes')",
+                "--auto-merge",
+                "--check",
+                PY,
+                "--check-arg",
+                "-c",
+                "--check-arg",
+                f"exit({int(not ok)})",
+            )
+            self.assertEqual((self.repo / "merged").exists(), ok)
+            self.assertEqual(
+                self.show(1 + int(ok))["status"], "completed" if ok else "review"
+            )
+
+    def rpc(self, op, *opts, **fields):
+        req = {"v": "1", "project": "demo", "op": op}
+        req.update(fields)
+        return json.loads(
+            self.run_cmd(HQ, "serve", *opts, stdin=json.dumps(req) + "\n")
+        )
+
+    def test_protocol(self):
+        import sqlite3
+
+        self.hq("assign", "one")
+        self.hq("assign", "two")
+        auth = ("--worker", "node", "--project", "demo")
+        claim = {
+            "worker": "node",
+            "agent": "default",
+            "slots": "1",
+            "tags": "",
+            "interactive": "0",
+            "host": "",
+        }
+        self.assertIn("error", self.rpc("claim", *auth, **claim, project="other"))
+        self.assertIn("error", self.rpc("assign", *auth, **claim))
+        job = self.rpc("claim", *auth, **claim)[0]
+        self.assertEqual(self.rpc("claim", *auth, **claim), [])
+        for op in ("assign", "list", "claim", "inbox", "init", "stop", "retry"):
+            self.assertIn(
+                "access denied", self.rpc(op, token=job["token"], **claim)["error"]
+            )
+        self.assertIn("error", self.rpc("beat", token=job["mail"], worker="node"))
+        self.assertIn("error", self.rpc("memo", token=job["mail"], id="2", body="bad"))
+        beat = {"token": job["token"], "worker": "node", "chunk": "00ff", "offset": "0"}
+        for _ in range(2):
+            self.assertEqual(self.rpc("beat", *auth, **beat)[0]["status"], "running")
+        self.assertIn("error", self.rpc("beat", **dict(beat, chunk="aa")))
+        with sqlite3.connect(self.home / "hq.sqlite3") as db:
+            db.execute("UPDATE runs SET expires=0")
+        self.assertEqual(self.show()["status"], "lost")
+        self.hq("retry", 1)
+        self.rpc("claim", *auth, **claim)
+        self.assertIn("error", self.rpc("beat", **beat))
+        self.assertIn(
+            "error", self.rpc("finish", **beat, status="completed", detail="late")
+        )
+        self.assertIn("error", self.rpc("memo", token=job["mail"], body="late"))
+
+    def test_log_limits(self):
+        import sqlite3
+
+        self.hq("assign", "output")
+        job = self.rpc(
+            "claim", worker="one", agent="default", slots="1", interactive="0"
+        )[0]
+
+        def send(chunk, offset="0"):
+            return self.rpc(
+                "beat", token=job["token"], worker="one", offset=offset, chunk=chunk
+            )
+
+        for bad in ("a", "gg", "00" * 131073):
+            self.assertIn("error", send(bad))
+        self.assertIn("error", send("ff", "1"))
+        self.assertEqual(send("ff" * 131072)[0]["status"], "running")
+        # Model a long log without allocating two GiB of test data.
+        with sqlite3.connect(self.home / "hq.sqlite3") as db:
+            db.execute("UPDATE logs SET offset=2147352576")
+        self.assertEqual(send("01", "2147483648")[0]["status"], "running")
+        self.assertEqual(send("02", "2147483649")[0]["status"], "running")
+
+    def test_bytes(self):
+        self.hq("assign", "--", "--json")
+        self.worker(
+            "import os,sys; assert sys.argv[1]=='--json'; sys.stdout.buffer.write(b'x'*32767+'雪'.encode()+bytes(range(256))*5000)"
+        )
+        expected = b"x" * 32767 + "雪".encode() + bytes(range(256)) * 5000
+        self.assertEqual(
+            subprocess.check_output([HQ, "logs", "1"], cwd=self.repo, env=self.env),
+            expected,
+        )
+        self.assertEqual(
+            b"".join(bytes.fromhex(r["chunk"]) for r in self.hq("logs", 1)), expected
+        )
+
+    def test_race(self):
+        self.hq("assign", "one")
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            list(
+                pool.map(lambda i: self.worker("print(42)", "--name", str(i)), range(6))
+            )
+        self.assertEqual(len(self.hq("runs", 1)), 1)
+        self.assertEqual(self.show()["status"], "completed")
+
+    def test_invalid(self):
+        for args in (
+            ("assign", ""),
+            ("assign", "x", "--bad"),
+            ("show", "-1"),
+            ("worker", "--once", "--concurrency", "0", "--", PY),
+        ):
+            self.hq(*args, ok=False)
+        self.assertEqual(self.hq("list"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

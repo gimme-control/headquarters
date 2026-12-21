@@ -1,0 +1,100 @@
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace hq {
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+using std::string;
+using Args = std::vector<string>;
+using Row = std::map<string, string>;
+using Rows = std::vector<Row>;
+using std::to_string;
+inline constexpr size_t log_batch = 128 * 1024;
+[[noreturn]] inline void fail(const string &msg) { throw std::runtime_error(msg); }
+inline void require(bool valid, const string &msg) {
+  if (!valid)
+    fail(msg);
+}
+inline int number(const string &s, int min = 1, int max = 2147483647) {
+  int n = 0;
+  auto end = s.data() + s.size();
+  auto [p, ec] = std::from_chars(s.data(), end, n);
+  require(ec == std::errc{} && p == end && n >= min && n <= max, "invalid number: " + s);
+  return n;
+}
+inline string env(const char *key, string fallback = {}) {
+  auto v = std::getenv(key);
+  return v && *v ? v : fallback;
+}
+inline string name(string s) {
+  require(!s.empty() && s.size() <= 128 && s.front() != '-' &&
+              s.find_first_not_of(
+                  "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-.@") ==
+                  string::npos,
+          "invalid name: " + s);
+  return s;
+}
+struct Options {
+  Args args, cmd;
+  explicit Options(Args input);
+  string get(const string &key, string fallback = {});
+  bool flag(const string &key);
+  string pop();
+  void done() const;
+};
+struct Client {
+  string host, project, token, worker;
+  Rows ask(string op, Row data = {}) const;
+};
+extern fs::path home, exe;
+string json(const Row &);
+string json(const Rows &);
+Row parse(const string &);
+Rows parse_rows(const string &);
+Rows dispatch(Row req, const string &restricted_worker = {});
+void serve(const string &, const string &);
+string hex(const string &);
+string decode(const string &);
+string nonce();
+struct Result {
+  int code;
+  string out;
+};
+Result exec(const Args &, const string &input = {});
+string checked(const Args &);
+string git(const fs::path &, Args);
+int terminal(const Args &);
+Rows exchange_ssh(const string &host, const string &op, const string &request);
+using Environment = std::map<string, string>;
+class Process {
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+
+public:
+  Process(const Args &, const fs::path &cwd, const Environment &, const fs::path &output,
+          const fs::path &input = {}, bool interactive = false, bool combine = true,
+          int stream = -1, bool foreground = false);
+  ~Process();
+  Process(const Process &) = delete;
+  std::optional<int> poll();
+  int wait();
+  void pause(bool);
+};
+void worker(Client, Options);
+int attach(const Row &);
+int pane(Args);
+} // namespace hq
