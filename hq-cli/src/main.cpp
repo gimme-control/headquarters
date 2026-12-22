@@ -59,6 +59,8 @@ void print(Row r, string op) {
 int run(Args input) {
   if (!input.empty() && input.front() == "_pane")
     return pane(input);
+  if (!input.empty() && input.front() == "_turn")
+    return record(input);
   Options o(input);
   bool machine = o.flag("--json");
   if (o.args.empty() || o.flag("--help")) {

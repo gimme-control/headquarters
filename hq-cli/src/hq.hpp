@@ -3,6 +3,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -65,6 +67,7 @@ struct Client {
   Rows ask(string op, Row data = {}) const;
 };
 extern fs::path home, exe;
+string quote(const string &);
 string json(const Row &);
 string json(const Rows &);
 Row parse(const string &);
@@ -99,7 +102,36 @@ public:
   std::optional<int> poll();
   int wait(const std::atomic_bool *cancel = nullptr);
   void pause(bool);
+  void terminate();
 };
+// What tmux reports about a job's terminal.
+struct Screen {
+  bool dead = false, attached = false;
+  std::time_t last_attached = 0, activity = 0;
+  int pid = 0;
+};
+// Follows the turns of one interactive agent session. See turn.cpp.
+class Turns {
+  string agent;
+  fs::path dir;
+  string prompt, thread, error;
+  fs::path history;
+  std::time_t ended = 0, scanned = 0;
+  int pending = 0;
+  bool confirmed = false;
+
+public:
+  bool done = false;
+  string message;
+  Turns(string agent, const fs::path &folder, string prompt);
+  void prepare(Args &, Environment &) const;
+  void poll();
+  bool finished(const Screen &, bool visited);
+  bool question() const;
+  string failure() const, reopen() const;
+};
+Row turn_event(const string &payload);
+int record(Args);
 void worker(Client, Options);
 int attach(const Row &);
 int pane(Args);

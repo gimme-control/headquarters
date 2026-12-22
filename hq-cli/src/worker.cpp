@@ -61,8 +61,9 @@ struct Config {
   Row claim;
   Args cmd, check;
   string mailbox, target;
+  string finish;
   bool interactive, merge, github;
-  int timeout, log_limit;
+  int timeout, log_limit, grace;
 };
 
 // Drain excess output instead of closing the stream and killing the job
@@ -173,6 +174,7 @@ struct Attempt {
   size_t offset = 0;
   Outcome state = Outcome::Failed;
   string detail;
+  std::unique_ptr<Turns> turns;
   Attempt(const Config &c, Row row)
       : cfg(c), job(std::move(row)), lease(c.client), dir(home / "runs" / job.at("session")),
         tree(dir / "work"), log(dir / "output") {
@@ -264,6 +266,22 @@ struct Attempt {
     capture.check();
     return rc;
   }
+  Screen screen(const string &label) {
+    Screen s;
+    // An empty last-attached time means nobody has ever looked.
+    std::istringstream in(checked(tmux(label, {"display-message", "-p",
+        "#{pane_dead} #{session_attached} #{pane_pid} #{window_activity} #{session_last_attached}"})));
+    int clients = 0;
+    in >> s.dead >> clients >> s.pid >> s.activity >> s.last_attached;
+    s.attached = clients > 0;
+    return s;
+  }
+  // Ask the agent to exit, then let the pane supervisor clean up its group.
+  void close_session() {
+    std::ofstream(dir / "finish").put('1');
+    for (int i = 0; i < 160 && !stop() && !fs::exists(dir / "done"); ++i)
+      std::this_thread::sleep_for(50ms);
+  }
   int supervise_command(const Args &args, bool tty, const fs::path &output, const Capture &capture) {
     Environment vars{{"HQ_BIN", exe},
                      {"HQ_HOME", home},
@@ -275,6 +293,9 @@ struct Attempt {
                      {"HQ_CONNECT", cfg.mailbox},
                      {"HQ_PROMPT", job["prompt"]},
                      {"HQ_RUN", job["run"]}};
+    auto argv = args;
+    if (tty && turns)
+      turns->prepare(argv, vars);
 
     string label = job["session"];
     struct Session {
@@ -299,11 +320,11 @@ struct Attempt {
     } session{*this, {}};
     if (tty) {
       // Start recording before releasing the real process on its PTY.
-      std::ofstream argv(dir / "argv", std::ios::binary);
-      for (auto &a : args)
-        argv << a << '\0';
-      argv.close();
-      require(bool(argv), "cannot save arguments");
+      std::ofstream file(dir / "argv", std::ios::binary);
+      for (auto &a : argv)
+        file << a << '\0';
+      file.close();
+      require(bool(file), "cannot save arguments");
       vars["HQ_OUTPUT"] = output;
       Process start(tmux(label, {"new-session", "-d", "-s", label, "-x", "120", "-y", "40", exe,
                                  "_pane", dir, ";", "set-option", "-w", "remain-on-exit", "on"}),
@@ -324,6 +345,7 @@ struct Attempt {
     }
     auto next = Clock::now();
     auto delay = 5ms;
+    std::time_t visited = 0;
     while (!stop()) {
       capture.check();
       if (!tty) {
@@ -347,9 +369,28 @@ struct Attempt {
       }
       if (Clock::now() >= next) {
         upload(false);
-        if (tty && checked(tmux(label, {"display-message", "-p", "#{pane_dead}"})) == "1" &&
-            !fs::exists(dir / "done"))
-          fail("terminal disappeared");
+        if (tty) {
+          auto view = screen(label);
+          if (view.dead && !fs::exists(dir / "done"))
+            fail("terminal disappeared");
+          if (turns) {
+            turns->poll();
+            auto free = [&] {
+              visited = std::max(visited, view.attached ? std::time(nullptr) : view.last_attached);
+              return !blocked && !fs::exists(dir / "done") && turns->finished(view, visited) &&
+                     (!visited || std::time(nullptr) - visited >= cfg.grace);
+            };
+            // Look again after asking the coordinator, which can take seconds.
+            if (free() && refresh() && !stop()) {
+              view = screen(label);
+              turns->poll();
+              if (free()) {
+                close_session();
+                return stop() ? 130 : 0;
+              }
+            }
+          }
+        }
         next = Clock::now() + 1s;
       }
       std::this_thread::sleep_for(delay);
@@ -387,8 +428,15 @@ struct Attempt {
         a = job["prompt"];
       else if (a == "--prompt={prompt}")
         a = "--prompt=" + job["prompt"];
+    if (!cfg.finish.empty())
+      turns = std::make_unique<Turns>(cfg.finish, dir, job["prompt"]);
     int rc = command(args, cfg.interactive, log);
     upload();
+    if (turns) {
+      turns->poll();
+      if (!stop() && !(detail = turns->failure()).empty())
+        return;
+    }
     detail = "exit " + to_string(rc);
     if (rc || stop()) {
       if (rc && !stop()) {
@@ -417,9 +465,11 @@ struct Attempt {
       g({"commit", "-q", "-m", "HQ assignment " + job["id"]});
     }
     auto candidate = g({"rev-parse", "HEAD"});
+    // Never complete or merge past what looks like a question to the user.
+    const bool question = turns && turns->question();
     if (candidate == job["base"]) {
-      detail = "exit 0";
-      state = Outcome::Completed;
+      detail = question ? "ended with a question, no changes" : "exit 0";
+      state = question ? Outcome::Review : Outcome::Completed;
       return;
     }
     state = Outcome::Review;
@@ -435,7 +485,9 @@ struct Attempt {
       else
         detail = "pushed " + job["branch"] + " for review";
     }
-    if (!cfg.merge || !ready())
+    if (question)
+      detail = "ended with a question, " + detail;
+    if (question || !cfg.merge || !ready())
       return;
     require(!cfg.check.empty(), "no check configured");
     require(clean(tree), "dirty candidate");
@@ -452,6 +504,61 @@ struct Attempt {
     require(git(".", {"rev-parse", "HEAD"}) == candidate, "verify target manually");
     state = Outcome::Completed;
     detail = "integrated " + candidate;
+  }
+  // Commit what an unfinished job left behind. The program is already gone, so
+  // this must work without its cooperation and despite a cancelled run.
+  void preserve(const string &why) {
+    if (!fs::exists(tree / ".git"))
+      return;
+    std::atomic_bool expired = false;
+    std::jthread timer([&](std::stop_token token) {
+      std::mutex mutex;
+      std::unique_lock lock(mutex);
+      std::condition_variable_any().wait_for(lock, token, 20s, [] { return false; });
+      expired = !token.stop_requested();
+    });
+    struct Guard {
+      const std::atomic_bool *old = cancel_git;
+      ~Guard() { cancel_git = old; }
+    } guard;
+    cancel_git = &expired;
+    try {
+      require(git(tree, {"rev-parse", "--symbolic-full-name", "HEAD"}) == "refs/heads/" + job["branch"],
+              "the agent switched branches");
+      if (!git(tree, {"status", "--porcelain", "--untracked-files=all"}).empty()) {
+        // A killed Git process leaves its lock behind.
+        fs::remove(tree / git(tree, {"rev-parse", "--git-path", "index.lock"}));
+        // Repository hooks and signing prompts must not block a rescue commit.
+        git(tree, {"-c", "core.hooksPath=/dev/null", "add", "-A", "--", "."});
+        git(tree, {"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "-q",
+                   "-m", "HQ assignment " + job["id"] + " " + why + ", INCOMPLETE work"});
+      }
+      if (git(tree, {"rev-parse", "HEAD"}) != job["base"])
+        detail += ", INCOMPLETE work committed to " + job["branch"];
+    } catch (const std::exception &e) {
+      detail += string(", work NOT committed and left in the worktree: ") + e.what();
+    }
+  }
+  // The agent's last message becomes the memo, word for word, unless it wrote one.
+  void report() {
+    if (!turns || !turns->done || disconnected ||
+        turns->message.find_first_not_of(" \t\r\n") == string::npos)
+      return;
+    auto body = turns->message;
+    if (body.size() > 60000) {
+      size_t end = 60000;
+      while (end && (body[end] & 0xC0) == 0x80)
+        --end;
+      body = body.substr(0, end) + "\n[HQ: message truncated]";
+    }
+    try {
+      std::ofstream(dir / "memo", std::ios::binary) << turns->message;
+      Client mail{cfg.mailbox, lease.project, job["mail"], {}};
+      if (mail.ask("show").at(0).at("memo").empty())
+        mail.ask("memo", {{"body", body}});
+    } catch (const std::exception &e) {
+      detail += string(", memo not sent (") + e.what() + "), see the memo file";
+    }
   }
   void run() {
     fs::create_directories(dir);
@@ -490,8 +597,10 @@ struct Attempt {
       } guard(cancelled);
       execute();
     } catch (const std::exception &e) {
-      if (uncertain)
+      if (uncertain) {
+        preserve("lost");
         throw;
+      }
       detail = detail.empty() ? e.what() : detail + ": " + e.what();
     }
     monitor.request_stop();
@@ -504,9 +613,14 @@ struct Attempt {
       state = Outcome::Stopped;
       detail = "worker interrupted or stop requested";
     }
+    if (state == Outcome::Failed || state == Outcome::Stopped)
+      preserve(status_name(state));
+    report();
     upload();
-    lease.ask("finish", {{"status", status_name(state)},
-                         {"detail", detail + " on " + lease.worker + " in " + dir.string()}});
+    detail += " on " + lease.worker + " in " + dir.string();
+    if (turns && !turns->reopen().empty())
+      detail += ", reopen in work/ with: " + turns->reopen();
+    lease.ask("finish", {{"status", status_name(state)}, {"detail", detail}});
   }
 };
 } // namespace
@@ -535,7 +649,15 @@ int pane(Args input) {
     Process job(args, fs::current_path(), {}, {}, {}, true, true, -1, true);
     bool paused = false;
     rc = 130;
+    // HQ saw the agent finish. Allow it a moment to exit by itself.
+    std::optional<Clock::time_point> closing;
     while (!stopped()) {
+      if (!closing && fs::exists(dir / "finish")) {
+        job.terminate();
+        closing = Clock::now() + 5s;
+      }
+      if (closing && Clock::now() >= *closing)
+        break;
       if (auto code = job.poll()) {
         rc = *code;
         break;
@@ -586,6 +708,17 @@ void worker(Client c, Options o) {
   cfg.github = o.flag("--github");
   cfg.interactive = o.flag("--interactive");
   cfg.mailbox = o.get("--mailbox");
+  cfg.grace = number(o.get("--detach-grace", env("HQ_DETACH_GRACE", "120")), 0, 604800);
+  // Known interactive agents wait for more input instead of exiting.
+  cfg.finish = o.get("--finish", "auto");
+  const Args known{"claude", "codex", "opencode"};
+  auto agent = [&](const string &s) { return std::find(known.begin(), known.end(), s) != known.end(); };
+  require(cfg.finish == "auto" || cfg.finish == "off" || agent(cfg.finish),
+          "--finish needs auto, off, claude, codex or opencode");
+  if (cfg.finish == "auto" && !cfg.cmd.empty())
+    cfg.finish = fs::path(cfg.cmd.front()).filename();
+  if (!cfg.interactive || !agent(cfg.finish))
+    cfg.finish.clear();
   require(!cfg.github || (!cfg.merge && c.host.empty()), "--github needs a local worker without --auto-merge");
   if (!c.host.empty()) {
     require(!cfg.merge, "remote integration requires local review");

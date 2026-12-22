@@ -6,6 +6,9 @@ umask 077
 repo=$(realpath "${1:?repository}")
 project=${2:?project}
 prefix=${3:?ssh-prefix}
+# Seconds a finished session stays open after the last person detached.
+grace=${HQ_DETACH_GRACE:-120}
+[[ $grace =~ ^[0-9]{1,5}$ ]]
 [[ $project =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $prefix =~ ^hq-[a-zA-Z0-9_.-]+$ ]]
 [[ $repo =~ ^/[a-zA-Z0-9_./-]+$ && $HOME =~ ^/[a-zA-Z0-9_./-]+$ ]]
 [[ $(git -C "$repo" config --local --get hq.project) == "$project" ]]
@@ -37,11 +40,12 @@ Environment=PATH=$PATH
 Environment=HQ_MIN_DISK_MIB=2048 HQ_MIN_FREE_MIB=1024
 Environment=HQ_MAX_LOAD=$(nproc)
 Environment=TERM=xterm-256color
+Environment=HQ_DETACH_GRACE=$grace
 UMask=0077
 ExecStart=$bin worker --project $project --connect $prefix-$role --mailbox $prefix-mail --name laptop-$role --agent $role --interactive $tags --concurrency 3 --machine-slots 9 --gpu-slots 1 -- $program
 Restart=always
 RestartSec=10
-TimeoutStopSec=40
+TimeoutStopSec=60
 KillMode=mixed
 
 [Install]
