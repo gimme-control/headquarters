@@ -283,6 +283,25 @@ Upgrade the coordinator before workers. Worker slots reuse an ordered SSH sessio
 
 Data commands accept `--json` and emit arrays of objects with string values. Empty strings represent missing values. Diagnostics go to stderr and command errors return nonzero. Text fields are limited to 64 KiB. Logs stream raw bytes or JSON with hex chunks, ordered by log ID. The coordinator checks contiguous 64-bit byte offsets and rejects conflicting duplicates. Treat output as untrusted terminal data. Keep secrets out of prompts, output and terminal sessions.
 
+## How interactive jobs finish
+
+Claude, Codex and OpenCode wait for more input when their turn ends. For an `--interactive` worker HQ learns from the agent itself that it has finished, asks it to exit, saves its last message as the memo (unless the agent wrote one), commits and moves the job to review or completed.
+
+| Agent | Finish signal, for this session only |
+| --- | --- |
+| Claude | Stop, StopFailure, UserPromptSubmit, PreToolUse and idle Notification hooks in a generated file passed with `--settings`. Your own hooks still run. |
+| Codex | `-c notify=...`, which replaces a `notify` program of your own in these jobs. The thread's file in `~/.codex/sessions` is read for errors and later turns. Runs with `--no-daemon`. |
+| OpenCode | A generated plugin passed with `OPENCODE_CONFIG_CONTENT`. Runs with `--standalone`. |
+
+A session stays open while someone is attached, while the job is blocked, while the agent waits for an answer or permission, and while its background agents, commands or scheduled wakeups are active. A background server that never exits therefore keeps the job open until you stop it.
+
+* `--detach-grace SECONDS` or `HQ_DETACH_GRACE`, default 120: how long a finished session stays open after the last person detaches. `laptop-service.sh` writes the variable into the services.
+* `--finish auto|off|claude|codex|opencode`, default auto: auto goes by the program's file name. Name the agent if the file is called something else. The program must be the agent itself, not a wrapper that rejects extra arguments.
+* A last message that ends in a question mark puts the job in review with "ended with a question", never in completed, and blocks `--auto-merge`. This is a guess from the text. It misses questions followed by more text.
+* A job that is stopped, interrupted, timed out or failed has its nonignored changes committed to the job branch with "INCOMPLETE work" in the commit message and the job detail. Repository hooks and signing are skipped for that commit. If it cannot be made, the detail says so and the worktree keeps the files.
+* The job detail has the command that reopens the closed conversation. Run it in the job's `work` folder.
+* Claude with `disableAllHooks` or `allowManagedHooksOnly` sends no signal. Such jobs still need `/exit`.
+
 ## Results and recovery
 
 * Each attempt creates a unique branch and `$HQ_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `runs ID` and `logs ID --run RUN` for history.

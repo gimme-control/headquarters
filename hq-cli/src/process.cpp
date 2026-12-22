@@ -159,6 +159,10 @@ void Process::pause(bool paused) {
   if (kill(-impl->pid, paused ? SIGSTOP : SIGCONT) && errno != ESRCH)
     fail(strerror(errno));
 }
+void Process::terminate() {
+  require(impl->group && !impl->result, "no active process group");
+  kill(-impl->pid, SIGTERM);
+}
 int terminal(const Args &args) {
   return Process(args, fs::current_path(), {}, {}, {}, true).wait();
 }

@@ -165,6 +165,7 @@ DB &database() {
   }();
   return *db;
 }
+} // namespace
 string quote(const string &s) {
   const char *hex = "0123456789abcdef";
   string out = "\"";
@@ -181,6 +182,7 @@ string quote(const string &s) {
   }
   return out + '"';
 }
+namespace {
 void tags(const string &s) {
   if (s.empty())
     return;
@@ -648,6 +650,35 @@ string decode(const string &s) {
   for (size_t i = 0; i < s.size(); i += 2)
     out += char(16 * nibble(s[i]) + nibble(s[i + 1]));
   return out;
+}
+// Reduce a Claude hook, Codex notify or Codex rollout entry to the fields Turns needs.
+Row turn_event(const string &payload) {
+  if (payload.empty())
+    return {{"event", ""}};
+  auto row = codec().query(R"SQL(SELECT
+    CASE coalesce(json_extract(:s,'$.hook_event_name'),json_extract(:s,'$.type'))
+      WHEN 'Stop' THEN 'stop' WHEN 'agent-turn-complete' THEN 'stop'
+      WHEN 'StopFailure' THEN 'error' WHEN 'UserPromptSubmit' THEN 'busy'
+      WHEN 'PreToolUse' THEN CASE WHEN json_extract(:s,'$.agent_id') IS NULL THEN 'busy' ELSE '' END
+      WHEN 'Notification' THEN CASE json_extract(:s,'$.notification_type')
+        WHEN 'idle_prompt' THEN 'idle' ELSE '' END
+      WHEN 'event_msg' THEN CASE
+        WHEN json_extract(:s,'$.payload.type') != 'task_complete' THEN 'busy'
+        WHEN json_extract(:s,'$.payload.error') IS NULL THEN 'stop' ELSE 'error' END
+      ELSE '' END AS event,
+    coalesce(json_extract(:s,'$.session_id'),json_extract(:s,'$."thread-id"'),'') AS session,
+    coalesce(json_extract(:s,'$.last_assistant_message'),
+             json_extract(:s,'$."last-assistant-message"'),
+             json_extract(:s,'$.payload.error.message'),'') AS message,
+    coalesce(json_extract(:s,'$.error'),'') AS error,
+    coalesce(json_extract(:s,'$."input-messages"[0]'),'') AS prompt,
+    (SELECT count(*) FROM json_each(:s,'$.background_tasks')
+       WHERE coalesce(json_extract(value,'$.status'),'') NOT IN
+         ('completed','failed','killed','stopped','cancelled'))
+    + (SELECT count(*) FROM json_each(:s,'$.session_crons')) AS pending)SQL", {{"s", payload}}).at(0);
+  for (auto &[key, value] : row)
+    std::erase(value, '\0');
+  return row;
 }
 string nonce() { return codec().query("SELECT lower(hex(randomblob(24))) AS value")[0]["value"]; }
 string json(const Row &row) {
