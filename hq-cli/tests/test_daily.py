@@ -36,6 +36,8 @@ What fixers must match. Anything not listed is free, including exact wording.
           | laptop asks the routed coordinator through `hq` or `hq-cli` on PATH
   32      | doctor --json has a field with "backup" in its name. backup-timer.sh runs
           | `loginctl enable-linger`
+  all     | tests move the clock through runs.expires, runs.finished and workers.seen in SQLite,
+          | and lose results by the protocol's `finish` operation
 """
 
 import concurrent.futures
@@ -324,6 +326,8 @@ class Daily(Base):
     def oracle_job(self, act="", job=True):
         """Oracle with fake sudo, systemd and agents. Returns a function that runs the queue."""
         self.oracle("")
+        self.git("fetch", "-q", "origin")
+        self.git("branch", "-q", "--set-upstream-to=origin/main")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
         agents = self.tmp / "agents"
         (agents / "jobs").mkdir(parents=True)
@@ -552,14 +556,13 @@ class Daily(Base):
     @unfixed
     def test_05_upgrade_waits_for_running_jobs(self):
         self.assertEqual(self.install_laptop(BUSY)[0], 0)
-        self.git("config", "hq.connect", "hq-demo-human")
         self.flag("active")
-        self.hq("--local", "assign", "x", "--agent", "claude")
+        self.hq("assign", "x", "--agent", "claude")
         self.start_laptop()
         self.busy()
         (self.tmp / "systemctl").unlink()
         env = {k: v for k, v in self.env.items() if k != "HQ_HOME"}
-        env.update(HOME=str(self.user), PATH=f"{self.user}/.local/bin:/usr/bin:/bin")
+        env.update(HOME=str(self.user), PATH=f"{self.user}/.local/bin:/usr/bin:/bin", HQ_CONNECT="hq-demo-human")
         upgrade = self.start(HQ, "upgrade", env=env)
 
         def restarts():
@@ -849,12 +852,12 @@ final = 'answered ' + input()
 
     @unfixed
     def test_22_low_resources_are_reported(self):
-        shim = self.tmp / "load"
-        subprocess.run(["cc", "-shared", "-fPIC", "-xc", "-", "-o", shim], check=True, text=True,
+        subprocess.run(["cc", "-shared", "-fPIC", "-xc", "-", "-o", self.tmp / "load"], check=True, text=True,
                        input="int getloadavg(double *a, int n) { while (n--) a[n] = 99; return 3; }")
         self.hq("assign", "x")
-        for word, env in (("memory", {"HQ_MIN_FREE_MIB": "2147483647"}), ("disk", {"HQ_MIN_DISK_MIB": "2147483647"}),
-                          (r"\bload\b|\bcpu\b", {"HQ_MAX_LOAD": "2", "LD_PRELOAD": str(shim)})):
+        high_load = dict(HQ_MAX_LOAD="2", LD_PRELOAD="../load", ASAN_OPTIONS="verify_asan_link_order=0")
+        for word, env in (("memory", dict(HQ_MIN_FREE_MIB="2147483647")), ("disk", dict(HQ_MIN_DISK_MIB="2147483647")),
+                          (r"\bload\b|\bcpu\b", high_load)):
             worker = self.local("exit()", env=self.env | env)
             with self.finding:
                 self.wait(word, lambda word=word: re.search(word, self.say("workers")[1] + self.outcome(), re.I), 6)
@@ -1252,7 +1255,7 @@ for op in ('assign x', 'stop 2', 'retry 2', 'send 2 x', 'resume 2 x', 'resolve 2
 
     def test_security_oracle_agent_gets_no_credentials(self):
         self.env.update(GITHUB_TOKEN="ghp_private", SSH_AUTH_SOCK="/private/sock")
-        self.oracle_job("print(dict(os.environ), flush=True)")()
+        self.oracle_job("say(str(dict(os.environ)))")()
         self.assertEqual(self.show()["status"], "completed")
         mail, lease = self.sql("SELECT mail, token FROM runs")[0]
         # Any local user can read another process's arguments.
@@ -1273,7 +1276,8 @@ for op in ('assign x', 'stop 2', 'retry 2', 'send 2 x', 'resume 2 x', 'resolve 2
         cases = [(worker, op, dict(request, worker="laptop-a")) for op in ops]
         cases += [(mailbox, op, request) for op in ops]
         # One job's mailbox used on another job, and as a lease.
-        cases += [(mailbox, op, dict(request, token=jobs[0]["mail"])) for op in ops if op not in ("list", "show", "inbox")]
+        cases += [(mailbox, op, dict(request, token=jobs[0]["mail"]))
+                  for op in ops if op not in ("list", "show", "inbox")]
         cases += [(mailbox, op, dict(token=jobs[n]["token"], worker=w, status="failed", detail="x"))
                   for op in ("beat", "finish") for n, w in enumerate(("laptop-a", "laptop-b"))]
         cases += [(worker, "claim", dict(claim, worker="laptop-b")), (worker, "claim", dict(claim, worker="oracle")),
@@ -1319,9 +1323,9 @@ for op in ('assign x', 'stop 2', 'retry 2', 'send 2 x', 'resume 2 x', 'resolve 2
             self.assertLess(min(times), budget, command)
 
 
-# Seconds, best of three. First measured: 3 to 7 ms each, and 0.23 s for the full list.
+# Seconds, best of three. First measured: 3 to 8 ms each, and 54 ms for the full list.
 SPEED = ((.3, ("list", "--limit", "20")), (.3, ("inbox", "--limit", "20")), (.3, ("status",)), (.3, ("assign", "x")),
-         (.3, ("show", "5000")), (.3, ("logs", "5000", "--tail", "3000")), (3, ("list",)))
+         (.3, ("show", "5000")), (.3, ("logs", "5000", "--tail", "3000")), (1, ("list",)))
 
 SWITCH = ("git('checkout', '-q', {}); git('add', '.'); git('commit', '-qm', 'agent'); "
           "open('later', 'w').write('more')")
