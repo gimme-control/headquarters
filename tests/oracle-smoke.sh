@@ -34,7 +34,7 @@ sudo -n systemd-run --quiet --wait --pipe --collect --unit="$unit" \
   --uid="$(id -un)" --working-directory="$PWD" \
   --setenv=ORC_HOME="$ORC_HOME" --setenv=ORACLE_UNIT="$unit.service" \
   --setenv=HOME="$HOME" --setenv=PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-  "$orc" worker --local --name oracle --agent claude,codex --drain --github --timeout 90 -- bash "$base/job"
+  "$orc" worker --local --name oracle --agent claude,codex --drain --push --timeout 90 -- bash "$base/job"
 "$orc" show 1
 "$orc" logs 1
 branch=$("$orc" --json show 1 | python3 -c 'import json,sys; x=json.load(sys.stdin)[0];assert x["status"]=="review" and x["memo"]=="passed" and "pushed" in x["detail"];print(x["branch"])')

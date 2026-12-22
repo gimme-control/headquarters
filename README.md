@@ -7,6 +7,8 @@ then reports back. You read the report, ask questions, and merge what is good.
 You never wait for one agent before starting the next.
 
 ```sh
+orc login ubuntu@192.0.2.1           # your server, once per computer
+orc init                             # once per project, like git init
 orc run "Add tests for the parser"   # an agent starts on it
 orc inbox                            # reports, what needs you first
 orc show 12                          # read one
@@ -15,6 +17,11 @@ orc merge 12                         # take it
 ```
 
 ## Commands
+
+| Set up | |
+| --- | --- |
+| `orc login USER@SERVER` | Use a server |
+| `orc init` | Use orc in this repository |
 
 | Start | |
 | --- | --- |
@@ -39,10 +46,11 @@ orc merge 12                         # take it
 | `orc merge ID` | Merge into your current branch and close the job |
 | `orc close ID` | Finish without merging. The branch stays |
 
-`orc help COMMAND` explains one command. `orc help --all` adds setup and maintenance.
+`orc help COMMAND` explains one command. `orc help --all` adds the rest.
 
 `run` takes `--agent claude` or `--agent codex`, and `--machine NAME` to choose where.
-A job starts from a commit, so commit your changes first. `merge` works or changes
+A job starts from your current commit, so commit your changes first. You do not have to
+push it anywhere. `merge` works or changes
 nothing, and never pushes.
 
 ## Install
@@ -57,25 +65,32 @@ cmake --build build -j
 cmake --install build --prefix ~/.local
 ```
 
-## Set up a project
+## Set up
 
 ```sh
+orc login ubuntu@192.0.2.1   # once per computer
 cd my-project
-orc init --project my-project
-orc worker --agent claude -- claude -p --permission-mode acceptEdits '{prompt}'
+orc init                     # once per project
 ```
 
-Leave the worker running and use `orc run --agent claude "..."` from another terminal.
-Agents can also run on a server that keeps going while your laptop is off. See
-[docs/operations.md](docs/operations.md).
+`login` needs a server you can reach with `ssh` without a password, with sudo there. It
+installs orc on it. Agents keep working while your laptop is off. After you upgrade orc,
+run `orc login` with the same server again.
+
+No server? Skip `login`. `orc init` then runs the agents you have on this computer.
+
+More in [docs/operations.md](docs/operations.md).
 
 ## How it works
 
 - One SQLite database holds jobs, messages and output. Nothing is lost when an agent exits.
-- Workers on any machine pick up jobs over SSH. A dropped connection does not stop a job.
+- The server keeps a git repository for each project. `run` pushes your commit to it and
+  `diff` and `merge` fetch from it. GitHub is not involved.
+- A dropped connection does not stop a job.
 - Every attempt has its own worktree and an `orc/...` branch. A stopped or failed job
   keeps its files.
-- Agents run with your permissions unless you isolate them. Give jobs only to agents you trust.
+- On the server, agents run as their own user without sudo or your keys. On your own
+  computer they run with your permissions. Give jobs only to agents you trust.
 
 ## Test
 

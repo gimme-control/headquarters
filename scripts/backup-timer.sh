@@ -15,7 +15,7 @@ if (( $# )); then
   root=$root/orc-projects/$1
   state=$root/state
 fi
-[[ -f $state/orc.sqlite3 ]] || die "no database at $state. Register the project first."
+[[ -f $state/orc.sqlite3 ]] || die "no database at $state. Run orc init first."
 if [[ $when == weekly ]]; then
   job="gc --days 30 --worktrees --outputs --archive-dir \"$root/orc-archives\""
 fi
@@ -27,8 +27,8 @@ lingers || loginctl enable-linger "$me" || sudo -n loginctl enable-linger "$me" 
 lingers || die "timers would stop at logout. Run: sudo loginctl enable-linger $me"
 
 dir=$HOME/.config/systemd/user
-mkdir -p "$dir" "$HOME/.local/lib/orc"
-install -m700 "$(dirname "$0")/maintenance.py" "$HOME/.local/lib/orc/maintenance.py"
+mkdir -p "$dir"
+tool=$(dirname "$(realpath "$0")")/maintenance.py
 cat > "$dir/$unit.service" <<UNIT
 [Unit]
 Description=Orc $when maintenance
@@ -36,7 +36,7 @@ Description=Orc $when maintenance
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=/usr/bin/python3 %h/.local/lib/orc/maintenance.py --home "$state" $job
+ExecStart=/usr/bin/python3 "$tool" --home "$state" $job
 UNIT
 cat > "$dir/$unit.timer" <<UNIT
 [Unit]

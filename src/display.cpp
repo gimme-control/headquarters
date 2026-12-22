@@ -843,9 +843,9 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
                      "check the worker service on that machine", false});
   if (get(info, "build_match") == "no") {
     const string there = clean(get(info, "version"), false);
-    notes.push_back({there == ORC_VERSION ? "The coordinator runs a different build of orc " + there
-                                         : "The coordinator runs orc " + there + ", this is orc " ORC_VERSION,
-                     "upgrade orc on the coordinator, then run orc doctor", false});
+    notes.push_back({there == ORC_VERSION ? "The server runs a different build of orc " + there
+                                         : "The server runs orc " + there + ", this is orc " ORC_VERSION,
+                     "orc login " + clean(v.coordinator, false), false});
   }
   const long disk = to_long(get(info, "disk_free_bytes"), -1);
   if (doctor) {
@@ -857,15 +857,15 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
     if (get(info, "backup") == "never" || get(info, "backup") == "STALE")
       notes.push_back({get(info, "backup") == "never" ? "This database has never been backed up"
                                                       : "The last backup is " + ago(get(info, "last_backup"), now_seconds()),
-                       "run scripts/backup-timer.sh on the coordinator", true});
+                       "run orc init again", true});
     if (disk >= 0 && disk < (1L << 30))
-      notes.push_back({"Only " + bytes_text(disk) + " free on the coordinator's disk",
+      notes.push_back({"Only " + bytes_text(disk) + " free on the server's disk",
                        "free space or archive old runs (scripts/maintenance.py gc)", true});
   }
   bool bad = false;
   for (const auto &n : notes)
     bad = bad || n.bad;
-  const string where = v.coordinator == "local" ? "local database" : "coordinator " + clean(v.coordinator, false);
+  const string where = v.coordinator == "local" ? "this computer" : clean(v.coordinator, false);
   out << paint(st, "1", clean(v.project, false)) << dot << where << dot
       << (bad ? paint(st, "1;33", "needs attention") : paint(st, "32", "healthy")) << '\n';
   for (const auto &n : notes) {
@@ -980,6 +980,8 @@ void render_ack(std::ostream &out, const Style &st, const View &v, const Rows &r
     else
       out << "Queued job " << n << ": "
           << fit(title_of(get(v.request, "prompt"), st.unicode), std::max(20, st.width - 20), st.unicode) << '\n';
+    if (!v.note.empty())
+      out << "  " << paint(st, "33", v.note) << '\n';
     warn();
     if (st.tty)
       out << paint(st, "2", "Follow it: orc show " + n + "  or  orc output " + n + " --follow") << '\n';
@@ -1008,9 +1010,13 @@ void render_ack(std::ostream &out, const Style &st, const View &v, const Rows &r
   else if (op == "reply")
     out << "Posted to " << (id.empty() ? "this job" : "job " + id) << "'s thread.\n";
   else if (op == "init") {
-    out << "This checkout is now Orc project " << clean(v.project, false)
-        << (v.coordinator == "local" ? string(" (local database)") : " (coordinator " + clean(v.coordinator, false) + ")")
+    const bool here = v.coordinator == "local";
+    out << "Project " << clean(v.project, false) << " is ready. Its jobs run on "
+        << (here ? "this computer" : clean(v.coordinator, false)) << (!here && v.shown == 1 ? " and this computer" : "")
         << ".\n";
+    if (v.shown == 2)
+      out << "Nothing runs jobs on this computer yet. Start a worker yourself, for example:\n"
+          << "  orc worker --agent claude -- claude -p --permission-mode acceptEdits '{prompt}'\n";
     if (st.tty)
       out << paint(st, "2", "Next: orc run \"describe the task\"") << '\n';
   } else
@@ -1037,9 +1043,9 @@ Hint explain(const string &m, const ErrorContext &e) {
     return {"'" + clean(typo, false) + "' is not an orc command.", "orc " + near, "did you mean"};
   }
   if (has("this folder is not an Orc project"))
-    return {"This folder is not an Orc project yet.", "orc init --project NAME   (in the Git checkout)"};
+    return {"This folder is not an Orc project yet.", "orc init"};
   if (has("unknown project"))
-    return {"The coordinator does not know project " + project + ".", "orc init --project " + (project.empty() ? "NAME" : project)};
+    return {"The server does not know project " + project + ".", "orc init"};
   if (has("assignment not found"))
     return {"Job " + id + " not found in project " + project + ".", "orc log"};
   if (has("run not found")) {
@@ -1064,9 +1070,15 @@ Hint explain(const string &m, const ErrorContext &e) {
     return {"Job " + id + " is not queued or running, so there is nothing to stop.", "orc show " + id};
   if (has("already active"))
     return {"Job " + id + " is still active.", "orc stop " + id + ", then retry once it has stopped"};
-  if (has("no SSH login for Oracle jobs"))
-    return {"Attaching to an Oracle job uses your own SSH login to that server, and none is set for this checkout.",
-            "git config --local orc.oracleLogin SSH_ALIAS"};
+  if (m == "not logged in")
+    return {"This computer is not logged in to a server.", "orc login USER@SERVER"};
+  if (m == "not a Git repository")
+    return {"This folder is not a Git repository.", "git init"};
+  if (m == "no commit yet")
+    return {"This repository has no commit yet, and jobs start from one.", "git add . && git commit -m \"First commit\""};
+  if (has("name taken: "))
+    return {"Another repository already uses the name " + clean(m.substr(m.find(": ") + 2), false) + ".",
+            "orc init OTHER-NAME"};
   if (has("open in orc attach"))
     return {"Job " + id + " is open in orc attach. Leave that session first.", "orc show " + id};
   if (m == "no live run")
@@ -1095,9 +1107,9 @@ Hint explain(const string &m, const ErrorContext &e) {
       has("unexpected command") || has("invalid number"))
     return {capitalize(clean(m, false)), usage_of(e.op), "usage"};
   if (has("invalid base"))
-    return {"--base takes latest, submitted or a full commit hash.", "orc help run"};
+    return {"Git does not know the commit " + clean(m.substr(m.find(": ") + 2), false) + ".", "orc help run"};
   if (has("SSH coordinator") || has("SSH request") || has("SSH response") || has("oversized SSH"))
-    return {capitalize(clean(m, false)), "orc context   (shows the coordinator, then check that ssh to it works)"};
+    return {capitalize(clean(m, false)), "orc login   (shows your server, then check that ssh to it works)"};
   if (has("has ever joined")) {
     string s = m.substr(0, m.find(", see orc workers"));
     return {capitalize(clean(s, false)), "orc workers"};
@@ -1109,9 +1121,9 @@ Hint explain(const string &m, const ErrorContext &e) {
   if (has("cannot read Orc configuration"))
     return {"Cannot read this folder's Orc settings.", "run orc inside the Git checkout, or pass --project NAME"};
   if (has("unknown operation"))
-    return {"The coordinator does not understand '" + op + "'. It may run an older orc.", "orc doctor"};
+    return {"The server does not understand '" + op + "'. It may run an older orc.", "orc doctor"};
   if (has("upgrade coordinator"))
-    return {capitalize(clean(m, false)), "upgrade orc on the coordinator"};
+    return {capitalize(clean(m, false)), "run orc login again"};
   return {capitalize(clean(m, false)), ""};
 }
 
@@ -1451,13 +1463,23 @@ string span(long s) {
 
 const std::vector<Command> &commands() {
   static const std::vector<Command> list = {
+      {"login", "Set up", "[USER@SERVER]", "Use a server, once per computer", "orc login [USER@SERVER]",
+       "Needs SSH to it without a password. Installs or updates orc there, so repeat it after an upgrade.\n"
+       "On its own it shows the server. Without one, jobs run on this computer.",
+       "orc login ubuntu@192.0.2.1"},
+      {"init", "Set up", "[NAME]", "Use orc in this Git repository, once per project",
+       "orc init [NAME] [--laptop] [--local]",
+       "NAME is the folder's name unless you give one.\n"
+       "  --laptop   run jobs on this computer too, not only on the server\n"
+       "  --local    do not use the server",
+       "orc init"},
       {"run", "Start", "PROMPT", "Give an agent a job, in its own worktree and branch",
-       "orc run [--agent NAME] [--machine NAME] [--base latest|submitted|SHA]\n"
+       "orc run [--agent NAME] [--machine NAME] [--base COMMIT]\n"
        "        [--requires TAG,TAG] [--request-id KEY] [--private] PROMPT",
        "Uncommitted changes are not included. Put a prompt that starts with a dash after --.\n"
        "  --agent NAME       claude, codex, opencode or any agent a worker offers\n"
        "  --machine NAME     run on that machine, for example oracle or laptop\n"
-       "  --base WHICH       latest default branch, the submitted commit, or a full SHA\n"
+       "  --base COMMIT      start from another commit or branch, not your current one\n"
        "  --requires TAGS    every tag must match the worker, for example gpu,cuda\n"
        "  --request-id KEY   repeat a lost submission safely with the same key\n"
        "  --private          hide the job from other jobs' mailboxes",
@@ -1470,7 +1492,7 @@ const std::vector<Command> &commands() {
        "Running orc on its own in a project shows the same summary.", "orc status"},
       {"inbox", "Look", "[--limit N]", "Reports from agents, what needs you first", "orc inbox [--limit N] [--all]",
        "Blocked questions come first, then jobs ready for review, then recent memos.\n"
-       "  --all   every project in this coordinator's database",
+       "  --all   every project in this database",
        "orc inbox"},
       {"log", "Look", "[--limit N]", "All jobs, newest first", "orc log [--limit N]",
        "A terminal shows the newest 20. Piped output and --json list every job unless --limit is given.",
@@ -1480,7 +1502,7 @@ const std::vector<Command> &commands() {
        "  --verbose   include sessions, commits and internal fields",
        "orc show 12"},
       {"diff", "Look", "ID", "What the job changed", "orc diff ID [--stat]",
-       "Compares the job's branch with the commit it started from. Fetches the branch from origin if needed.\n"
+       "Compares the job's branch with the commit it started from. Gets the branch from the server if needed.\n"
        "  --stat   only the files and how much changed",
        "orc diff 12"},
       {"output", "Look", "ID", "What the agent printed", "orc output ID [--follow] [--raw] [--run RUN] [--tail BYTES]",
@@ -1495,10 +1517,9 @@ const std::vector<Command> &commands() {
        "Shows a laptop job's terminal read-only, and follows the log of any other job.", "orc watch 12"},
       {"attach", "Look", "ID", "Take over an agent's terminal", "orc attach ID [--yes]",
        "On the laptop, press Ctrl-b then d to leave the job running.\n"
-       "On Oracle, this stops an unattended run, reopens its conversation with its files and saves your\n"
-       "changes to the job's branch when you leave. It uses your own SSH login:\n"
-       "  git config --local orc.oracleLogin SSH_ALIAS\n"
-       "  --yes   stop a running Oracle job without asking",
+       "On the server, this stops an unattended run, reopens its conversation with its files and saves your\n"
+       "changes to the job's branch when you leave.\n"
+       "  --yes   stop a running server job without asking",
        "orc attach 12"},
       {"reply", "Decide", "ID TEXT", "Answer an agent that is waiting for you", "orc reply ID TEXT",
        "If the job is not waiting, this only saves a note on it. The agent is not told.\n"
@@ -1522,24 +1543,20 @@ const std::vector<Command> &commands() {
        "orc workers"},
       {"doctor", "More", "", "Check database, disk and build compatibility", "orc doctor [--verbose]", "",
        "orc doctor"},
-      {"context", "More", "", "Which project and coordinator this folder uses", "orc context",
+      {"context", "More", "", "Which project and server this folder uses", "orc context",
        "Works offline.", "orc context"},
       {"version", "More", "", "Version of this orc", "orc version [--verbose]", "", "orc version"},
-      {"capabilities", "More", "", "What the coordinator supports", "orc capabilities", "", "orc capabilities"},
-      {"init", "Setup", "--project NAME", "Make this checkout an Orc project",
-       "orc init --project NAME [--connect SSH_ALIAS | --local]",
-       "Saves the project name in local Git config and records this checkout for the plugin.",
-       "orc init --project my-app --connect oracle-human"},
-      {"worker", "Setup", "-- PROGRAM", "Run jobs on this machine, usually as a service",
+      {"capabilities", "More", "", "What the server supports", "orc capabilities", "", "orc capabilities"},
+      {"worker", "Services", "-- PROGRAM", "Run jobs on this machine, usually as a service",
        "orc worker [--name NAME] [--agent NAMES] [--tags TAGS] [--concurrency N] [--once]\n"
-       "          [--interactive] [--host SSH_ALIAS] [--drain] [--github] [--timeout SECONDS]\n"
+       "          [--interactive] [--host SSH_ALIAS] [--drain] [--push] [--timeout SECONDS]\n"
        "          [--log-bytes N] [--machine-slots N] [--gpu-slots N]\n"
-       "          [--connect ALIAS --mailbox ALIAS] [--auto-merge --check PROGRAM] -- PROGRAM ARGS...",
+       "          [--connect USER@SERVER] [--auto-merge --check PROGRAM] -- PROGRAM ARGS...",
        "An argument that is exactly {prompt} becomes the job's prompt.",
        "orc worker --name laptop --agent sim -- python3 experiment.py {prompt}"},
-      {"serve", "Setup", "", "Coordinator end of an SSH connection",
+      {"serve", "Services", "", "Server end of an SSH connection",
        "orc serve [--worker NAME | --mailbox] [--project NAME]",
-       "Used in SSH forced commands. Reads one JSON request per line.", "orc serve --mailbox --project my-app"},
+       "orc uses it over SSH. Reads one JSON request per line.", "orc serve --mailbox --project my-app"},
       {"memo", "Inside a job", "TEXT", "Save this job's current summary for the human", "orc memo [ID] TEXT",
        "The memo is what the human reads in orc inbox and orc show.", "\"$ORC_BIN\" memo \"Done: tests pass\""},
   };
@@ -1595,9 +1612,9 @@ void print_help(std::ostream &out, const Style &st, const string &topic, bool al
   };
   say("orc hands work to coding agents. Each gets its own worktree and branch, and reports back. You read, "
       "question and merge.");
-  std::vector<const char *> groups{"Start", "Look", "Decide"};
+  std::vector<const char *> groups{"Set up", "Start", "Look", "Decide"};
   if (all)
-    groups.insert(groups.end(), {"More", "Setup", "Inside a job"});
+    groups.insert(groups.end(), {"More", "Services", "Inside a job"});
   for (const char *g : groups) {
     out << '\n' << paint(st, "1", g) << '\n';
     const int room = st.width - 24;
@@ -1614,7 +1631,7 @@ void print_help(std::ostream &out, const Style &st, const string &topic, bool al
   }
   out << '\n';
   if (all)
-    say("Options: --json  --project NAME  --connect SSH_ALIAS  --local  --verbose");
+    say("Options: --json  --project NAME  --local  --verbose");
   say(all ? "orc help COMMAND explains one command."
           : "orc help COMMAND explains one command. orc help --all lists setup and maintenance too.");
 }
@@ -1656,7 +1673,7 @@ void render(std::ostream &out, const Style &st, const View &v, const Rows &rows)
   else if (op == "context") {
     const Row info = rows.empty() ? Row{} : rows.front();
     out << paint(st, "2", "Project      ") << clean(get(info, "project"), false) << '\n'
-        << paint(st, "2", "Coordinator  ") << clean(get(info, "coordinator"), false) << '\n';
+        << paint(st, "2", "Server       ") << (get(info, "coordinator") == "local" ? "this computer" : clean(get(info, "coordinator"), false)) << '\n';
   } else if (op == "capabilities")
     render_pairs(out, st, rows);
   else
@@ -1675,7 +1692,7 @@ void render_version(std::ostream &out, const Style &st) {
 
 void render_intro(std::ostream &out, const Style &st) {
   out << "This folder is not an Orc project.\n"
-      << "  " << pad("Make it one:", 16) << "orc init --project NAME\n"
+      << "  " << pad("Make it one:", 16) << "orc init\n"
       << "  " << pad("Use another:", 16) << "orc status --project NAME\n\n";
   print_help(out, st, "");
 }

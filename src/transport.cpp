@@ -38,8 +38,8 @@ class Channel {
   }
 
 public:
-  const string host;
-  explicit Channel(const string &alias) : host(name(alias)) {
+  const string host, project;
+  Channel(const string &alias, const string &p) : host(name(alias)), project(name(p)) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair))
       fail(strerror(errno));
@@ -52,8 +52,10 @@ public:
               "-oServerAliveInterval=5",
               "-oServerAliveCountMax=2",
               host,
-              "orc",
-              "serve"};
+              ".local/bin/orc",
+              "serve",
+              "--project",
+              project};
     child = std::make_unique<Process>(args, fs::current_path(), Environment{}, fs::path{},
                                       fs::path{}, false, false, remote.fd);
   }
@@ -93,9 +95,9 @@ public:
 };
 } // namespace
 
-Rows exchange_ssh(const string &host, const string &op, const string &request) {
+Rows exchange_ssh(const string &host, const string &project, const string &op, const string &request) {
   thread_local std::unique_ptr<Channel> channel;
-  if (channel && channel->host != host)
+  if (channel && (channel->host != host || channel->project != project))
     channel.reset();
   try {
     // Only an error the coordinator wrote itself is an answer. Anything else,
@@ -104,7 +106,7 @@ Rows exchange_ssh(const string &host, const string &op, const string &request) {
     Rows rows;
     try {
       if (!channel)
-        channel = std::make_unique<Channel>(host);
+        channel = std::make_unique<Channel>(host, project);
       auto response = channel->exchange(request);
       if (response.front() == '{')
         refused = {{"error", parse(response).at("error")}};

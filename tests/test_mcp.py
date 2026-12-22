@@ -269,25 +269,14 @@ class MCPTest(unittest.TestCase):
             job.result(20)
         self.assertIn("completed", c.tool("show", id=1))
 
-    def test_machine_and_latest_commit(self):
-        origin = str(self.tmp / "origin.git")
-        self.sh("git", "clone", "-q", "--bare", self.repo, origin)
-        self.sh("git", "remote", "add", "origin", origin)
-        self.sh("git", "fetch", "-q", "origin")
-        self.sh("git", "branch", "-q", "-u", "origin/main")
-        self.sh("git", "commit", "-q", "--allow-empty", "-m", "newer")
-        self.sh("git", "push", "-q", "origin", "main")
+    def test_machine_and_commit(self):
         newest = self.sh("git", "rev-parse", "HEAD").decode().strip()
-        self.sh("git", "reset", "-q", "--hard", "HEAD~")
+        self.sh("git", "commit", "-q", "--allow-empty", "-m", "newer")
         self.sh(Orc, "worker", "--once", "--name", "laptop", "--agent", "claude", "--", "true")
-        c = Client(self, extra=["--pull"])
-        c.tool("assign", prompt="x", machine="laptop")
+        c = Client(self)
+        c.tool("assign", prompt="x", machine="laptop", base=newest)
         row = json.loads(self.sh(Orc, "--json", "show", "1"))[0]
-        self.assertEqual(
-            (row["agent"], row["tags"], row["base"]), ("claude", "@laptop", newest)
-        )
-        self.sh("git", "remote", "set-url", "origin", "/nowhere")
-        self.assertIn("nothing was assigned", c.tool("assign", ok=False, prompt="x"))
+        self.assertEqual((row["agent"], row["tags"], row["base"]), ("claude", "@laptop", newest))
 
     def test_refuses_to_run_inside_a_job(self):
         c = Client(self, ORC_MAIL="m-token")

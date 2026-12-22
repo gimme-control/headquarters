@@ -6,14 +6,13 @@ namespace {
 bool here(const string &branch) {
   return !exec({"git", "show-ref", "--verify", "--quiet", "refs/heads/" + branch}).code;
 }
-// Laptop jobs share this clone. Oracle pushes its branches to origin.
-string branch_of(const Row &t) {
+// Jobs on this computer share this clone. The server keeps the branches of its own.
+string branch_of(const Client &c, const Row &t) {
   const auto &branch = t.at("branch");
   require(!branch.empty(), "job has no branch");
   require(branch.starts_with("orc/"), "invalid branch");
   if (!here(branch))
-    require(!exec({"git", "fetch", "-q", "origin", "refs/heads/" + branch + ":refs/heads/" + branch}).code,
-            "branch is not in this clone or on origin: " + branch);
+    fetch_branch(c, branch);
   return branch;
 }
 bool contains(const string &commit) {
@@ -21,8 +20,8 @@ bool contains(const string &commit) {
 }
 } // namespace
 
-int diff(const Row &t, bool stat) {
-  const auto branch = branch_of(t);
+int diff(const Client &c, const Row &t, bool stat) {
+  const auto branch = branch_of(c, t);
   if (t.at("run_status") == "running")
     std::cerr << "Job " << t.at("id") << " is still working. This shows only what it has committed.\n";
   const auto &base = t.at("base");
@@ -39,7 +38,7 @@ int diff(const Row &t, bool stat) {
 string merge(const Client &c, const Row &t, const string &title) {
   const auto &id = t.at("id");
   require(t.at("status") == "review", "not in review");
-  const auto branch = branch_of(t);
+  const auto branch = branch_of(c, t);
   const auto target = git(".", {"symbolic-ref", "--short", "HEAD"});
   if (!contains(branch)) {
     require(git(".", {"status", "--porcelain", "--untracked-files=no"}).empty(), "commit or stash your own changes first");
