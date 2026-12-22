@@ -48,6 +48,10 @@ inline string name(string s) {
           "invalid name: " + s);
   return s;
 }
+inline Row build_info() {
+  return {{"version", HQ_VERSION}, {"revision", HQ_REVISION}, {"protocol", "1"},
+          {"features", "machine,github,drain,events,tail,request_id,status,history_limit"}};
+}
 struct Options {
   Args args, cmd;
   explicit Options(Args input);
@@ -72,8 +76,10 @@ string decode(const string &);
 string nonce();
 struct Result {
   int code;
-  string out;
+  string out, error;
 };
+// The execution thread owns this pointer only while supervising one attempt.
+extern thread_local const std::atomic_bool *cancel_git;
 Result exec(const Args &, const string &input = {});
 string checked(const Args &);
 string git(const fs::path &, Args);
@@ -87,11 +93,11 @@ class Process {
 public:
   Process(const Args &, const fs::path &cwd, const Environment &, const fs::path &output,
           const fs::path &input = {}, bool interactive = false, bool combine = true,
-          int stream = -1, bool foreground = false);
+          int stream = -1, bool foreground = false, const fs::path &error = {});
   ~Process();
   Process(const Process &) = delete;
   std::optional<int> poll();
-  int wait();
+  int wait(const std::atomic_bool *cancel = nullptr);
   void pause(bool);
 };
 void worker(Client, Options);

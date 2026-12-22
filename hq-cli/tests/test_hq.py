@@ -17,6 +17,301 @@ if len(sys.argv) > 1 and sys.argv[1].startswith("--sshd="):
 
 
 class HQTest(unittest.TestCase):
+    def test_concurrent_bootstrap(self):
+        import sqlite3, threading
+        for i in range(8):
+            self.home = self.repo.parent / f"fresh-{i}"
+            self.env["HQ_HOME"] = str(self.home)
+            workers = [subprocess.Popen([HQ, "serve"], env=self.env, cwd=self.repo,
+                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(8)]
+            barrier = threading.Barrier(8)
+            def init(p):
+                barrier.wait(timeout=10)
+                return json.loads(p.communicate('{"v":"1","op":"init","project":"demo"}\n',timeout=20)[0])
+            with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                results = list(pool.map(init, workers))
+            self.assertEqual(results, [[{"project":"demo"}]]*8)
+            self.hq("assign","test")
+            self.assertEqual(self.hq("events",1)[0]["kind"], "queued")
+            with sqlite3.connect(self.home/"hq.sqlite3") as db:
+                self.assertEqual(db.execute("pragma user_version").fetchone(),(3,))
+                self.assertEqual(db.execute("pragma integrity_check").fetchone(),("ok",))
+
+    def test_multi_agent_alias(self):
+        opts = ("--name","desk-claude","--agent","claude,codex")
+        self.worker("pass", *opts)
+        for i, (agent, machine) in enumerate([("claude","desk"), ("codex","desk-claude")],1):
+            self.hq("assign","job","--agent",agent,"--machine",machine)
+            self.worker("pass", *opts)
+            self.assertEqual(self.show(i)["status"], "completed")
+        self.hq("assign","job","--agent","codex","--machine","desk",ok=False)
+
+    def test_context_health_and_idempotent_assignment(self):
+        self.assertEqual(self.hq("context")[0]["coordinator"], "local")
+        self.git("config", "hq.connect", "test-alias")
+        self.assertEqual(self.hq("context")[0]["coordinator"], "test-alias")
+        self.assertEqual(self.hq("--local", "context")[0]["coordinator"], "local")
+        self.git("config", "--unset", "hq.connect")
+        self.assertEqual(self.hq("doctor")[0]["integrity"], "ok")
+        self.assertEqual(self.hq("status")[0]["build_match"], "yes")
+        args = ("assign", "--request-id", "one", "job")
+        self.hq(*args)
+        self.assertEqual(self.hq(*args)[0]["replayed"], "1")
+        self.hq("assign", "--request-id", "one", "different", ok=False)
+        self.assertEqual(len(self.hq("list")), 1)
+        self.worker("print(123)")
+        self.assertEqual([e["kind"] for e in self.hq("events",1)],
+                         ["queued","running","completed"])
+        self.assertEqual(self.hq("workers")[0]["free"], "1")
+
+    def test_provider_error_and_pinned_route(self):
+        self.hq("assign", "run")
+        self.worker("print('429 Too Many Requests');raise SystemExit(1)")
+        self.assertIn("rate limit",self.show()["detail"])
+        self.hq("assign","next")
+        self.worker("print('not yet')")
+        self.assertEqual(self.show(2)["status"], "queued")
+        self.assertEqual(self.hq("workers")[0]["state"], "provider backoff")
+        self.hq("assign","other","--agent","other")
+        self.worker("print('healthy')", "--agent","default,other")
+        self.assertEqual(self.show(3)["status"], "completed")
+        import sqlite3
+        with sqlite3.connect(self.home/"hq.sqlite3") as con:
+            con.execute("UPDATE runs SET finished=finished-61")
+        self.worker("print('available')")
+        self.assertEqual(self.show(2)["status"], "completed")
+        routes = self.home/"routes"
+        routes.mkdir()
+        (routes/"demo").write_text("oracle-demo")
+        self.assertEqual(self.hq("context")[0]["coordinator"], "oracle-demo")
+        self.assertEqual(self.hq("--local","context")[0]["coordinator"], "local")
+
+    def test_failed_commit_reports_stderr(self):
+        self.git("config", "user.name", "")
+        self.hq("assign", "bad identity")
+        self.worker("open('result','w').write('work')")
+        task = self.show()
+        self.assertEqual(task["status"], "failed")
+        self.assertIn("prepare commit", task["detail"])
+        self.assertIn("fatal:", task["detail"])
+
+    def test_job_environment(self):
+        self.env.update(AWS_SECRET_ACCESS_KEY="private", GITHUB_TOKEN="private", SSH_AUTH_SOCK="/sock")
+        self.hq("assign", "check env")
+        self.worker("import os;assert not {'GITHUB_TOKEN','AWS_SECRET_ACCESS_KEY','SSH_AUTH_SOCK'} & os.environ.keys()")
+        self.assertEqual(self.show()["status"], "completed")
+
+    def test_log_credential_boundary(self):
+        self.hq("assign", "redact")
+        self.worker("import os;print('x'*131070+os.environ['HQ_MAIL'])")
+        self.assertEqual(self.run_cmd(HQ,"logs","1"), "x"*131070+"*"*50+"\n")
+
+    def test_machine_limit_and_gpu_reservation(self):
+        self.hq("assign", "first", "--requires", "gpu")
+        self.hq("assign", "second", "--requires", "cuda")
+        self.hq("assign", "cpu")
+        held = "import time,pathlib,os;f=pathlib.Path(os.environ['HQ_HOME'])/'go'\nwhile not f.exists():time.sleep(.02)"
+        flags = ("--tags", "gpu,cuda", "--gpu-slots", "1", "--machine-slots", "2")
+        one = self.start_worker(held, "--name", "one", *flags)
+        self.until(lambda: self.show(1)["status"]=="running")
+        two = self.start_worker(held, "--name", "two", *flags)
+        self.until(lambda: self.show(3)["status"]=="running")
+        self.assertEqual(self.show(2)["status"], "queued")
+        self.hq("assign", "extra")
+        self.worker("print(1)", "--name", "three", *flags)
+        self.assertEqual(self.show(4)["status"], "queued")
+        (self.home/"go").touch()
+        self.assertEqual(one.wait(8),0)
+        self.assertEqual(two.wait(8),0)
+        self.worker("print(2)", "--name", "three", *flags)
+        self.assertEqual(self.show(2)["status"], "completed")
+
+    def test_resource_floor(self):
+        self.env["HQ_MIN_FREE_MIB"] = "2147483647"
+        self.hq("assign", "wait")
+        self.worker("raise AssertionError()")
+        self.assertEqual(self.show()["status"], "queued")
+
+    def test_idle_claim_during_write(self):
+        import sqlite3
+        registration = dict(worker="idle",agent="default",interactive="0",slots="3")
+        self.assertEqual(self.rpc("claim",**registration),[])
+        with sqlite3.connect(self.home/"hq.sqlite3") as con:
+            con.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.rpc("claim",**registration),[])
+
+    def test_log_budget(self):
+        for i, flags in enumerate([(), ("--interactive",)],1):
+            self.hq("assign","write")
+            self.worker("import sys;sys.stdout.write('A'*300000)", "--log-bytes", "4096", *flags)
+            self.assertEqual(self.show(i)["status"],"completed")
+            content = self.run_cmd(HQ,"logs",str(i))
+            self.assertEqual(content.count("A"),4096)
+            self.assertIn("truncated", content)
+            self.assertEqual((self.home/"runs"/self.show(i)["session"]/"output").read_text(),content)
+
+    def test_prompt_boundaries(self):
+        prompt = "--help\n雪  ' --flag"
+        for i, (agent, args) in enumerate([("codex",["--","{prompt}"]),("claude",["--","{prompt}"]),
+                                            ("opencode",["mini","--prompt={prompt}"])],1):
+            self.hq("assign","--agent",agent,"--",prompt)
+            self.run_cmd(HQ,"worker","--once","--agent",agent,"--",PY,"-c",
+                         "import json,sys;print(json.dumps(sys.argv[1:]))",*args)
+            self.assertEqual(json.loads(self.run_cmd(HQ,"logs",str(i))),
+                             [s.replace("{prompt}",prompt) for s in args])
+
+    def test_headless_memo(self):
+        tools = self.home.parent/"tools"
+        tools.mkdir()
+        self.env["PATH"] = str(tools)+":"+self.env["PATH"]
+        script = Path(__file__).resolve().parents[1]/"scripts/headless-workers.sh"
+        for i, agent in enumerate(("claude","codex"),1):
+            stub = tools/agent
+            stub.write_text("#!/bin/bash\nset -eu\n[[ ${HQ_MAIL:-} == disabled && -z ${HQ_HOME:-} && $* != *--add-dir* ]]\necho final\n")
+            stub.chmod(0o700)
+            self.hq("assign","job")
+            self.run_cmd(HQ,"worker","--once","--","bash",script,"_job",agent)
+            self.assertEqual(self.show(i)["memo"],"final")
+
+    def test_archive_and_prune(self):
+        import sqlite3
+        script = str(Path(__file__).resolve().parents[1]/"scripts"/"maintenance.py")
+        for i in range(2):
+            self.hq("assign","job")
+            self.worker("print('done')")
+        trees = [self.home/"runs"/self.show(i)["session"]/"work" for i in (1,2)]
+        (trees[1]/"unsaved").write_text("keep")
+        with sqlite3.connect(self.home/"hq.sqlite3") as con:
+            con.execute("UPDATE runs SET finished=1")
+        report = json.loads(self.run_cmd(PY,script,"storage"))
+        self.assertEqual(report["runs"][0]["output_bytes"],5)
+        extra = trees[1].parent/"output"
+        extra.write_text("retain local differences")
+        self.run_cmd(PY, script, "gc", "--worktrees","--outputs")
+        self.assertTrue((trees[0].parent/"output").exists())
+        self.assertTrue(trees[0].exists())
+        backup = self.home.parent/"old"
+        self.run_cmd(PY, script, "gc", "--worktrees", "--outputs", "--archive", backup)
+        self.assertFalse((trees[0].parent/"output").exists())
+        self.assertTrue(extra.exists())
+        self.assertTrue(backup.exists())
+        self.assertFalse(trees[0].exists())
+        self.assertEqual((trees[1]/"unsaved").read_text(), "keep")
+        self.assertEqual(self.run_cmd(HQ,"logs","1"), "")
+        with sqlite3.connect(backup) as con:
+            self.assertEqual(con.execute("select count(*) from logs").fetchone()[0],2)
+
+    def test_mixed_schema_repair(self):
+        import sqlite3
+        tool = Path(__file__).resolve().parents[1]/"scripts/maintenance.py"
+        self.hq("assign","saved")
+        with sqlite3.connect(self.home/"hq.sqlite3") as con:
+            con.executescript("DROP INDEX task_history; PRAGMA user_version=2;")
+        self.hq("doctor",ok=False)
+        backup = self.home.parent/"backup"
+        self.run_cmd(PY,tool,"backup",backup)
+        restored = self.home.parent/"repaired"
+        self.run_cmd(PY,tool,"--home",restored,"repair-copy",backup,"--binary",HQ)
+        with sqlite3.connect(backup) as con:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone(),(2,))
+            con.execute("DROP TRIGGER changed_task")
+        invalid = self.home.parent/"invalid"
+        self.run_cmd(PY,tool,"--home",invalid,"repair-copy",backup,"--binary",HQ,ok=False)
+        self.assertFalse((invalid/"hq.sqlite3").exists())
+        self.env["HQ_HOME"] = str(restored)
+        self.assertEqual(self.show()["prompt"],"saved")
+
+    def test_cursor_history(self):
+        import sqlite3
+        with sqlite3.connect(self.home/"hq.sqlite3") as db:
+            db.executemany("INSERT INTO tasks(project,prompt,agent,tags,base,status,memo) VALUES('demo','job','default','','',?,'memo')",
+                           [(s,) for s in ("completed","review","blocked")]*17)
+            db.executemany("INSERT INTO messages(task,sender,body) VALUES(1,'human',?)", [(str(i),) for i in range(51)])
+        self.assertEqual([int(t["id"]) for t in self.hq("list","--limit",25)],list(range(51,26,-1)))
+        expected = [i for start in (51,50,49) for i in range(start,0,-3)]
+        self.assertEqual([int(t["id"]) for t in self.hq("inbox")],expected)
+        self.assertEqual([int(t["id"]) for t in self.hq("inbox","--limit",35)],expected[:35])
+        self.assertEqual([int(t["body"]) for t in self.hq("thread",1,"--limit",26)],list(range(25,51)))
+        self.assertEqual(len(self.hq("thread",1)),51)
+        self.hq("list","--limit",0,ok=False)
+
+    def test_migrate_old_hex_logs(self):
+        import sqlite3
+        self.hq("assign", "saved")
+        self.worker("print('result')")
+        with sqlite3.connect(self.home/"hq.sqlite3") as db:
+            db.executescript("""
+                DROP TRIGGER created_task;
+                DROP TRIGGER changed_task;
+                DROP TRIGGER changed_base;
+                DROP TABLE requests;
+                DROP TABLE events;
+                ALTER TABLE tasks DROP COLUMN policy;
+                ALTER TABLE tasks DROP COLUMN submitted;
+                ALTER TABLE runs DROP COLUMN actual_base;
+                UPDATE logs SET chunk=lower(hex(chunk));
+                PRAGMA user_version=2;
+            """)
+        self.assertEqual(self.run_cmd(HQ,"logs","1").strip(), "result")
+        self.assertEqual(self.run_cmd(HQ,"logs","1","--tail","3").strip(), "lt")
+        self.assertEqual(self.hq("doctor")[0]["schema"], "3")
+
+    def test_daily_snapshot_health(self):
+        import runpy
+        import sqlite3
+        from unittest.mock import patch
+        scripts = Path(__file__).resolve().parents[1]/"scripts"
+        self.hq("assign", "backup")
+        self.run_cmd(PY, scripts/"maintenance.py", "daily")
+        check = runpy.run_path(str(scripts/"verify-deployment.py"))["verify_backup"]
+        root = self.home.parent
+        with patch.dict(check.__globals__, {"verify_timer": lambda _: None}), \
+             patch.object(Path, "home", return_value=root):
+            # Simulate the service layout without touching the real user home.
+            (root/".local/state").mkdir(parents=True)
+            (root/"hq-backups").rename(root/".local/state/hq-backups")
+            file = root/".local/state/hq-backups"/check()
+            file.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError,"permissions"):
+                check()
+            file.chmod(0o600)
+            os.utime(file,(1,1))
+            with self.assertRaisesRegex(RuntimeError,"stale"):
+                check()
+            file.write_bytes(b"invalid database")
+            with self.assertRaises(sqlite3.DatabaseError):
+                check()
+
+    def test_backup_restore(self):
+        script = str(Path(__file__).resolve().parents[1]/"scripts"/"maintenance.py")
+        self.hq("assign", "saved")
+        self.worker("print('result')")
+        archive = self.home.parent / "backup"
+        recovered = self.home.parent / "recovered"
+        self.run_cmd(PY, script, "backup", archive)
+        self.run_cmd(PY, script, "backup", archive, ok=False)
+        self.run_cmd(PY, script, "--home", recovered, "restore", archive)
+        self.env["HQ_HOME"] = str(recovered)
+        self.assertEqual(self.show()["prompt"], "saved")
+        self.assertEqual(self.run_cmd(HQ,"logs","1").strip(), "result")
+
+    def test_job_deadline(self):
+        self.hq("assign", "timeout")
+        self.worker("import time; time.sleep(20)", "--timeout", "1")
+        self.assertEqual(self.show()["status"], "failed")
+        self.assertIn("timeout", self.show()["detail"])
+
+    def test_deadline_during_checkout(self):
+        hook = self.repo / ".git/hooks/post-checkout"
+        hook.write_text("#!/bin/sh\nsleep 30\n")
+        hook.chmod(0o700)
+        self.hq("assign", "hang")
+        start = time.monotonic()
+        self.worker("print('unreachable')", "--timeout", "1")
+        self.assertLess(time.monotonic()-start, 6)
+        self.assertIn("timeout", self.show()["detail"])
+        self.assertEqual(self.show()["status"], "failed")
+
     def test_checkout_hold(self):
         hook = self.repo / ".git/hooks/post-checkout"
         hook.write_text(
@@ -144,6 +439,8 @@ class HQTest(unittest.TestCase):
         )
         fake.chmod(0o700)
         self.env.update(PATH=str(self.home) + ":" + self.env["PATH"], TEST_BIN=HQ)
+        stub = self.home / "ssh"
+        stub.write_text(stub.read_text().replace("os.environ['TEST_BIN']", repr(HQ)))
         return ["--name", "node", "--connect", "fake", "--mailbox", "mail"]
 
     def test_bad_stream_reconnect(self):
@@ -870,6 +1167,8 @@ open('result','w').write('ok')
         }
         self.assertIn("error", self.rpc("claim", *auth, **claim, project="other"))
         self.assertIn("error", self.rpc("assign", *auth, **claim))
+        self.assertIn("error", self.rpc("claim", *auth, **dict(claim, tags="@oracle")))
+        self.assertIn("error", self.rpc("inbox", "--project", "demo", all="1"))
         job = self.rpc("claim", *auth, **claim)[0]
         self.assertEqual(self.rpc("claim", *auth, **claim), [])
         for op in ("assign", "list", "claim", "inbox", "init", "stop", "retry"):
@@ -926,6 +1225,9 @@ open('result','w').write('ok')
             subprocess.check_output([HQ, "logs", "1"], cwd=self.repo, env=self.env),
             expected,
         )
+        self.assertEqual(
+            subprocess.check_output([HQ, "logs", "1", "--tail", "131088"],
+                                    cwd=self.repo, env=self.env), expected[-131088:])
         self.assertEqual(
             b"".join(bytes.fromhex(r["chunk"]) for r in self.hq("logs", 1)), expected
         )
@@ -996,6 +1298,7 @@ open('result','w').write('ok')
         launch.write_text("#!/bin/sh\nexit 1\n")
         self.hq("assign", "one")
         self.assertEqual(self.show()["status"], "queued")
+        self.assertEqual(self.show()["last_event"], "launcher failed")
         # The timer does this after a reboot.
         self.run_cmd(*self.oracle_worker)
         self.assertEqual(self.show()["status"], "completed")
@@ -1020,6 +1323,17 @@ open('result','w').write('ok')
             [r["worker"] for r in self.hq("list")],
             ["laptop-claude", "laptop-claude", "oracle"],
         )
+
+    def test_oracle_pinned(self):
+        self.oracle("print('pinned')")
+        (self.home / "launch/demo").write_text("#!/bin/sh\n")
+        old = self.git("rev-parse", "HEAD")
+        self.hq("assign", "old", "--base", "submitted")
+        self.git("commit","--allow-empty","-qm","newer")
+        self.git("push","-q","origin","main")
+        self.run_cmd(*self.oracle_worker)
+        self.assertEqual(self.show()["base"], old)
+        self.assertEqual(self.hq("runs",1)[0]["actual_base"], old)
 
     def test_oracle_uses_latest_commit_and_pushes_only_its_branch(self):
         self.oracle("open('result','w').write('done')")
@@ -1070,7 +1384,10 @@ open('result','w').write('ok')
         )
         sudo = (
             f"#!{PY}\nimport os,sys\na=sys.argv[2:]\n"
+            "if a[:2]==['-u','hq-agent']: os.execvp(a[2],a[2:])\n"
             "if a[0]!='systemd-run': sys.exit()\n"
+            "assert any(v.startswith('TemporaryFileSystem=') and '/jobs:ro' in v for v in a)\n"
+            "assert any(v.startswith('BindPaths=') and '/jobs/hq-' in v for v in a)\n"
             "i=a.index('--')\n"
             "for o in a[:i]:\n"
             " if o.startswith('--working-directory='): os.chdir(o.split('=',1)[1])\n"

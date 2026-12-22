@@ -1,6 +1,54 @@
 # HQ CLI
 
+Start with the [operator guide](CLI.md) for Oracle registration with `hq-register`, task examples and troubleshooting.
+
 Run independent processes against pinned Git commits. A human assigns work, reads one current memo per assignment and can join a live terminal. A worker supplies the command and capacity. HQ needs no model account.
+
+## Operations
+
+```sh
+hq-cli version
+hq-cli context --project emergence
+hq-cli status --project emergence
+hq-cli doctor --project emergence
+hq-cli events 42
+hq-cli runs 42
+hq-cli logs 42 --tail 12000
+```
+
+Version includes a C++ source fingerprint. Context displays the destination offline.
+Status shows the server build, task counts and worker capacity. Doctor also checks
+database integrity, journal mode and disk space. To compare the live deployment
+and plugin with your current checkout, run the following in WSL.
+
+```sh
+python3 scripts/verify-deployment.py --project emergence --expect YOUR_HUMAN_ALIAS --laptop --package hq.zip
+```
+
+The MCP adapter requires a client with bounded history support. Registered
+mode checks the client at startup. Check each remote build with doctor as well.
+Upgrade coordinators first, then clients, then the desktop adapter.
+The source revision covers the C++ binary. Check script hashes and the plugin
+archive independently when rolling out a release.
+Free slots count registered capacity. Resources, credentials or machine availability
+can still limit execution. An on-demand Oracle worker may be idle with an old heartbeat.
+
+Remote init pins the human alias in `$HQ_HOME/routes/PROJECT`. Explicit --connect or
+HQ_CONNECT takes precedence. When the project comes from Git, local hq.connect is
+a fallback. An unreachable pinned host fails the command. Use --local for the local
+database. Projects without a route run locally. Never give a human alias to a job.
+
+Use a stable --request-id on assign and repeat the exact submission after a lost
+response. Reuse with identical inputs returns the saved task with replayed=1.
+A conflicting submission fails. Without a key inspect the queue first.
+
+Run `bash scripts/check-release.sh` for a full Linux build, tests, benchmarks and
+hashes. It requires sshd and GNU time. Pass a build directory before CMake options.
+The workflow at `.github/workflows/hq-cli-ci.yml` runs the checks for HQ CLI pushes
+and pull requests when published to GitHub. It uses read-only repository access.
+On provisioned Oracle hosts `bash tests/oracle-smoke.sh` exercises systemd, a
+stand-in agent, patch transfer, memo and a local bare remote. Its disposable test
+directory is retained for inspection.
 
 ## Build and verify
 
@@ -53,9 +101,9 @@ Workers poll for the oldest compatible job matching project, agent (default `def
 
 ## Desktop apps (MCP)
 
-`mcp/server.py` lets Claude, ChatGPT or any other MCP client use HQ over stdio. It needs only Python 3.9+ and offers assign, list, show, logs, inbox, thread, send, resume, stop and workers. There is no shell tool. Log output is cut to its last 3000 characters by default, stripped of control characters and marked as untrusted.
+`mcp/server.py` lets Claude, ChatGPT or any other MCP client use HQ over stdio. It needs only Python 3.9+ and offers projects in registered mode plus assign, list, show, logs, inbox, thread, send, resume, stop, workers, status, doctor, events, runs, retry and resolve. There is no shell tool. Log output is cut to its last 3000 characters by default, stripped of control characters and marked as untrusted.
 
-First start the workers and leave them running. This registers the repo with HQ if needed.
+For local headless jobs only, start these workers in a separate terminal. Skip this step for Oracle.
 
 ```sh
 bash scripts/headless-workers.sh /path/to/repo
@@ -63,10 +111,27 @@ bash scripts/headless-workers.sh /path/to/repo
 
 It serves two agents, `claude-headless` and `codex-headless`. Jobs run in worktrees and end with a memo.
 
-* Claude can edit files and save its memo. Everything else follows your Claude settings, and anything that would ask is refused. To let it run tests, add an allow rule such as `Bash(python3 test_*)` to your Claude settings.
-* Codex runs in its workspace-write sandbox with the HQ database folder also writable, because saving a memo writes there. A Codex job can therefore change that folder, including other jobs' worktrees.
+* The headless wrapper saves the last 60,000 bytes of the final answer as a memo. It withholds the real mailbox capability from both programs. The Codex invocation no longer grants the entire HQ state directory as a writable workspace.
+* Use only mutually trusted jobs. Same-user processes may still reach files outside their checkout. Use separate identities for projects with different trust requirements. The private flag filters mailbox visibility only.
 
-Then add the server to each app. Replace `Ubuntu`, `/path/to/hq-cli` and `/path/to/repo`, and use the same values in both. `--repo` is the repo jobs start from.
+### Generic HQ plugin
+
+Import `hq.zip` in the desktop plugin manager. Disable the old HQ Emergence plugin
+to avoid duplicate tools. The package uses your default WSL user and distro.
+Ask HQ to list projects, then specify the project for each operation, for example
+"Show workers for emergence" or "List assignments for headquarters".
+
+The server discovers names from the local project table and saved routes on each
+call. A saved remote route takes priority over a local project of the same name.
+No repository path, account name or SSH alias is bundled. If the same project
+exists on both coordinators, use the CLI with --local for its local history.
+Each `hq-cli init --project NAME` records the current checkout in HQ_HOME/checkouts.
+For a remote registration use `hq-cli init --project NAME --connect ALIAS`.
+Register existing clones once to enable assignments. A missing or mismatched
+checkout prevents assignment. Rebuild with `python3 scripts/package-mcp.py`
+after adapter changes. Adding a project does not require rebuilding the plugin.
+
+For manually configured clients replace Ubuntu and the server path below.
 
 Claude desktop, in claude_desktop_config.json:
 
@@ -75,7 +140,7 @@ Claude desktop, in claude_desktop_config.json:
   "mcpServers": {
     "hq": {
       "command": "C:\\Windows\\System32\\wsl.exe",
-      "args": ["-d", "Ubuntu", "--exec", "python3", "/path/to/hq-cli/mcp/server.py", "--repo", "/path/to/repo"]
+      "args": ["-d", "Ubuntu", "--exec", "python3", "/path/to/hq-cli/mcp/server.py", "--registered"]
     }
   }
 }
@@ -86,19 +151,29 @@ For the Codex client on Windows, in `%USERPROFILE%\.codex\config.toml`:
 ```toml
 [mcp_servers.hq]
 command = 'C:\Windows\System32\wsl.exe'
-args = ["-d", "Ubuntu", "--exec", "python3", "/path/to/hq-cli/mcp/server.py", "--repo", "/path/to/repo"]
+args = ["-d", "Ubuntu", "--exec", "python3", "/path/to/hq-cli/mcp/server.py", "--registered"]
 ```
 
-Each app starts its own server process. By default clients use the local database in `~/.local/state/hq-cli`. Use `--home` to pick another folder and `--bin` for another hq-cli binary. The server ignores inherited `HQ_CONNECT`. Pass `--connect SSH_ALIAS` at startup to use the Oracle human SSH alias configured in WSL. Remote inbox calls are project-only. The adapter runs Git in the local repo, so the local checkout must be registered with the correct project.
-
-ChatGPT Desktop local chats use a separate plugin installation. The personal hq-emergence.zip bundles the adapter and references the existing WSL user, Emergence path and SSH alias. It contains no private keys. Use Plugins → Add ZIP file where available, then enable it in the desktop app. Test in a local chat with “Use HQ to list workers only.” Check that the results match the Oracle queue before delegating. Rebuild the ZIP after adapter changes. Keep this machine-specific package private.
+For single-project installations use `--repo /path/to/repo` instead of
+`--registered`. Only that mode supports `--connect ALIAS` and `--pull`.
+Tool input cannot select arbitrary paths or hosts.
 
 ## Oracle starts its own workers
 
-Run this once on Oracle, as the user that owns the HQ database. It serves one project.
+Run this on Oracle as the HQ database owner. Each additional project has a
+private queue under ~/.local/state/hq-projects/PROJECT/state, a dedicated worker
+timer and project-scoped SSH aliases. All workers share the machine limits.
+For public repositories append --local-review to keep review branches on Oracle
+in state/review.git without creating a GitHub write key. From a registered WSL clone,
+run bash /path/to/hq-cli/scripts/connect-oracle.sh ORACLE_IP --services to pin
+the route and enable optional laptop workers. Omit --machine for Oracle jobs.
+Use --machine laptop to request PC execution explicitly.
 
 ```sh
 bash scripts/setup-oracle.sh OWNER/REPO PROJECT
+# For a separate project queue under hq-projects/PROJECT/state
+bash scripts/backup-timer.sh PROJECT
+bash scripts/archive-timer.sh PROJECT
 ```
 
 Then sign in the agents' own user. Repeat this only if a job says it is not logged in.
@@ -110,8 +185,8 @@ sudo -iu hq-agent codex login --device-auth
 
 * Each `assign` or `retry` makes systemd start a worker, which exits when nothing is queued. At most two jobs run at once. Jobs keep going after SSH disconnects. A timer picks up queued jobs every minute, which covers reboots. A job that was running during a reboot ends as stopped or lost and needs `retry`.
 * `--agent` is `claude` (default) or `codex`. `--machine laptop` sends the job to a polling worker named `laptop` or `laptop-AGENT` instead. It waits if that machine is off.
-* Every Oracle job starts from the newest commit on the repo's default branch, whatever commit the caller has checked out.
-* The agent runs as `hq-agent` on a private copy of the repo, without access to the HQ database, keys or tokens. Its final message becomes the memo, unedited. HQ applies its changes as a patch and pushes them to the job's own `hq/*` branch, never forced. If the push fails, the job says so and keeps the work on Oracle. The deploy key itself can write to any branch, so protect `main` on GitHub too.
+* Oracle uses the latest default branch unless you specify --base submitted or a full SHA available on origin. Each run records the actual commit.
+* The agent runs as `hq-agent` on a private copy of the repo, without access to the HQ database, keys or tokens. Up to the last 60,000 bytes of the final message become the memo. HQ applies its changes as a patch and pushes them to the job's own `hq/*` branch, never forced. If the push fails, the job says so and keeps the work on Oracle. The deploy key itself can write to any branch, so protect `main` on GitHub too.
 * Jobs can't use the mailbox commands (`block`, `reply`) on Oracle. Stopping a job leaves its copy in `/var/lib/hq-agent/jobs`.
 
 The MCP server can run there too, with `--repo ~/.local/state/hq-cli/repos/PROJECT --pull`. Give it its own SSH key with that command forced in `authorized_keys`, and have the desktop app run `ssh`.
@@ -213,8 +288,56 @@ Data commands accept `--json` and emit arrays of objects with string values. Emp
 * Each attempt creates a unique branch and `$HQ_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `runs ID` and `logs ID --run RUN` for history.
 * Only enable `--auto-merge --check PROGRAM --check-arg ARG` on an explicitly authorized local worker. Repeat --check-arg as needed. Use a dedicated, exclusively managed target checkout. HQ checks the candidate in its worktree, verifies cleanliness and commit identities, renews the lease and allows only a fast-forward from the pinned base. A missing or failed check, conflict, changed candidate or moved target leaves work for review. Consider deployment triggers before enabling integration. HQ never deploys, and pushes only `hq/*` branches from workers started with `--github`.
 * For a remote result, inspect the branch on the worker. For example, use `git bundle create /tmp/result.bundle refs/heads/BRANCH`, transfer securely and run `git fetch /path/to/result.bundle refs/heads/BRANCH` in the target clone. Inspect FETCH_HEAD and test the exact intended result. Uncommitted work and ignored artifacts need separate transfer. After human review or manual integration, record the decision with `resolve ID TEXT`. Resolve only updates the coordinator.
-* Stop requests end the supervised process group or dedicated tmux server. SIGINT and SIGTERM stop the worker. A crash or lost SSH response can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. Inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry creates a fresh attempt from the original base and retains the thread and run history. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
-* Retention is manual. Monitor disk space on both machines. Archive results and remove reviewed clean worktrees with Git when safe.
+* Stop requests end the supervised process group or dedicated tmux server. SIGINT and SIGTERM stop the worker. A crash or lost SSH response can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. Inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry retains the base policy, thread and run history. The latest policy can fetch a newer base. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
+* Check storage and archive completed work using the maintenance tool.
+
+## Deployment and recovery
+
+Back up the coordinator and drain v2 workers. The first v3 connection migrates
+the database transactionally, preserving hexadecimal logs. New chunks use binary
+storage. Old binaries cannot open v3. Upgrade the coordinator before polling
+workers, clients and the MCP package. Verify routing and builds with doctor.
+For rollback, quiesce workers and use the previous binary with a restored backup.
+Reconcile refs, tasks and orphaned processes before resuming. Restore launchers,
+routes, Git repositories, SSH and services separately.
+
+```sh
+python3 scripts/maintenance.py storage
+python3 scripts/maintenance.py backup "$HOME/hq-before.sqlite3"
+python3 scripts/maintenance.py --home "$HOME/hq-restore" restore "$HOME/hq-before.sqlite3"
+bash scripts/backup-timer.sh
+# Optional weekly cleanup on the coordinator after 30 days
+bash scripts/archive-timer.sh
+python3 scripts/maintenance.py gc --days 30 --worktrees
+python3 scripts/maintenance.py gc --days 30 --worktrees --archive "$HOME/old-runs.sqlite3"
+```
+
+Restore requires a fresh directory and expires old leases. Never run a restored
+queue alongside production. The timer keeps 14 daily snapshots on the same host.
+Keep a separate off-host copy for disaster recovery. GC previews completed runs.
+Adding --archive takes a verified database backup before discarding eligible log
+rows. With --worktrees, only clean completed checkouts on expected branches are
+removed. Branches remain. Failed, lost and review runs are retained. Weekly archives are kept in
+~/.local/state/hq-archives until an operator moves them to longer-term storage.
+
+On configured WSL hosts run `bash scripts/laptop-service.sh /absolute/repo PROJECT SSH_PREFIX`
+to enable supervised polling. Retire previous pollers only after verifying they
+are idle. WSL must be running. The three services share nine reservations in
+HQ_HOME. --gpu-slots controls jobs tagged gpu or cuda. NVIDIA detection occurs
+at installation. Check CUDA dependencies separately. Configure HQ_MIN_FREE_MIB,
+HQ_MIN_DISK_MIB, HQ_MAX_LOAD and HQ_JOB_TIMEOUT per machine. Zero disables a
+limit. The heartbeat monitor checks deadlines including pauses. Supervised Git
+commands also stop on cancellation. Recognized authentication and rate-limit
+failures suspend new claims by that provider on that worker for five minutes and
+one minute respectively. The failed assignment needs an explicit retry. Interactive laptop jobs have no default deadline. Oracle defaults to two hours, with limits on
+memory, CPU, tasks, temporary storage and individual files. Total checkout
+size remains subject to available disk.
+
+Uploaded logs mask HQ run and mailbox credentials. Protect local raw output and
+other credentials printed by applications. Oracle masks sibling job directories
+during copy, execution, patch generation and cleanup. Only the provider phase
+requests write access to the shared account home. Provider configuration and
+credentials can still persist across runs on that account.
 
 ## Trust boundary
 

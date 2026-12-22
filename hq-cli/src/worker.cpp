@@ -2,24 +2,161 @@
 #include <condition_variable>
 #include <csignal>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <poll.h>
+#include <cerrno>
 
 namespace hq {
 namespace {
 using Clock = std::chrono::steady_clock;
 std::atomic_bool quitting = false;
 std::mutex integration;
+// All polling processes sharing HQ_HOME compete for these local reservations.
+// The kernel drops a reservation on exit, including an unclean shutdown.
+struct Reservation {
+  int fd = -1;
+  ~Reservation() { if (fd >= 0) close(fd); }
+  bool acquire(const string &prefix, int count) {
+    if (!count)
+      return true;
+    fs::create_directories(home / "capacity");
+    for (int i = 0; i < count; ++i) {
+      auto file = home / "capacity" / (prefix + to_string(i));
+      fd = open(file.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+      require(fd >= 0, "cannot open capacity lock");
+      if (!flock(fd, LOCK_EX | LOCK_NB))
+        return true;
+      require(errno == EWOULDBLOCK, "cannot reserve slot");
+      close(fd);
+      fd = -1;
+    }
+    return false;
+  }
+};
+
+bool resources_available(int memory, int disk, int load) {
+  if (disk && fs::space(home).available / 1048576 < unsigned(disk))
+    return false;
+  if (memory) {
+    std::ifstream in("/proc/meminfo");
+    string key, unit;
+    size_t kb;
+    bool enough = false;
+    while (in >> key >> kb >> unit)
+      if (key == "MemAvailable:") {
+        enough = kb / 1024 >= unsigned(memory);
+        break;
+      }
+    if (!enough)
+      return false;
+  }
+  double current;
+  return !load || (getloadavg(&current, 1) == 1 && current < load);
+}
+
 struct Config {
   Client client;
   Row claim;
   Args cmd, check;
   string mailbox, target;
   bool interactive, merge, github;
+  int timeout, log_limit;
+};
+
+// Drain excess output instead of closing the stream and killing the job
+// with SIGPIPE. Both direct children and tmux pipe-pane write to this FIFO.
+class Capture {
+  fs::path fifo;
+  int fd = -1;
+  std::jthread reader;
+  std::ofstream file;
+  size_t remaining;
+  std::atomic_bool failed = false;
+
+  void drain(std::stop_token stop) {
+    bool marked = false;
+    char buf[32768];
+    pollfd source{fd, POLLIN, 0};
+    while (true) {
+      auto n = read(fd, buf, sizeof(buf));
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n < 0 && errno == EAGAIN) {
+        if (stop.stop_requested())
+          return;
+        poll(&source, 1, 20);
+        continue;
+      }
+      if (n <= 0) {
+        failed = true;
+        return;
+      }
+      if (marked)
+        continue;
+      const auto keep = std::min(remaining, size_t(n));
+      file.write(buf, keep);
+      remaining -= keep;
+      if (keep < size_t(n)) {
+        file << "\n[HQ: output truncated at configured byte limit]\n";
+        marked = true;
+      }
+      file.flush();
+      if (!file)
+        failed = true;
+    }
+  }
+
+public:
+  Capture(fs::path &output, int limit) : remaining(limit) {
+    if (!limit)
+      return;
+    file.open(output, std::ios::binary);
+    require(bool(file), "cannot create log");
+    fifo = output.string() + ".fifo";
+    require(mkfifo(fifo.c_str(), 0600) == 0, "cannot create log pipe");
+    fd = open(fifo.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+      unlink(fifo.c_str());
+      fail("cannot open log pipe");
+    }
+    try {
+      output = fifo;
+      reader = std::jthread([this](std::stop_token stop) { drain(stop); });
+    } catch (...) {
+      close(fd);
+      unlink(fifo.c_str());
+      throw;
+    }
+  }
+  void finish() {
+    if (reader.joinable()) {
+      reader.request_stop();
+      reader.join();
+      close(fd);
+      unlink(fifo.c_str());
+    }
+  }
+  void check() const { require(!failed, "log capture failed"); }
+  ~Capture() { finish(); }
 };
 
 Args tmux(const string &label, Args args) {
   Args cmd{"tmux", "-L", label, "-f", "/dev/null"};
   cmd.insert(cmd.end(), args.begin(), args.end());
   return cmd;
+}
+
+enum class Outcome { Failed, Review, Completed, Stopped };
+string status_name(Outcome s) {
+  switch (s) {
+    case Outcome::Failed: return "failed";
+    case Outcome::Review: return "review";
+    case Outcome::Completed: return "completed";
+    case Outcome::Stopped: return "stopped";
+  }
+  fail("unknown outcome");
 }
 
 struct Attempt {
@@ -32,8 +169,10 @@ struct Attempt {
   std::mutex control;
   std::unique_ptr<Process> child;
   bool uncertain = false;
+  std::atomic_bool timed_out = false, disconnected = false;
   size_t offset = 0;
-  string state = "failed", detail;
+  Outcome state = Outcome::Failed;
+  string detail;
   Attempt(const Config &c, Row row)
       : cfg(c), job(std::move(row)), lease(c.client), dir(home / "runs" / job.at("session")),
         tree(dir / "work"), log(dir / "output") {
@@ -58,11 +197,32 @@ struct Attempt {
     auto deadline = Clock::now() + 200ms;
     while (offset < end && f.read(buf.data(), buf.size()).gcount()) {
       size_t n = f.gcount();
+      // Keep a partial credential for the next read, even across upload calls.
+      for (auto key : {"mail", "token"}) {
+        const auto &secret = job.at(key);
+        require(!secret.empty(), "missing credential");
+        for (size_t pos = 0; (pos = buf.find(secret, pos)) != string::npos &&
+             pos + secret.size() <= n; pos += secret.size())
+          buf.replace(pos, secret.size(), secret.size(), '*');
+        if (!drain || offset + n < end) {
+          for (auto len = std::min(n, secret.size()-1); len; --len)
+            if (!buf.compare(n-len, len, secret, 0, len)) {
+              n -= len;
+              break;
+            }
+        }
+      }
+      if (!n)
+        break;
       // The server may commit before the connection fails. Never resend on unwind.
       uncertain = true;
       beat({{"offset", to_string(offset)}, {"chunk", hex(buf.substr(0, n))}});
       uncertain = false;
       offset += n;
+      if (n < size_t(f.gcount())) {
+        f.clear();
+        f.seekg(offset);
+      }
       if (cancelled || quitting || (!drain && (blocked || Clock::now() >= deadline)))
         break;
     }
@@ -98,6 +258,13 @@ struct Attempt {
     return false;
   }
   int command(Args args, bool tty, fs::path output) {
+    Capture capture(output, cfg.log_limit);
+    int rc = supervise_command(args, tty, output, capture);
+    capture.finish();
+    capture.check();
+    return rc;
+  }
+  int supervise_command(const Args &args, bool tty, const fs::path &output, const Capture &capture) {
     Environment vars{{"HQ_BIN", exe},
                      {"HQ_HOME", home},
                      {"HQ_ID", job["id"]},
@@ -158,6 +325,7 @@ struct Attempt {
     auto next = Clock::now();
     auto delay = 5ms;
     while (!stop()) {
+      capture.check();
       if (!tty) {
         std::lock_guard lock(control);
         if (auto rc = child->poll()) {
@@ -199,8 +367,10 @@ struct Attempt {
     job["base"] = commit;
   }
   void execute() {
-    if (cfg.github)
+    if (cfg.github && job["policy"] != "submitted")
       update();
+    else if (cfg.github)
+      git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", job.at("base")});
     require(!exec({"git", "cat-file", "-e", job["base"] + "^{commit}"}).code,
             "missing base " + job["base"] + ", fetch on worker before retry");
     git(".", {"worktree", "add", "-q", "-b", job["branch"], tree, job["base"]});
@@ -215,14 +385,31 @@ struct Attempt {
     for (auto &a : args)
       if (a == "{prompt}")
         a = job["prompt"];
+      else if (a == "--prompt={prompt}")
+        a = "--prompt=" + job["prompt"];
     int rc = command(args, cfg.interactive, log);
     upload();
     detail = "exit " + to_string(rc);
-    if (rc || stop())
+    if (rc || stop()) {
+      if (rc && !stop()) {
+        std::ifstream output(log, std::ios::binary);
+        if (output) {
+          auto size = fs::file_size(log);
+          output.seekg(size > 8192 ? size - 8192 : 0);
+          string tail((std::istreambuf_iterator<char>(output)), {});
+          if (tail.find("429 Too Many Requests") != string::npos ||
+              tail.find("rate_limit_exceeded") != string::npos)
+            detail += ": provider rate limit, wait before retry";
+          else if (tail.find("401 Unauthorized") != string::npos ||
+                   tail.find("invalid_api_key") != string::npos)
+            detail += ": provider authentication failed, check credentials before retry";
+        }
+      }
       return;
+    }
     if (!ready())
       return;
-    state = "review";
+    detail = "prepare commit";
     require(g({"symbolic-ref", "HEAD"}) == "refs/heads/" + job["branch"],
             "assignment branch changed");
     if (!clean(tree)) {
@@ -231,9 +418,11 @@ struct Attempt {
     }
     auto candidate = g({"rev-parse", "HEAD"});
     if (candidate == job["base"]) {
-      state = "completed";
+      detail = "exit 0";
+      state = Outcome::Completed;
       return;
     }
+    state = Outcome::Review;
     detail = "changes retained for review";
     if (cfg.github) {
       // Only ever this job's own branch, and never forced.
@@ -261,42 +450,62 @@ struct Attempt {
     require(!stop() && beat() == "running", "integration not authorized");
     git(".", {"merge", "--ff-only", "--no-overwrite-ignore", candidate});
     require(git(".", {"rev-parse", "HEAD"}) == candidate, "verify target manually");
-    state = "completed";
+    state = Outcome::Completed;
     detail = "integrated " + candidate;
   }
   void run() {
     fs::create_directories(dir);
+    const auto deadline = Clock::now() + std::chrono::seconds(cfg.timeout);
     std::jthread monitor([&](std::stop_token token) {
       std::mutex mutex;
       std::unique_lock lock(mutex);
       std::condition_variable_any wake;
       while (!token.stop_requested()) {
-        wake.wait_for(lock, token, lease.host.empty() ? 1s : 4s, [] { return false; });
+        auto next = Clock::now() + (lease.host.empty() ? 1s : 4s);
+        wake.wait_until(lock, token, cfg.timeout ? std::min(deadline, next) : next, [] { return false; });
         if (token.stop_requested())
           return;
+        if (quitting) {
+          cancelled = true;
+          return;
+        }
+        if (cfg.timeout && Clock::now() >= deadline) {
+          timed_out = true;
+          cancelled = true;
+          return;
+        }
         try {
           refresh();
         } catch (...) {
+          disconnected = true;
           cancelled = true;
           return;
         }
       }
     });
     try {
+      struct Guard {
+        explicit Guard(const std::atomic_bool &flag) { cancel_git = &flag; }
+        ~Guard() { cancel_git = nullptr; }
+      } guard(cancelled);
       execute();
     } catch (const std::exception &e) {
       if (uncertain)
         throw;
-      detail = e.what();
+      detail = detail.empty() ? e.what() : detail + ": " + e.what();
     }
     monitor.request_stop();
     monitor.join();
-    if (stop()) {
-      state = "stopped";
+    if (timed_out || disconnected) {
+      state = Outcome::Failed;
+      detail = timed_out ? "job timeout after " + to_string(cfg.timeout) + " seconds"
+                         : "heartbeat failed, inspect worktree before retry";
+    } else if (stop()) {
+      state = Outcome::Stopped;
       detail = "worker interrupted or stop requested";
     }
     upload();
-    lease.ask("finish", {{"status", state},
+    lease.ask("finish", {{"status", status_name(state)},
                          {"detail", detail + " on " + lease.worker + " in " + dir.string()}});
   }
 };
@@ -363,8 +572,15 @@ void worker(Client c, Options o) {
   // Keep going until nothing is queued, then exit.
   bool drain = o.flag("--drain");
   int slots = number(o.get("--concurrency", "1"), 1, 128);
+  const int limit = number(o.get("--machine-slots", env("HQ_MACHINE_SLOTS", "0")), 0, 128);
+  const int gpu = number(o.get("--gpu-slots", env("HQ_GPU_SLOTS", "0")), 0, 128);
+  const int memory = number(env("HQ_MIN_FREE_MIB", "0"), 0);
+  const int disk = number(env("HQ_MIN_DISK_MIB", "0"), 0);
+  const int load = number(env("HQ_MAX_LOAD", "0"), 0);
   Config cfg{};
   cfg.client = c;
+  cfg.timeout = number(o.get("--timeout", env("HQ_JOB_TIMEOUT", "0")), 0, 604800);
+  cfg.log_limit = number(o.get("--log-bytes", env("HQ_LOG_BYTES", "0")), 0);
   cfg.cmd = o.cmd;
   cfg.merge = o.flag("--auto-merge");
   cfg.github = o.flag("--github");
@@ -400,13 +616,44 @@ void worker(Client c, Options o) {
   std::signal(SIGINT, [](int) { quitting = true; });
   std::signal(SIGTERM, [](int) { quitting = true; });
   std::atomic_bool errors = false;
+  // Share negative polls across permanent slots. Never cache a successful
+  // claim or a probe that could not reserve a GPU.
+  std::mutex probes;
+  Clock::time_point next_probe{};
   std::vector<std::jthread> pool;
   for (int i = 0; i < slots; ++i)
     pool.emplace_back([&] {
+      int idle = 0;
       while (!quitting) {
         try {
-          auto jobs = c.ask("claim", cfg.claim);
+          std::unique_lock probe(probes, std::defer_lock);
+          if (!once && !drain) {
+            probe.lock();
+            if (Clock::now() < next_probe) {
+              probe.unlock();
+              std::this_thread::sleep_for(100ms);
+              continue;
+            }
+          }
+          Reservation slot, accelerator;
+          auto offer = cfg.claim;
+          bool available = resources_available(memory, disk, load) && slot.acquire("slot", limit);
+          if (available && gpu && !accelerator.acquire("gpu", gpu))
+            offer["gpu_busy"] = "1";
+          auto jobs = available ? c.ask("claim", offer) : Rows{};
+          if (probe.owns_lock()) {
+            if (available && jobs.empty() && !offer.contains("gpu_busy"))
+              next_probe = Clock::now() + std::chrono::milliseconds(std::min(10000, std::max(1000, idle * 200)));
+            probe.unlock();
+          }
           if (!jobs.empty()) {
+            idle = 0;
+            auto tags = "," + jobs.front()["tags"] + ",";
+            if (accelerator.fd >= 0 && tags.find(",gpu,") == string::npos &&
+                tags.find(",cuda,") == string::npos) {
+              close(accelerator.fd);
+              accelerator.fd = -1;
+            }
             Attempt(cfg, jobs.front()).run();
             if (!once)
               continue;
@@ -417,7 +664,9 @@ void worker(Client c, Options o) {
         }
         if (once || drain)
           return;
-        for (int j = 0; j < 20 && !quitting; ++j)
+        // Poll quickly after work, then back off to one probe per ten seconds.
+        idle = std::min(100, idle ? idle * 2 : 10);
+        for (int j = 0; j < idle && !quitting; ++j)
           std::this_thread::sleep_for(100ms);
       }
     });

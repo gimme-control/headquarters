@@ -63,16 +63,26 @@ int run(Args input) {
   bool machine = o.flag("--json");
   if (o.args.empty() || o.flag("--help")) {
     std::cout
-        << "hq [--json] COMMAND [--project NAME] [--connect SSH_ALIAS]\n"
-           "init | assign PROMPT [--agent NAME] [--machine NAME] [--requires TAGS] [--private]\n"
-           "list | workers | inbox [--all] | show/thread/runs/stop/retry/attach ID\n"
-           "logs ID [--run RUN] | send/memo/block/resume/resolve ID TEXT\n"
+        << "hq [--json] COMMAND [--project NAME] [--connect SSH_ALIAS | --local]\n"
+           "version | context | capabilities | status | doctor | events ID\n"
+           "init | assign PROMPT [--agent NAME] [--machine NAME] [--request-id KEY] [--base latest|submitted|SHA] [--requires TAGS] [--private]\n"
+           "list [--limit N] | workers | inbox [--all] [--limit N] | thread ID [--limit N] | show/runs/stop/retry/attach ID\n"
+           "logs ID [--run RUN] [--tail BYTES] | send/memo/block/resume/resolve ID TEXT\n"
            "worker [--name NAME] [--once] [--interactive] [--concurrency N]\n"
-           "       [--drain] [--github] -- PROGRAM ARGS...\n"
+           "       [--drain] [--github] [--timeout SECONDS] [--log-bytes N] [--machine-slots N] [--gpu-slots N] -- PROGRAM ARGS...\n"
            "serve [--worker NAME | --mailbox] [--project NAME]\n";
     return 0;
   }
+  bool local = o.flag("--local");
   auto op = o.pop();
+  if (op == "version") {
+    o.done();
+    if (machine)
+      std::cout << json(Rows{build_info()}) << "\n";
+    else
+      print(build_info(), op);
+    return 0;
+  }
   Client c{o.get("--connect", env("HQ_CONNECT")),
            o.get("--project", env("HQ_PROJECT")),
            env("HQ_MAIL"),
@@ -95,14 +105,57 @@ int run(Args input) {
     serve(w, c.project);
     return 0;
   }
-  if (c.project.empty() && op != "init")
-    c.project = git(".", {"config", "--local", "--get", "hq.project"});
+  const bool from_repo = c.project.empty() && op != "init";
+  string repo_host;
+  if (from_repo) {
+    // Read the project and route from the same config invocation. -z separates
+    // entries even when an invalid value contains a newline.
+    auto config = exec({"git", "config", "--local", "-z", "--get-regexp", "^hq[.](project|connect)$"});
+    require(config.code == 0 || config.code == 1, "cannot read HQ configuration");
+    size_t start = 0;
+    while (start < config.out.size()) {
+      auto end = config.out.find('\0', start);
+      require(end != string::npos, "incomplete HQ configuration");
+      auto entry = config.out.substr(start, end-start);
+      if (entry.starts_with("hq.project\n"))
+        c.project = name(entry.substr(11));
+      else if (entry.starts_with("hq.connect\n"))
+        repo_host = name(entry.substr(11));
+      else
+        fail("missing value in HQ configuration");
+      start = end+1;
+    }
+  }
   require(!c.project.empty(), "run init --project NAME");
   name(c.project);
+  auto route = home / "routes" / c.project;
+  if (local)
+    c.host.clear();
+  else if (!agent && c.host.empty() && fs::exists(route)) {
+    std::ifstream file(route);
+    string host;
+    require(bool(std::getline(file, host)), "cannot read pinned coordinator");
+    c.host = name(host);
+  } else if (!agent && c.host.empty())
+    c.host = repo_host;
+  if (op == "context") {
+    o.done();
+    Row info{{"project", c.project}, {"coordinator", c.host.empty() ? "local" : c.host}};
+    if (machine)
+      std::cout << json(Rows{info}) << "\n";
+    else
+      print(info, op);
+    return 0;
+  }
   if (op == "worker") {
     worker(c, o);
     return 0;
   }
+  const bool history = op == "list" || op == "inbox" || op == "thread";
+  const auto bound = history ? o.get("--limit") : "";
+  const int limit = bound.empty() ? 0 : number(bound, 1, 10000);
+  const bool newest = op == "thread" && limit;
+  Rows messages;
   Row p;
   auto body = [&]() {
     if (o.cmd.empty())
@@ -115,10 +168,20 @@ int run(Args input) {
   if (op == "assign") {
     p["agent"] = o.get("--agent", "default");
     p["machine"] = o.get("--machine");
+    p["request_id"] = o.get("--request-id");
     p["tags"] = o.get("--requires");
     p["private"] = o.flag("--private") ? "1" : "0";
     p["prompt"] = body();
-    p["base"] = git(".", {"rev-parse", "--verify", "HEAD^{commit}"});
+    auto base = o.get("--base", "auto");
+    p["policy"] = base;
+    if (base == "auto" || base == "latest" || base == "submitted")
+      base = "HEAD";
+    else {
+      require((base.size() == 40 || base.size() == 64) &&
+              base.find_first_not_of("0123456789abcdef") == string::npos, "invalid base");
+      p["policy"] = "submitted";
+    }
+    p["base"] = git(".", {"rev-parse", "--verify", base + "^{commit}"});
   } else if (op == "inbox")
     p["all"] = o.flag("--all") ? "1" : "0";
   else if (op == "init") {
@@ -126,7 +189,7 @@ int run(Args input) {
     require(fs::weakly_canonical(home) != root &&
                 !fs::weakly_canonical(home).string().starts_with(root + "/"),
             "HQ_HOME inside repository");
-  } else if (op != "list" && op != "workers") {
+  } else if (op != "list" && op != "workers" && op != "status" && op != "doctor" && op != "capabilities") {
     bool target = op == "show" && !o.args.empty();
     if (op == "reply")
       target = o.args.size() + o.cmd.size() > 1;
@@ -134,6 +197,7 @@ int run(Args input) {
       p["id"] = o.pop();
     if (op == "logs") {
       p["run"] = o.get("--run");
+      p["tail"] = o.get("--tail");
       p["after"] = "0";
     }
     if (op == "send" || op == "memo" || op == "reply" || op == "block" || op == "resume" ||
@@ -146,8 +210,50 @@ int run(Args input) {
     return attach(c.ask("show", p).at(0));
   int count = 0;
   while (true) {
-    p["skip"] = to_string(count);
+    const int batch = limit ? std::min(12, limit - count) : 12;
+    p["skip"] = to_string(count); // legacy coordinators still understand offsets
+    if (history) {
+      p["limit"] = to_string(batch);
+      if (newest)
+        p["newest"] = "1";
+    }
     auto rows = c.ask(op, p);
+    if (newest && !c.host.empty() && !rows.empty())
+      require(rows.front().contains("_newest"), "upgrade coordinator for latest thread reads");
+    if (history && rows.size() > size_t(batch))
+      rows.resize(batch);
+    if (history && !rows.empty()) {
+      p["cursor"] = rows.back().at("id");
+      if (op == "inbox")
+        p["priority"] = rows.back().at("status");
+    }
+    if (newest) {
+      for (auto &row : rows) {
+        row.erase("_newest");
+        messages.push_back(std::move(row));
+      }
+      if (rows.size() == size_t(batch) && int(messages.size()) < limit) {
+        count = int(messages.size());
+        continue;
+      }
+      std::reverse(messages.begin(), messages.end());
+      rows = std::move(messages);
+      count = 0;
+    }
+    if (op == "status" || op == "doctor" || op == "capabilities") {
+      auto &info = rows.at(0);
+      info["coordinator"] = c.host.empty() ? "local" : c.host;
+      info["client_revision"] = HQ_REVISION;
+      info["build_match"] = info.at("revision") == HQ_REVISION ? "yes" : "no";
+      if (op != "capabilities") {
+        for (int skip = 0;; skip += 12) {
+          auto page = c.ask("workers", {{"skip", to_string(skip)}});
+          rows.insert(rows.end(), page.begin(), page.end());
+          if (page.size() < 12)
+            break;
+        }
+      }
+    }
     // Agent callers must not return success while waiting for the worker to observe the block.
     if (agent && op == "block") {
       for (;;) {
@@ -158,8 +264,28 @@ int run(Args input) {
         require(state == "blocked", "assignment interrupted before approval");
       }
     }
-    if (op == "init")
+    if (op == "init") {
       git(".", {"config", "--local", "hq.project", c.project});
+      if (!c.host.empty()) {
+        fs::create_directories(route.parent_path());
+        auto tmp = route.parent_path() / nonce();
+        std::ofstream file(tmp);
+        file << name(c.host) << "\n";
+        file.close();
+        require(bool(file), "cannot persist coordinator");
+        fs::rename(tmp, route);
+      }
+      // Keep trusted checkout paths outside the repository. The generic desktop
+      // adapter only accepts a project name, never a caller-supplied directory.
+      auto registry = home / "checkouts";
+      fs::create_directories(registry);
+      auto tmp = registry / nonce();
+      std::ofstream file(tmp);
+      file << json(Row{{"repo", git(".", {"rev-parse", "--show-toplevel"})}});
+      file.close();
+      require(bool(file), "cannot persist checkout");
+      fs::rename(tmp, registry / (c.project + ".json"));
+    }
     if (machine && !count)
       std::cout << "[";
     for (auto &r : rows) {
@@ -169,7 +295,7 @@ int run(Args input) {
         print(r, op);
       ++count;
     }
-    if (rows.size() < (op == "logs" ? 32u : 12u))
+    if (newest || (limit && count >= limit) || op == "status" || op == "doctor" || rows.size() < (op == "logs" ? 32u : 12u))
       break;
     if (op == "logs") {
       p["after"] = rows.back()["id"];

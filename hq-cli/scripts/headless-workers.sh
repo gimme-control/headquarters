@@ -9,33 +9,26 @@ set -euo pipefail
 
 if [[ ${1:-} == _job ]]; then
   # Runs inside the job's own worktree. HQ sets HQ_BIN, HQ_HOME and HQ_PROMPT.
-  memo='"$HQ_BIN" memo'
-  # Claude refuses a command whose program is a variable, since it cannot check
-  # what would run. Give it the value instead, so a plain allow rule matches.
-  if [[ $2 == claude ]]; then memo="$HQ_BIN memo"; fi
+  # The trusted wrapper, not the agent, saves the final message.
   prompt="$HQ_PROMPT
 
 ---
-You are running unattended in a fresh Git worktree. Nobody can answer questions
-or approve actions. If something is refused, do not work around it. Say so in
-the memo. HQ commits your changes when you exit.
-Finish by saving a short plain-text memo: what you did, the evidence, and any
-open question. Run exactly this form as a command of its own, with the memo in
-single quotes and no single quotes inside it:
-$memo 'your memo'"
+You are working unattended. HQ commits your changes after exit. Do not push.
+Return a short final memo with your findings, evidence and open questions."
   case "$2" in
-    claude)
-      # File edits are accepted, as is the memo command. Everything else follows
-      # your own Claude settings, and anything that would ask is refused.
-      exec claude -p --permission-mode acceptEdits --permission-prompts none \
-        --strict-mcp-config --allowedTools "Bash($memo *)" -- "$prompt" ;;
-    codex)
-      # The sandbox stays on. Saving a memo writes to the HQ database, so that
-      # folder is writable along with the worktree.
-      exec codex exec --sandbox workspace-write --add-dir "$HQ_HOME" \
-        --color never -- "$prompt" ;;
+    claude) cmd=(claude -p --permission-mode acceptEdits --permission-prompts none
+                   --strict-mcp-config -- "$prompt") ;;
+    codex) cmd=(codex exec --sandbox workspace-write --color never -- "$prompt") ;;
+    *) exit 2 ;;
   esac
-  exit 2
+  rc=0
+  memo=$(env -u HQ_HOME -u HQ_CONNECT -u HQ_BIN HQ_MAIL=disabled "${cmd[@]}" |
+         tail -c 60000 | iconv -c -f utf-8 -t utf-8) || rc=$?
+  if [[ -n ${memo//[[:space:]]/} ]]; then
+    printf '%s\n' "$memo"
+    "$HQ_BIN" memo -- "$memo"
+  fi
+  exit "$rc"
 fi
 
 repo=${1:?Usage: headless-workers.sh REPO [PROJECT]}
@@ -52,7 +45,7 @@ done
 cd "$repo"
 git rev-parse --verify --quiet HEAD >/dev/null || { echo "$repo needs a commit" >&2; exit 1; }
 project=${2:-$(git config --local --get hq.project || basename "$(git rev-parse --show-toplevel)")}
-"$hq" init --project "$project" >/dev/null
+"$hq" --local init --project "$project" >/dev/null
 
 pids=()
 trap 'trap - EXIT INT TERM; kill "${pids[@]}" 2>/dev/null || true; wait' EXIT
@@ -60,7 +53,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 for agent in claude codex; do
   # Separate agent names keep these jobs away from any interactive workers.
-  "$hq" worker --name "$project-$agent-headless" --agent "$agent-headless" \
+  "$hq" --local worker --name "$project-$agent-headless" --agent "$agent-headless" \
     -- bash "$self" _job "$agent" &
   pids+=($!)
 done

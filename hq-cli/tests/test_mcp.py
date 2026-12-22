@@ -21,7 +21,7 @@ TOOLS = [
     "send",
     "resume",
     "stop",
-    "workers",
+    "workers", "status", "doctor", "events", "runs", "retry", "resolve",
 ]
 
 
@@ -31,8 +31,7 @@ class Client:
             [
                 sys.executable,
                 SERVER,
-                "--repo",
-                test.repo,
+                *([] if "--registered" in extra else ["--repo", test.repo]),
                 "--bin",
                 binary,
                 "--home",
@@ -103,6 +102,49 @@ class MCPTest(unittest.TestCase):
             HQ, "worker", "--once", "--agent", agent, "--", sys.executable, "-c", code
         )
 
+    def test_bounded_history(self):
+        import sqlite3
+        with sqlite3.connect(Path(self.home)/"hq.sqlite3") as db:
+            db.executemany("INSERT INTO tasks(project,prompt,agent,tags,base,status,memo) VALUES('demo',?,'default','','','completed','memo')",
+                           [("x"*60000,)]*300 + [("recent",)])
+            db.executemany("INSERT INTO messages(task,sender,body) VALUES(301,'human',?)",
+                           [("x"*60000,)]*300 + [("first",),("second",)])
+        c = Client(self)
+        self.assertIn("recent", c.tool("list",limit=1))
+        self.assertIn("recent", c.tool("inbox",limit=1))
+        thread = c.tool("thread",id=301,limit=2)
+        self.assertLess(thread.index("first"),thread.index("second"))
+
+    def test_registered_projects(self):
+        c = Client(self, extra=["--registered"], HQ_PROJECT="wrong", HQ_CONNECT="wrong")
+        self.assertIn("result",c.rpc("initialize"))
+        tools = c.rpc("tools/list")["result"]["tools"]
+        self.assertEqual(len(tools), len(TOOLS)+1)
+        self.assertEqual(tools[0]["name"], "projects")
+        for tool in tools[1:]:
+            self.assertIn("project",tool["inputSchema"]["required"])
+        self.assertEqual(json.loads(c.tool("projects"))[0]["project"], "demo")
+        other = self.tmp/"other"
+        self.sh("git","clone","-q",self.repo,str(other))
+        self.sh(HQ,"init","--project","second",cwd=other)
+        self.assertEqual([r["project"] for r in json.loads(c.tool("projects"))],["demo","second"])
+        c.tool("assign",project="second",prompt="only second")
+        self.assertEqual(json.loads(self.sh(HQ,"--json","list")),[])
+        self.assertIn("only second",c.tool("list",project="second"))
+        c.tool("stop",project="demo",id=1,ok=False)
+        c.tool("assign",prompt="no project",ok=False)
+        c.tool("assign",project="../demo",prompt="bad",ok=False)
+        c.tool("assign",project="demo",prompt="bad",connect="other",ok=False)
+        c.tool("inbox",project="demo",all_projects=True,ok=False)
+        self.sh("git","config","hq.project","renamed",cwd=other)
+        c.tool("assign",project="second",prompt="mismatch",ok=False)
+        self.assertEqual(len(json.loads(self.sh(HQ,"--json","list","--project","second"))),1)
+        routes = Path(self.home)/"routes"
+        routes.mkdir()
+        (routes/"demo").write_text("invalid alias")
+        c.tool("assign",project="demo",prompt="no fallback",ok=False)
+        self.assertEqual(json.loads(self.sh(HQ,"--local","--json","list")),[])
+
     def test_protocol(self):
         c = Client(self)
         r = c.rpc("initialize", protocolVersion="2025-06-18", capabilities={})["result"]
@@ -115,9 +157,24 @@ class MCPTest(unittest.TestCase):
         tools = c.rpc("tools/list")["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], TOOLS)
         self.assertEqual(c.rpc("nope")["error"]["code"], -32601)
-        self.assertEqual(c.rpc("tools/call", name="retry")["error"]["code"], -32602)
+        self.assertEqual(c.rpc("tools/call", name="invalid")["error"]["code"], -32602)
         self.assertEqual(c.raw("not json")["error"]["code"], -32700)
         self.assertEqual(c.raw("[]")["error"]["code"], -32600)
+
+    def test_observability_and_retry(self):
+        c = Client(self)
+        for tool in ("status", "doctor"):
+            self.assertIn("build_match", c.tool(tool))
+        for _ in range(2):
+            c.tool("assign", prompt="check", agent="default", request_id="r1")
+        self.assertEqual(len(json.loads(self.sh(HQ, "--json", "list"))), 1)
+        self.work("raise SystemExit(1)")
+        self.assertIn("failed", c.tool("events", id=1))
+        self.assertIn("failed", c.tool("runs", id=1))
+        c.tool("retry", id=1)
+        self.work("open('result','w').write('done')")
+        c.tool("resolve", id=1, text="checked")
+        self.assertIn("completed", c.tool("show", id=1))
 
     def test_arguments_are_data(self):
         c = Client(self)
@@ -187,7 +244,7 @@ class MCPTest(unittest.TestCase):
         with ThreadPoolExecutor(2) as pool:
             list(pool.map(ten, (a, b)))
         self.assertEqual(len(json.loads(self.sh(HQ, "--json", "list"))), 20)
-        self.assertIn("5 of 20", a.tool("list", limit=5))
+        self.assertIn("Showing 5 HQ records. More available.", a.tool("list", limit=5))
         self.work(
             "import os,subprocess as s;s.check_call([os.environ['HQ_BIN'],'memo','found it'])"
         )
