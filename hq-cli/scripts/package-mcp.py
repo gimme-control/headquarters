@@ -1,14 +1,17 @@
 """Build the HQ plugin without bundling any personal routes or credentials."""
 from pathlib import Path
 import json
+import re
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 root = Path(__file__).resolve().parents[1]
 package = root/"hq.zip"
+# CMakeLists.txt is the only place the version is written. The binary gets it there too.
+version = re.search(r"project\(hq_cli VERSION (\d+\.\d+\.\d+)", (root/"CMakeLists.txt").read_text())[1]
 manifest = {
     "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
     "name": "hq",
-    "version": "0.2.1",
+    "version": version,
     "description": "Manage assignments and workers across registered HQ projects.",
     "extensions": {"com.openai":{"interface":{"displayName":"HQ"}}},
 }

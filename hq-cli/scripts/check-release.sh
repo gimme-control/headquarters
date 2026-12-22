@@ -9,7 +9,7 @@ if [[ $# -gt 0 ]]; then shift; fi
 cmake -S . -B "$b" -DCMAKE_BUILD_TYPE=Release "$@"
 cmake --build "$b" -j"${JOBS:-2}"
 export HQ_TEST_SSHD=${HQ_TEST_SSHD:-/usr/sbin/sshd}
-test -x "$HQ_TEST_SSHD"
+[[ -x $HQ_TEST_SSHD ]] || { echo "Missing sshd at $HQ_TEST_SSHD. Install openssh-server or set HQ_TEST_SSHD." >&2; exit 1; }
 ctest --test-dir "$b" -V -j2
 python3 -B tests/bench.py "$b/hq"
 python3 -B tests/bench_remote.py "$b/hq" --sshd="$HQ_TEST_SSHD"
