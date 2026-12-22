@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <poll.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char **environ;
@@ -13,13 +15,22 @@ struct Process::Impl {
   bool group = false;
   std::optional<int> result;
   Impl(const Args &args, const fs::path &cwd, const Environment &vars, const fs::path &out,
-       const fs::path &in, bool tty, bool combine, int stream, bool foreground) {
+       const fs::path &in, bool tty, bool combine, int stream, bool foreground, const fs::path &error) {
     Args storage;
     for (auto e = environ; *e; ++e) {
       string item(*e);
-      if (vars.contains("HQ_MAIL") &&
-          (item.starts_with("HQ_") || item.starts_with("SSH_") || item.starts_with("TMUX=")))
-        continue;
+      if (vars.contains("HQ_MAIL")) {
+        // Job programs authenticate via their own home. Do not forward arbitrary
+        // credentials, loader settings or SSH agent sockets from the coordinator.
+        auto key = item.substr(0, item.find('='));
+        static const Args allowed{"HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "LANG",
+                                  "TZ", "COLORTERM", "CUDA_VISIBLE_DEVICES", "CUDA_HOME",
+                                  "ORACLE_UNIT", "ORACLE_AGENT_HOME", "GIT_CONFIG_NOSYSTEM",
+                                  "GIT_CONFIG_GLOBAL"};
+        if (std::find(allowed.begin(), allowed.end(), key) == allowed.end() &&
+            !key.starts_with("LC_"))
+          continue;
+      }
       if (!vars.contains(item.substr(0, item.find('='))))
         storage.push_back(item);
     }
@@ -66,6 +77,9 @@ struct Process::Impl {
                                                O_CREAT | O_TRUNC | O_WRONLY, 0600));
         if (combine)
           check(posix_spawn_file_actions_adddup2(&actions, 1, 2));
+        else if (!error.empty())
+          check(posix_spawn_file_actions_addopen(&actions, 2, error.c_str(),
+                                                O_CREAT | O_TRUNC | O_WRONLY, 0600));
       }
     }
     check(posix_spawn_file_actions_addclosefrom_np(&actions, 3));
@@ -110,13 +124,36 @@ struct Process::Impl {
 };
 Process::Process(const Args &args, const fs::path &cwd, const Environment &vars,
                  const fs::path &out, const fs::path &in, bool tty, bool combine, int stream,
-                 bool foreground) {
+                 bool foreground, const fs::path &error) {
   require(!args.empty() && !args.front().empty(), "missing executable");
-  impl = std::make_unique<Impl>(args, cwd, vars, out, in, tty, combine, stream, foreground);
+  impl = std::make_unique<Impl>(args, cwd, vars, out, in, tty, combine, stream, foreground, error);
 }
 Process::~Process() = default;
 std::optional<int> Process::poll() { return impl->poll(false); }
-int Process::wait() { return *impl->poll(true); }
+int Process::wait(const std::atomic_bool *cancel) {
+  if (!cancel || impl->result)
+    return *impl->poll(true);
+  // Wake immediately on Git exit while bounding cancellation latency on hung hooks.
+  struct Watch {
+    int fd = -1;
+    ~Watch() { if (fd >= 0) close(fd); }
+  } watch;
+#ifdef SYS_pidfd_open
+  watch.fd = int(syscall(SYS_pidfd_open, impl->pid, 0));
+#endif
+  while (true) {
+    if (auto result = poll())
+      return *result;
+    require(!*cancel, "Git subprocess interrupted, inspect worktree");
+    if (watch.fd < 0) {
+      std::this_thread::sleep_for(1ms);
+      continue;
+    }
+    pollfd descriptor{watch.fd, POLLIN, 0};
+    if (::poll(&descriptor, 1, 100) < 0 && errno != EINTR)
+      fail(strerror(errno));
+  }
+}
 void Process::pause(bool paused) {
   require(impl->group && !impl->result, "no active process group");
   if (kill(-impl->pid, paused ? SIGSTOP : SIGCONT) && errno != ESRCH)
@@ -125,6 +162,7 @@ void Process::pause(bool paused) {
 int terminal(const Args &args) {
   return Process(args, fs::current_path(), {}, {}, {}, true).wait();
 }
+thread_local const std::atomic_bool *cancel_git = nullptr;
 Result exec(const Args &args, const string &input) {
   fs::create_directories(home / "tmp");
   auto dir = home / "tmp" / nonce();
@@ -144,19 +182,23 @@ Result exec(const Args &args, const string &input) {
     require(bool(f), "cannot write input");
   }
   Process child(args, fs::current_path(), {{"GIT_TERMINAL_PROMPT", "0"}}, out,
-                input.empty() ? fs::path{} : in, false, false);
-  auto code = child.wait();
+                input.empty() ? fs::path{} : in, false, false, -1, false, dir / "err");
+  auto code = child.wait(args.front() == "git" ? cancel_git : nullptr);
   auto size = fs::file_size(out);
   require(size <= 16777216, "command output too large");
   std::ifstream f(out, std::ios::binary);
   string result(size, 0);
   f.read(result.data(), result.size());
   require(bool(f), "cannot read command output");
-  return {code, std::move(result)};
+  std::ifstream errors(dir / "err", std::ios::binary);
+  string error(2048, 0);
+  errors.read(error.data(), error.size());
+  error.resize(errors.gcount());
+  return {code, std::move(result), std::move(error)};
 }
 string checked(const Args &args) {
   auto r = exec(args);
-  require(!r.code, args.front() + ": " + r.out.substr(0, 1000));
+  require(!r.code, args.front() + ": " + (r.error.empty() ? r.out : r.error).substr(0, 1000));
   while (!r.out.empty() && (r.out.back() == '\n' || r.out.back() == '\r'))
     r.out.pop_back();
   return r.out;

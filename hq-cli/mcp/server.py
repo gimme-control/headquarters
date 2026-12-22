@@ -10,6 +10,8 @@ import json
 import os
 import re
 import secrets
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import threading
@@ -52,7 +54,7 @@ def limit_arg(default):
 # name: (description, properties, required, read only, destructive)
 TOOLS = {
     "assign": (
-        "Queue a job for a worker, starting from the repo's HEAD commit in its own "
+        "Queue work from the latest default branch on Oracle or submitted HEAD in a laptop "
         + "Git worktree. Uncommitted changes are not included.",
         {
             "prompt": text_arg("The complete, self-contained task"),
@@ -60,6 +62,8 @@ TOOLS = {
                 **text_arg("Agent to use, such as claude or codex"),
                 "default": "claude",
             },
+            "base": text_arg("auto, latest on Oracle, submitted, or a full commit SHA"),
+            "request_id": text_arg("Stable key for a retry of the same submission"),
             "machine": text_arg(
                 "Machine to run on, such as laptop. Leave out for the default"
             ),
@@ -72,7 +76,7 @@ TOOLS = {
             "private": {
                 "type": "boolean",
                 "default": False,
-                "description": "Hide this job and other jobs from each other",
+                "description": "Limit mailbox discovery only. Shared accounts and files remain accessible.",
             },
         },
         ["prompt"],
@@ -145,7 +149,13 @@ TOOLS = {
         False,
     ),
     "stop": ("Stop a queued or running assignment.", {"id": ID}, ["id"], False, True),
-    "workers": ("List workers and whether they are online.", {}, [], True, False),
+    "workers": ("List registered workers and capacity.", {}, [], True, False),
+    "status": ("Show coordinator, revisions, queue and workers.", {}, [], True, False),
+    "doctor": ("Check coordinator database and configuration.", {}, [], True, False),
+    "events": ("Read assignment state history.", {"id": ID}, ["id"], True, False),
+    "runs": ("Read execution attempts.", {"id": ID}, ["id"], True, False),
+    "retry": ("Retry only with explicit user approval.", {"id": ID}, ["id"], False, True),
+    "resolve": ("Mark reviewed work complete without merging.", {"id": ID, "text": text_arg("Decision")}, ["id","text"], False, True),
 }
 
 
@@ -210,7 +220,7 @@ def validate(tool, args):
             raise ToolError(f"{key} must be a list of at most {spec['maxItems']} items")
         out[key] = value
     # These become option values, so they must never look like an option.
-    for name in [out.get("agent"), out.get("machine"), *(out.get("requires") or [])]:
+    for name in [out.get("request_id"), out.get("agent"), out.get("machine"), *(out.get("requires") or [])]:
         if name is not None and not (isinstance(name, str) and NAME.fullmatch(name)):
             raise ToolError(
                 "agent, machine and requires accept only letters, digits and _ - . @"
@@ -244,7 +254,7 @@ class HQ:
     def __init__(self, binary, repo, home, pull=False, connect=None):
         self.binary, self.repo, self.pull = str(binary), str(repo), pull
         # Pin routing at launch. Never take a host from tool input or inherited HQ_*.
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("HQ_")}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("HQ_", "GIT_"))}
         self.env["HQ_HOME"] = str(home)
         if connect:
             if not NAME.fullmatch(connect):
@@ -328,9 +338,17 @@ class HQ:
             raise ToolError("Remote HQ is scoped to this project.")
         id_ = str(a.get("id"))
         if tool == "assign":
+            if a["base"] and a["base"] not in ("auto", "latest", "submitted") and not re.fullmatch(
+                r"[0-9a-f]{40}(?:[0-9a-f]{24})?", a["base"]
+            ):
+                raise ToolError("invalid base")
             if self.pull:
                 self.update()
             cmd = ["assign", "--agent", a["agent"]]
+            if a["base"]:
+                cmd += ["--base", a["base"]]
+            if a["request_id"]:
+                cmd += ["--request-id", a["request_id"]]
             if a["machine"]:
                 cmd += ["--machine", a["machine"]]
             if a["requires"]:
@@ -338,22 +356,27 @@ class HQ:
             if a["private"]:
                 cmd.append("--private")
             return self.dump(self.rows(*cmd, "--", a["prompt"]))
-        if tool in ("send", "resume"):
+        if tool in ("send", "resume", "resolve"):
             return self.dump(self.rows(tool, id_, "--", a["text"]))
-        if tool == "stop":
-            return self.dump(self.rows("stop", id_))
+        if tool in ("stop", "retry"):
+            return self.dump(self.rows(tool, id_))
+        if tool in ("events", "runs"):
+            return self.untrusted(self.rows(tool, id_))
         if tool == "logs":
             return self.logs(id_, a["run"], a["max_chars"])
-        if tool == "workers":
-            return self.dump(self.rows("workers"))
+        if tool in ("workers", "status", "doctor"):
+            return self.dump(self.rows(tool))
         if tool == "show":
             return self.untrusted(self.rows("show", id_))
+        # One extra row tells us whether more exist without counting all history.
+        limit = a["limit"]
+        bound = ("--limit", str(limit + 1))
         if tool == "thread":
-            rows = self.rows("thread", id_)
-            kept = rows[-a["limit"] :]
+            rows = self.rows("thread", id_, *bound)
+            kept = rows[-limit:]
         else:
-            rows = self.rows(tool, *(["--all"] if a.get("all_projects") else []))
-            kept = rows[: a["limit"]]
+            rows = self.rows(tool, *bound, *(["--all"] if a.get("all_projects") else []))
+            kept = rows[:limit]
             for row in kept:
                 for key, size in (("prompt", 300), ("detail", 300), ("memo", PREVIEW)):
                     if key in row:
@@ -363,12 +386,12 @@ class HQ:
     def logs(self, id_, run, max_chars):
         # UTF-8 needs at most four bytes a character.
         raw, total = self.run(
-            "logs", id_, *(["--run", str(run)] if run else []), tail=max_chars * 4
+            "logs", id_, "--tail", str(max_chars * 4), *(["--run", str(run)] if run else []), tail=max_chars * 4
         )
         if not total:
             return "No output yet."
         text = clean(raw.decode("utf-8", "replace"))[-max_chars:]
-        return fence(text, f"End of the job's output ({total} bytes in total).")
+        return fence(text, f"End of the job's output ({total} bytes retrieved).")
 
     @staticmethod
     def dump(value):
@@ -379,30 +402,114 @@ class HQ:
             return "Nothing here."
         note = "HQ records, including text written by other programs."
         if total and total > len(rows):
-            note = f"{len(rows)} of {total} HQ records, including text written by other programs."
+            note = f"Showing {len(rows)} HQ records. More available. Includes text written by other programs."
         return fence(self.dump(rows), note)
+
+
+class Projects:
+    """Resolve each call independently, even after new registrations."""
+    def __init__(self, binary, home):
+        self.binary = binary
+        self.home = home
+
+    def catalog(self):
+        names = set()
+        db = self.home / "hq.sqlite3"
+        if db.is_file():
+            with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
+                names.update(r[0] for r in conn.execute("SELECT name FROM projects"))
+        routes = self.home / "routes"
+        remote = {p.name for p in routes.iterdir() if p.is_file()} if routes.is_dir() else set()
+        return {key: key in remote for key in sorted(names | remote)
+                if NAME.fullmatch(key) and key not in (".", "..")}
+
+    def checkout(self, project):
+        return self.home / "checkouts" / (project + ".json")
+
+    def call(self, tool, args):
+        if not isinstance(args, dict):
+            raise ToolError("arguments must be an object")
+        catalog = self.catalog()
+        if tool == "projects":
+            if args:
+                raise ToolError("projects takes no arguments")
+            return HQ.dump([{"project": key, "coordinator": "remote" if remote else "local",
+                             "checkout_registered": self.checkout(key).is_file()}
+                            for key, remote in catalog.items()])
+        args = dict(args)
+        key = args.pop("project", None)
+        if not isinstance(key, str) or key not in catalog:
+            raise ToolError("Choose a registered project from projects.")
+        if "all_projects" in args:
+            raise ToolError("Read one project at a time.")
+        host = None
+        if catalog[key]:
+            host = (self.home / "routes" / key).read_text().strip()
+            if not NAME.fullmatch(host):
+                raise ToolError("Invalid saved route. Register the project again.")
+        hq = HQ(self.binary, self.home, self.home, connect=host)
+        hq.env["HQ_PROJECT"] = key
+        if tool == "assign":
+            path = self.checkout(key)
+            if not path.is_file():
+                raise ToolError("No checkout recorded. Run hq-cli init --project NAME in the clone.")
+            repo = Path(json.loads(path.read_text())["repo"])
+            if not repo.is_absolute() or not repo.is_dir():
+                raise ToolError("Registered checkout is missing.")
+            match = subprocess.run(["git","config","--local","--get","hq.project"],
+                                   cwd=repo, env=hq.env, capture_output=True, timeout=TIMEOUT)
+            if match.returncode or match.stdout.rstrip(b"\n") != key.encode():
+                raise ToolError("Checkout registration changed. Nothing was assigned.")
+            hq.repo = str(repo)
+        return hq.call(tool, args)
+
+    @staticmethod
+    def tools():
+        tools = [dict(name="projects", description="List registered HQ projects and routing.",
+                      inputSchema=dict(type="object", properties={}, additionalProperties=False),
+                      annotations=dict(readOnlyHint=True, destructiveHint=False, openWorldHint=False))]
+        for name in TOOLS:
+            tool = describe(name)
+            schema = tool["inputSchema"]
+            schema["properties"] = dict(schema["properties"], project=text_arg("Name from projects"))
+            schema["properties"].pop("all_projects", None)
+            schema["required"] = ["project", *schema["required"]]
+            tools.append(tool)
+        return tools
 
 
 def handle(hq, method, params):
     if method == "initialize":
+        try:
+            if isinstance(hq, Projects):
+                caps = HQ(hq.binary, Path.cwd(), hq.home).rows("version")[0]
+            else:
+                caps = hq.rows("capabilities")[0]
+            if caps.get("build_match", "yes") != "yes" or not {"tail", "history_limit"}.issubset(caps.get("features", "").split(",")):
+                raise ToolError("HQ client and coordinator builds differ")
+        except (ToolError, IndexError, ValueError, OSError) as exc:
+            raise RpcError(-32001, f"Check HQ installation and routing: {exc}") from exc
         wanted = params.get("protocolVersion")
         return {
             "protocolVersion": wanted if wanted in PROTOCOLS else PROTOCOLS[0],
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "hq-cli", "version": "0.1.0"},
-            "instructions": INSTRUCTIONS,
+            "serverInfo": {"name": "hq-cli", "version": caps["version"]},
+            "instructions": INSTRUCTIONS + (
+                " Call projects first. Specify the registered project on every operation. "
+                "Ask if the project is ambiguous. Never retry or resolve without authorization."
+                if isinstance(hq, Projects) else ""),
         }
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [describe(name) for name in TOOLS]}
+        return {"tools": hq.tools() if isinstance(hq, Projects) else [describe(name) for name in TOOLS]}
     if method == "tools/call":
         name = params.get("name")
-        if not isinstance(name, str) or name not in TOOLS:
+        if not isinstance(name, str) or (name not in TOOLS and not (name == "projects" and isinstance(hq, Projects))):
             raise RpcError(-32602, "unknown tool")
         try:
             text, failed = hq.call(name, params.get("arguments") or {}), False
-        except (ToolError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+        except (ToolError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as e:
             text, failed = str(e), True
         return {"content": [{"type": "text", "text": text}], "isError": failed}
     raise RpcError(-32601, "method not found")
@@ -440,9 +547,9 @@ def respond(hq, line):
 def main():
     default_home = Path.home() / ".local/state/hq-cli"
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--repo", type=Path, required=True, help="Git repo jobs start from"
-    )
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--repo", type=Path, help="Use a single Git checkout")
+    scope.add_argument("--registered", action="store_true", help="Use all registered projects")
     parser.add_argument("--bin", type=Path, default=Path.home() / ".local/bin/hq-cli")
     parser.add_argument("--connect", help="Use this coordinator SSH alias instead of local HQ")
     parser.add_argument(
@@ -456,14 +563,15 @@ def main():
     # the human's authority. Only humans may delegate.
     if os.environ.get("HQ_MAIL"):
         parser.error("refusing to run inside an HQ job")
-    repo, binary, home = (
-        p.expanduser().resolve() for p in (args.repo, args.bin, args.home)
-    )
-    if not repo.is_dir():
+    binary, home = (p.expanduser().resolve() for p in (args.bin, args.home))
+    if args.registered and (args.connect or args.pull):
+        parser.error("registered mode uses saved routes and never pulls")
+    repo = args.repo.expanduser().resolve() if args.repo else None
+    if repo and not repo.is_dir():
         parser.error(f"no such repo: {repo}")
     if not os.access(binary, os.X_OK) or not binary.is_file():
         parser.error(f"no hq-cli binary at {binary}")
-    hq = HQ(binary, repo, home, args.pull, args.connect)
+    hq = Projects(binary, home) if args.registered else HQ(binary, repo, home, args.pull, args.connect)
     for line in sys.stdin.buffer:
         if line.strip() and (reply := respond(hq, line)) is not None:
             # ASCII escapes keep the stream valid whatever the locale is.

@@ -30,28 +30,40 @@ out=$(dirname "$PWD")
 label=$(basename "$out")
 agent_home=${ORACLE_AGENT_HOME:-/var/lib/hq-agent}
 copy=$agent_home/jobs/$label
-unit=hq-job-$HQ_RUN
+unit=hq-job-$label
 base=$(git rev-parse HEAD)
 setsid bash "$(realpath "${BASH_SOURCE[0]}")" _watch $$ "$unit" </dev/null >/dev/null 2>&1 &
 
 as_agent() { # STEP DIRECTORY PROGRAM ARGS...
   local step=$1 dir=$2
   shift 2
+  # Give every phase the same view of jobs, including Git clone and cleanup.
+  # Only the provider process needs to refresh its shared authentication files.
+  local writable=$copy
+  if [[ $step == run ]]; then writable=$agent_home; fi
+  local isolation=(-p InaccessiblePaths=/var/tmp -p "TemporaryFileSystem=$agent_home/jobs:ro" -p "BindPaths=$copy"
+    -p "TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=512M,mode=1777")
   # ORACLE_UNIT is the worker's own unit. Its end must also end the job.
   sudo -n systemd-run --quiet --wait --pipe --collect --unit="$unit-$step" \
     --uid=hq-agent --gid=hq-agent --working-directory="$dir" \
     -p BindsTo="$ORACLE_UNIT" -p After="$ORACLE_UNIT" \
     -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes \
-    -p PrivateTmp=yes -p ReadWritePaths="$agent_home" -p UMask=0077 \
+    "${isolation[@]}" -p ReadWritePaths="$writable" -p UMask=0077 \
+    -p CPUQuota=100% -p TasksMax=256 -p LimitFSIZE=512M -p PrivateDevices=yes \
+    -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes \
     -p IPAddressDeny=169.254.169.254 -p MemoryMax=2G -- "$@"
 }
 
-git bundle create -q - "refs/heads/$HQ_BRANCH" | as_agent copy "$agent_home/jobs" bash -c '
+[[ $label =~ ^hq-[0-9]+-[0-9]+-[0-9a-f]{20}$ ]] || exit 2
+sudo -n -u hq-agent mkdir -m 700 -- "$copy"
+started=$SECONDS
+git bundle create -q - "refs/heads/$HQ_BRANCH" | as_agent copy "$copy" bash -c '
   set -e
-  mkdir "$1"
   cat > "$1/.bundle"
   git clone -q -b "$2" "$1/.bundle" "$1/work"
-  git -C "$1/work" remote remove origin' _ "$copy" "$HQ_BRANCH"
+  git -C "$1/work" remote remove origin
+  printf "bundle_bytes=%s\n" "$(stat -c %s "$1/.bundle")" >&2' _ "$copy" "$HQ_BRANCH"
+printf 'checkout_seconds=%s\n' "$((SECONDS-started))" >&2
 
 case $HQ_AGENT in
   claude)
@@ -70,7 +82,16 @@ You are running unattended in a fresh Git clone. Nobody can answer questions or
 approve actions. If something is refused, do not work around it, say so. HQ
 commits your file changes when you exit, so do not push. Your final message is
 saved as the memo: plain text, what you did, the evidence, and any open question." \
-  | tee "$out/memo" || rc=$?
+  | python3 -c '
+import sys
+tail = b""
+while chunk := sys.stdin.buffer.read1(65536):
+    sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+    tail = (tail + chunk)[-60000:]
+with open(sys.argv[1], "wb") as f:
+    f.write(tail)
+' "$out/memo" || rc=$?
 
 memo=$(tail -c 60000 "$out/memo" | iconv -c -f utf-8 -t utf-8 || true)
 [[ -z ${memo//[[:space:]]/} ]] || "$HQ_BIN" memo -- "$memo"
@@ -79,5 +100,6 @@ as_agent patch "$copy/work" bash -c \
   'git add -A && git diff --cached --binary --no-ext-diff --no-textconv "$1"' _ "$base" \
   > "$out/patch"
 [[ ! -s $out/patch ]] || git apply --index --whitespace=nowarn "$out/patch"
-as_agent clean "$agent_home" rm -rf "$copy"
+as_agent clean "$copy" find . -mindepth 1 -delete
+sudo -n -u hq-agent rmdir -- "$copy"
 exit "$rc"

@@ -17,6 +17,23 @@ public:
   }
   DB(const DB &) = delete;
   ~DB() { sqlite3_close(db); }
+  void enable_wal() {
+    // SQLite can return BUSY immediately during the journal-mode transition.
+    const auto until = std::chrono::steady_clock::now() + 10s;
+    sqlite3_busy_timeout(db, 200);
+    for (;;) {
+      try {
+        require(query("PRAGMA journal_mode=WAL").front().at("journal_mode") == "wal",
+                "WAL unavailable");
+        break;
+      } catch (const std::runtime_error &) {
+        if (sqlite3_errcode(db) != SQLITE_BUSY || std::chrono::steady_clock::now() >= until)
+          throw;
+        std::this_thread::sleep_for(20ms);
+      }
+    }
+    sqlite3_busy_timeout(db, 10000);
+  }
   void script(const char *sql) {
     if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
       fail(sqlite3_errmsg(db));
@@ -28,7 +45,10 @@ public:
     std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> guard(stmt, sqlite3_finalize);
     for (int i = 1; i <= sqlite3_bind_parameter_count(stmt); ++i) {
       auto &value = values.at(sqlite3_bind_parameter_name(stmt, i) + 1);
-      if (sqlite3_bind_text(stmt, i, value.data(), int(value.size()), SQLITE_STATIC) != SQLITE_OK)
+      bool blob = std::string_view(sqlite3_bind_parameter_name(stmt, i)) == ":binary";
+      auto rc = blob ? sqlite3_bind_blob(stmt, i, value.data(), int(value.size()), SQLITE_STATIC)
+                     : sqlite3_bind_text(stmt, i, value.data(), int(value.size()), SQLITE_STATIC);
+      if (rc != SQLITE_OK)
         fail("binding failed");
     }
     Rows rows;
@@ -52,9 +72,6 @@ DB &codec() {
   return db;
 }
 const char *schema = R"SQL(
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
-BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS workers(
  name TEXT PRIMARY KEY, project TEXT, agent TEXT, tags TEXT, slots INTEGER, host TEXT,
@@ -62,12 +79,13 @@ CREATE TABLE IF NOT EXISTS workers(
 CREATE TABLE IF NOT EXISTS tasks(
  id INTEGER PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(name),
  private INTEGER,prompt TEXT NOT NULL,agent TEXT NOT NULL,tags TEXT NOT NULL,base TEXT NOT NULL,
- status TEXT DEFAULT 'queued',memo TEXT DEFAULT '',explicit INTEGER DEFAULT 0,current INTEGER,created INTEGER DEFAULT(CAST(strftime('%s','now') AS INTEGER)));
+ status TEXT DEFAULT 'queued',memo TEXT DEFAULT '',explicit INTEGER DEFAULT 0,current INTEGER,created INTEGER DEFAULT(CAST(strftime('%s','now') AS INTEGER)),
+ policy TEXT NOT NULL DEFAULT 'auto', submitted TEXT);
 CREATE INDEX IF NOT EXISTS queue ON tasks(project,agent,status,id);
 CREATE TABLE IF NOT EXISTS runs(
  id INTEGER PRIMARY KEY,task INTEGER REFERENCES tasks(id),worker TEXT,host TEXT,
  interactive INTEGER,branch TEXT,session TEXT,mail TEXT UNIQUE,token TEXT UNIQUE,status TEXT,
- started INTEGER DEFAULT(CAST(strftime('%s','now') AS INTEGER)),expires INTEGER,finished INTEGER,detail TEXT DEFAULT '');
+ started INTEGER DEFAULT(CAST(strftime('%s','now') AS INTEGER)),expires INTEGER,finished INTEGER,detail TEXT DEFAULT '', actual_base TEXT);
 CREATE INDEX IF NOT EXISTS lease ON runs(status,expires);
 CREATE INDEX IF NOT EXISTS capacity ON runs(worker,status);
 CREATE INDEX IF NOT EXISTS attempts ON runs(task,id);
@@ -77,20 +95,72 @@ CREATE INDEX IF NOT EXISTS thread ON messages(task,id);
 CREATE TABLE IF NOT EXISTS logs(
  id INTEGER PRIMARY KEY,run INTEGER REFERENCES runs(id),chunk TEXT,offset INTEGER,UNIQUE(run,offset));
 CREATE INDEX IF NOT EXISTS log_page ON logs(run,id);
-PRAGMA user_version=2;
-COMMIT;
+
 )SQL";
+
+// v3 keeps historical hexadecimal log rows intact and stores new output as BLOBs.
+void migrate(DB &db) {
+  db.script("BEGIN IMMEDIATE");
+  auto v = db.query("PRAGMA user_version").front().at("user_version");
+  if (v == "0") {
+    require(db.query("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").empty(),
+            "refusing to initialize nonempty unversioned database");
+    db.script(schema);
+  } else if (v == "2") {
+    require(db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name IN ('policy','submitted')").empty(),
+            "mixed schema detected: use maintenance.py repair-copy on a verified backup");
+    require(db.query("SELECT 1 FROM runs WHERE status='running' AND expires>CAST(strftime('%s','now') AS INTEGER) LIMIT 1").empty(),
+            "drain active v2 workers before schema upgrade");
+    db.script(R"SQL(
+      ALTER TABLE tasks ADD COLUMN policy TEXT NOT NULL DEFAULT 'auto';
+      ALTER TABLE tasks ADD COLUMN submitted TEXT;
+      UPDATE tasks SET submitted=base;
+      ALTER TABLE runs ADD COLUMN actual_base TEXT;
+    )SQL");
+  }
+  if (v == "0" || v == "2")
+    db.script(R"SQL(
+      CREATE TABLE events(id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks(id),
+        run INTEGER, kind TEXT NOT NULL, created INTEGER DEFAULT (strftime('%s','now')));
+      CREATE INDEX event_page ON events(task,id);
+      CREATE TABLE requests(project TEXT, request_id TEXT, task INTEGER REFERENCES tasks(id),
+        original_base TEXT, PRIMARY KEY(project,request_id));
+      CREATE TRIGGER created_task AFTER INSERT ON tasks BEGIN
+        INSERT INTO events(task,kind) VALUES(NEW.id,NEW.status);
+      END;
+      CREATE TRIGGER changed_task AFTER UPDATE OF status ON tasks
+      WHEN OLD.status != NEW.status BEGIN
+        INSERT INTO events(task,run,kind) VALUES(NEW.id,NEW.current,NEW.status);
+      END;
+      CREATE TRIGGER changed_base AFTER UPDATE OF base ON tasks BEGIN
+        INSERT INTO events(task,run,kind) VALUES(NEW.id,NEW.current,'base '||NEW.base);
+      END;
+      PRAGMA user_version=3;
+    )SQL");
+  else
+    require(v == "3", "unsupported database version " + v);
+  db.script(R"SQL(
+    CREATE INDEX IF NOT EXISTS task_history ON tasks(project,id);
+    CREATE INDEX IF NOT EXISTS queued_tasks ON tasks(project,id) WHERE status='queued';
+    CREATE INDEX IF NOT EXISTS inbox_order ON tasks(project,(status='blocked') DESC,
+      (status='review') DESC,id DESC) WHERE memo!='';
+    CREATE INDEX IF NOT EXISTS recent_failures ON runs(worker,finished) WHERE status='failed';
+    COMMIT;
+  )SQL");
+}
 
 DB &database() {
   thread_local auto db = [] {
     fs::create_directories(home);
     auto d = std::make_unique<DB>((home / "hq.sqlite3").string());
-    auto version = d->query("pragma user_version")[0].at("user_version");
-    if (version == "0")
-      d->script(schema);
-    else
-      require(version == "2", "unsupported database version");
+    d->enable_wal();
     d->script("PRAGMA foreign_keys=ON;");
+    // Only skip the writer lock for an already current installation. All
+    // migration decisions are made after BEGIN IMMEDIATE in migrate().
+    if (d->query("SELECT 1 FROM pragma_user_version WHERE user_version=3 AND "
+                 "(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN "
+                 "('task_history','queued_tasks','inbox_order','recent_failures'))=4").empty())
+      migrate(*d);
     return d;
   }();
   return *db;
@@ -129,7 +199,7 @@ void commit(const string &s) {
           "invalid commit");
 }
 const string view =
-    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,
+    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,
  r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status
  FROM tasks t LEFT JOIN runs r ON r.id=t.current )SQL";
 void expire(DB &db) {
@@ -145,17 +215,201 @@ void expire(DB &db) {
 }
 // A project with this file starts its own workers. See scripts/setup-oracle.sh.
 fs::path launcher(const string &project) { return home / "launch" / project; }
-void launch(const string &project) {
-  if (!fs::is_regular_file(launcher(project)))
-    return;
+bool launch(const string &project) {
   // The job is already saved, so a failed start must not look like a failed request.
   try {
-    require(!exec({launcher(project).string()}).code, "launcher failed");
+    if (fs::is_regular_file(launcher(project)))
+      require(!exec({launcher(project).string()}).code, "launcher failed");
+    return true;
   } catch (const std::exception &e) {
     std::cerr << "hq: queued, but no worker started yet: " << e.what() << '\n';
+    return false;
   }
 }
-Rows handle(DB &db, Row &p, const string &worker) {
+// Back off just the failing provider on this worker. A second provider on
+// the same machine can still make progress. Never replay the failed task.
+string cooling(DB &db, const string &project, const string &worker) {
+  auto rows = db.query(R"SQL(
+    SELECT DISTINCT t.agent FROM runs r JOIN tasks t ON t.id=r.task
+    WHERE r.worker=:worker AND r.status='failed' AND t.project=:project
+    AND r.finished>CAST(strftime('%s','now') AS INTEGER)-300 AND (
+       r.detail LIKE 'exit %: provider authentication failed,%'
+       OR (r.detail LIKE 'exit %: provider rate limit,%'
+           AND r.finished>CAST(strftime('%s','now') AS INTEGER)-60))
+    ORDER BY t.agent)SQL", {{"worker", worker}, {"project", project}});
+  string agents;
+  for (const auto &r : rows)
+    agents += (agents.empty() ? "" : ",") + r.at("agent");
+  return agents;
+}
+
+const string fresh_worker =
+    "SELECT 1 FROM workers WHERE name=:worker AND project=:project AND slots=:slots "
+    "AND agent=:agent AND tags=:tags AND interactive=:interactive AND host=:host "
+    "AND seen>CAST(strftime('%s','now') AS INTEGER)-10";
+const string queued_work =
+    "SELECT 1 FROM tasks INDEXED BY queued_tasks WHERE project=:project AND status='queued' LIMIT 1";
+
+Rows claim(DB &db, Row &p, bool idle) {
+  auto q = [&](const string &sql) { return db.query(sql, p); };
+  name(p.at("worker"));
+  require(!p.at("agent").empty(), "missing agent");
+  require(p["tags"].find('@') == string::npos, "machine tags are reserved");
+  tags(p.at("agent"));
+  tags(p.at("tags"));
+  number(p.at("slots"), 1, 128);
+  if (!p["host"].empty())
+    name(p.at("host"));
+  number(p.at("interactive"), 0, 1);
+  if (idle)
+    return {};
+  auto active =
+      q("SELECT count(*) AS n FROM runs WHERE worker=:worker AND status='running'")[0]["n"];
+  if (active != "0") {
+    require(!q("SELECT 1 FROM workers WHERE name=:worker AND project=:project AND slots=:slots "
+               "AND agent=:agent AND tags=:tags AND interactive=:interactive AND host=:host")
+                 .empty(),
+            "worker name already active");
+    if (number(active) >= number(p["slots"]))
+      return {};
+  }
+  // A fresh, unchanged registration needs no rewrite on every slot probe.
+  if (q(fresh_worker).empty())
+    q("INSERT OR REPLACE INTO workers "
+    "VALUES(:worker,:project,:agent,:tags,:slots,:host,:interactive,CAST(strftime('%s','now') AS INTEGER))");
+  // laptop-claude answers to both "laptop-claude" and "laptop".
+  p["offers"] = p["tags"] + ",@" + p["worker"];
+  if (q(queued_work).empty())
+    return {};
+  p["cooling"] = cooling(db, p.at("project"), p.at("worker"));
+  p.try_emplace("gpu_busy", "0");
+  auto jobs = q(R"SQL(SELECT id,prompt,base,agent,tags,policy FROM tasks INDEXED BY queued_tasks
+ WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||agent||',')>0
+ AND instr(','||:cooling||',',','||agent||',')=0
+ AND (:gpu_busy!='1' OR (instr(','||tags||',',',gpu,')=0 AND instr(','||tags||',',',cuda,')=0))
+ AND NOT EXISTS(SELECT 1 FROM json_each('["'||replace(tags,',','","')||'"]')
+ WHERE value!='' AND instr(','||:offers||',',','||value||',')=0
+ AND NOT (substr(value,1,1)='@' AND :worker=substr(value,2)||'-'||tasks.agent))
+ ORDER BY id LIMIT 1)SQL");
+  if (jobs.empty())
+    return {};
+  auto &j = jobs.front();
+  p["id"] = j["id"];
+  p["base"] = j["base"];
+  j["token"] = p["token"] = nonce();
+  j["mail"] = p["mail"] = "m-" + nonce();
+  j["run"] = p["run"] = q(
+      "INSERT INTO runs(task,worker,host,interactive,mail,token,status,expires) "
+      "VALUES(:id,:worker,:host,:interactive,:mail,:token,'running',CAST(strftime('%s','now') AS INTEGER)+60) RETURNING id")
+      [0]["id"];
+  string label = "hq-" + p["id"] + "-" + p["run"] + "-" + nonce().substr(0, 20);
+  j["session"] = p["session"] = label;
+  j["branch"] = p["branch"] = "hq/" + label;
+  q("UPDATE runs SET branch=:branch,session=:session,actual_base=:base WHERE id=:run");
+  q("UPDATE tasks SET status='running',current=:run WHERE id=:id");
+  return jobs;
+}
+
+Rows supervise(DB &db, Row &p, const string &op) {
+  auto q = [&](const string &sql) { return db.query(sql, p); };
+  q("UPDATE workers SET seen=CAST(strftime('%s','now') AS INTEGER) "
+    "WHERE name=(SELECT worker FROM runs WHERE id=:run) "
+    "AND seen<=CAST(strftime('%s','now') AS INTEGER)-10");
+  if (!p["chunk"].empty()) {
+    auto &chunk = p["chunk"];
+    require(chunk.size() % 2 == 0 && chunk.find_first_not_of("0123456789abcdef") == string::npos,
+            "invalid log hex");
+    // SQLite offsets are 64-bit. Compare canonical decimal strings without narrowing.
+    auto last = q("SELECT offset+length(CAST(chunk AS BLOB))/(CASE typeof(chunk) WHEN 'blob' THEN 1 ELSE 2 END) AS next FROM logs "
+                  "WHERE run=:run ORDER BY offset DESC LIMIT 1");
+    p["binary"] = decode(chunk);
+    const auto &offset = p.at("offset");
+    require(offset == (last.empty() ? "0" : last.front().at("next")) ||
+                !q("SELECT 1 FROM logs WHERE run=:run AND offset=:offset AND CAST(offset AS "
+                   "TEXT)=:offset AND (chunk=:chunk OR chunk=:binary)")
+                     .empty(),
+            "invalid log offset");
+    q("INSERT OR IGNORE INTO logs(run,chunk,offset) VALUES(:run,:binary,:offset)");
+  }
+  if (op == "beat") {
+    if (!p["base"].empty()) {
+      commit(p["base"]);
+      require(!q("SELECT 1 FROM tasks WHERE id=:id AND policy!='submitted'").empty(),
+              "pinned base cannot be changed");
+      q("UPDATE tasks SET base=:base WHERE id=:id");
+      q("UPDATE runs SET actual_base=:base WHERE id=:run");
+    }
+    q("UPDATE runs SET expires=CAST(strftime('%s','now') AS INTEGER)+60 WHERE id=:run");
+    return q("SELECT status FROM tasks WHERE id=:id");
+  }
+  auto s = p.at("status");
+  require(s == "failed" || s == "completed" || s == "review" || s == "blocked" || s == "stopped",
+          "invalid outcome");
+  q(R"SQL(UPDATE tasks SET status=CASE WHEN status='stopping' THEN 'stopped' WHEN status='blocked' THEN 'blocked' ELSE :status END,
+ memo=CASE WHEN explicit=0 THEN :detail ELSE memo END WHERE id=:id)SQL");
+  return q("UPDATE runs SET status=(SELECT status FROM tasks WHERE "
+           "id=:id),detail=:detail,finished=CAST(strftime('%s','now') AS INTEGER) WHERE id=:run RETURNING status");
+}
+
+Rows assign(DB &db, Row &p, const string &project) {
+  auto q = [&](const string &sql) { return db.query(sql, p); };
+  if (p["private"].empty())
+    p["private"] = "0";
+  number(p["private"], 0, 1);
+  // A job for one machine carries the tag "@machine". Only its workers offer that tag.
+  auto &machine = p["machine"];
+  bool own = fs::is_regular_file(launcher(project)) && (machine.empty() || machine == "oracle");
+  if (own)
+    machine = "oracle";
+  auto &policy = p["policy"];
+  if (policy.empty() || policy == "auto")
+    policy = own ? "latest" : "submitted";
+  require(policy == "submitted" || (own && policy == "latest"),
+          "latest requires an Oracle launcher, otherwise use submitted or a commit");
+  if (!machine.empty() && p["agent"] == "default")
+    p["agent"] = "claude";
+  name(p.at("agent"));
+  tags(p.at("tags"));
+  if (own) {
+    require(p["agent"] == "claude" || p["agent"] == "codex",
+            "Oracle runs claude or codex, name a machine for other agents");
+    require(p["tags"].empty(), "Oracle has no tags, name a machine to use --requires");
+  } else if (!machine.empty()) {
+    name(machine);
+    require(!q("SELECT 1 FROM workers WHERE project=:project AND "
+               "(name=:machine OR name=:machine||'-'||:agent) AND "
+               "instr(','||agent||',',','||:agent||',')>0")
+                 .empty(),
+            "no " + p["agent"] + " worker on " + machine + " has ever joined, see hq workers");
+  }
+  if (!machine.empty())
+    p["tags"] += (p["tags"].empty() ? "@" : ",@") + machine;
+  commit(p.at("base"));
+  require(p.at("prompt").find_first_not_of(" \t\r\n") != string::npos, "empty assignment");
+  if (!p["request_id"].empty()) {
+    name(p["request_id"]);
+    auto old = q(R"SQL(SELECT t.id,t.status,
+      t.policy=:policy AND t.prompt=:prompt AND t.agent=:agent AND t.tags=:tags AND t.private=:private
+        AND r.original_base=:base AS same
+      FROM requests r JOIN tasks t ON t.id=r.task
+      WHERE r.project=:project AND r.request_id=:request_id)SQL");
+    if (!old.empty()) {
+      require(old.front().at("same") == "1", "request ID already used with different arguments");
+      old.front().erase("same");
+      old.front()["replayed"] = "1";
+      return old;
+    }
+  }
+  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted) "
+           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base) RETURNING id,status");
+  if (!p["request_id"].empty()) {
+    p["id"] = created.front().at("id");
+    q("INSERT INTO requests VALUES(:project,:request_id,:id,:base)");
+  }
+  return created;
+}
+
+Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   auto op = p.at("op");
   auto q = [&](const string &sql) { return db.query(sql, p); };
   bool mail = p.contains("token") && p["token"].starts_with("m-");
@@ -196,151 +450,104 @@ Rows handle(DB &db, Row &p, const string &worker) {
   if (p["skip"].empty())
     p["skip"] = "0";
   number(p["skip"], 0);
-  const string page = " LIMIT 12 OFFSET :skip";
+  const bool cursor = !p["cursor"].empty();
+  if (cursor)
+    number(p["cursor"]);
+  p.try_emplace("limit", "12");
+  number(p.at("limit"), 1, 12);
+  const string page = cursor ? " LIMIT :limit" : " LIMIT :limit OFFSET :skip";
   auto project = name(p.at("project"));
   if (op == "init") {
     q("INSERT OR IGNORE INTO projects VALUES(:project)");
     return {{{"project", project}}};
   }
   require(!q("SELECT 1 FROM projects WHERE name=:project").empty(), "unknown project, run hq init");
-  if (op == "assign") {
-    if (p["private"].empty())
-      p["private"] = "0";
-    number(p["private"], 0, 1);
-    // A job for one machine carries the tag "@machine". Only its workers offer that tag.
-    auto &machine = p["machine"];
-    bool own = fs::is_regular_file(launcher(project)) && (machine.empty() || machine == "oracle");
-    if (own)
-      machine = "oracle";
-    if (!machine.empty() && p["agent"] == "default")
-      p["agent"] = "claude";
-    name(p.at("agent"));
-    tags(p.at("tags"));
-    if (own) {
-      require(p["agent"] == "claude" || p["agent"] == "codex",
-              "Oracle runs claude or codex, name a machine for other agents");
-      require(p["tags"].empty(), "Oracle has no tags, name a machine to use --requires");
-    } else if (!machine.empty()) {
-      name(machine);
-      require(!q("SELECT 1 FROM workers WHERE project=:project AND "
-                 "(name=:machine OR name=:machine||'-'||:agent) AND "
-                 "instr(','||agent||',',','||:agent||',')>0")
-                   .empty(),
-              "no " + p["agent"] + " worker on " + machine + " has ever joined, see hq workers");
+  if (op == "assign")
+    return assign(db, p, project);
+  if (op == "workers") {
+    auto workers = q(R"SQL(WITH capacity AS (
+      SELECT w.*,CAST(strftime('%s','now') AS INTEGER)-seen AS age,
+        (SELECT count(*) FROM runs WHERE worker=w.name AND status='running') AS busy
+      FROM workers w WHERE project=:project)
+      SELECT *,CASE WHEN age<60 THEN 'online' ELSE 'stale' END AS liveness,
+        CASE WHEN age<60 THEN max(0,slots-busy) ELSE 0 END AS free,
+        CASE WHEN age>=60 THEN 'stale' WHEN busy>=slots THEN 'full' ELSE 'available' END AS state
+      FROM capacity ORDER BY name)SQL" + page);
+    for (auto &w : workers) {
+      if (w.at("name") == "oracle" && w.at("busy") == "0" &&
+          fs::is_regular_file(launcher(project)))
+        w["state"] = "on-demand";
+      auto deferred = cooling(db, project, w.at("name"));
+      if (!deferred.empty()) {
+        w["deferred_agents"] = deferred;
+        if (w.at("agent") == deferred) {
+          w["free"] = "0";
+          w["state"] = "provider backoff";
+        }
+      }
     }
-    if (!machine.empty())
-      p["tags"] += (p["tags"].empty() ? "@" : ",@") + machine;
-    commit(p.at("base"));
-    require(p.at("prompt").find_first_not_of(" \t\r\n") != string::npos, "empty assignment");
-    return q("INSERT INTO tasks(private,project,prompt,agent,tags,base) "
-             "VALUES(:private,:project,:prompt,:agent,:tags,:base) RETURNING id,status");
+    return workers;
   }
-  if (op == "workers")
-    return q("SELECT *,CAST(strftime('%s','now') AS INTEGER)-seen AS age, CASE WHEN seen>CAST(strftime('%s','now') AS INTEGER)-60 THEN 'online' ELSE "
-             "'stale' END AS liveness FROM workers WHERE project=:project ORDER BY name" +
-             page);
+  if (op == "status" || op == "doctor" || op == "capabilities") {
+    auto info = build_info();
+    info["project"] = project;
+    info["schema"] = "3";
+    info["sqlite"] = sqlite3_libversion();
+    info["routing"] = fs::is_regular_file(launcher(project)) ? "oracle (on demand)" : "polling";
+    if (op == "doctor") {
+      info["integrity"] = db.query("PRAGMA quick_check(1)").front().at("quick_check");
+      info["journal"] = db.query("PRAGMA journal_mode").front().at("journal_mode");
+      info["disk_free_bytes"] = to_string(fs::space(home).available);
+    }
+    for (auto &r : q("SELECT status,count(*) n FROM tasks WHERE project=:project GROUP BY status"))
+      info["tasks_" + r.at("status")] = r.at("n");
+    return {info};
+  }
   if (op == "list" || op == "inbox") {
     string filter = op == "inbox" && p["all"] == "1" ? "1" : "t.project=:project";
     if (op == "inbox")
       filter += " AND t.memo!=''";
     if (mail)
       filter += " AND t.private=0";
+    if (cursor) {
+      if (op == "inbox")
+        filter += " AND ((t.status='blocked'),(t.status='review'),t.id) < "
+                  "((:priority='blocked'),(:priority='review'),CAST(:cursor AS INTEGER))";
+      else
+        filter += " AND t.id<:cursor";
+    }
     string order = op == "inbox"
                        ? " ORDER BY (t.status='blocked') DESC,(t.status='review') DESC,t.id DESC"
                        : " ORDER BY t.id DESC";
     return q(view + "WHERE " + filter + order + page);
   }
-  if (op == "claim") {
-    name(p.at("worker"));
-    require(!p.at("agent").empty(), "missing agent");
-    tags(p.at("agent"));
-    tags(p.at("tags"));
-    number(p.at("slots"), 1, 128);
-    if (!p["host"].empty())
-      name(p.at("host"));
-    number(p.at("interactive"), 0, 1);
-    auto active =
-        q("SELECT count(*) AS n FROM runs WHERE worker=:worker AND status='running'")[0]["n"];
-    if (active != "0") {
-      require(!q("SELECT 1 FROM workers WHERE name=:worker AND project=:project AND slots=:slots "
-                 "AND agent=:agent AND tags=:tags AND interactive=:interactive AND host=:host")
-                   .empty(),
-              "worker name already active");
-      if (number(active) >= number(p["slots"]))
-        return {};
-    }
-    q("INSERT OR REPLACE INTO workers "
-      "VALUES(:worker,:project,:agent,:tags,:slots,:host,:interactive,CAST(strftime('%s','now') AS INTEGER))");
-    // laptop-claude answers to both "laptop-claude" and "laptop".
-    p["offers"] = p["tags"] + ",@" + p["worker"];
-    if (p["worker"].ends_with("-" + p["agent"]))
-      p["offers"] += ",@" + p["worker"].substr(0, p["worker"].size() - p["agent"].size() - 1);
-    auto jobs = q(R"SQL(SELECT id,prompt,base,agent FROM tasks
- WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||agent||',')>0
- AND NOT EXISTS(SELECT 1 FROM json_each('["'||replace(tags,',','","')||'"]')
- WHERE value!='' AND instr(','||:offers||',',','||value||',')=0)
- ORDER BY id LIMIT 1)SQL");
-    if (jobs.empty())
-      return {};
-    auto &j = jobs.front();
-    p["id"] = j["id"];
-    j["token"] = p["token"] = nonce();
-    j["mail"] = p["mail"] = "m-" + nonce();
-    j["run"] = p["run"] = q(
-        "INSERT INTO runs(task,worker,host,interactive,mail,token,status,expires) "
-        "VALUES(:id,:worker,:host,:interactive,:mail,:token,'running',CAST(strftime('%s','now') AS INTEGER)+60) RETURNING id")
-        [0]["id"];
-    string label = "hq-" + p["id"] + "-" + p["run"] + "-" + nonce().substr(0, 20);
-    j["session"] = p["session"] = label;
-    j["branch"] = p["branch"] = "hq/" + label;
-    q("UPDATE runs SET branch=:branch,session=:session WHERE id=:run");
-    q("UPDATE tasks SET status='running',current=:run WHERE id=:id");
-    return jobs;
-  }
-  if (supervision) {
-    q("UPDATE workers SET seen=CAST(strftime('%s','now') AS INTEGER) WHERE name=(SELECT worker FROM runs WHERE id=:run)");
-    if (!p["chunk"].empty()) {
-      auto &chunk = p["chunk"];
-      require(chunk.size() % 2 == 0 && chunk.find_first_not_of("0123456789abcdef") == string::npos,
-              "invalid log hex");
-      // SQLite offsets are 64-bit. Compare canonical decimal strings without narrowing.
-      auto last = q("SELECT offset+length(CAST(chunk AS BLOB))/2 AS next FROM logs "
-                    "WHERE run=:run ORDER BY offset DESC LIMIT 1");
-      const auto &offset = p.at("offset");
-      require(offset == (last.empty() ? "0" : last.front().at("next")) ||
-                  !q("SELECT 1 FROM logs WHERE run=:run AND offset=:offset AND CAST(offset AS "
-                     "TEXT)=:offset AND chunk=:chunk")
-                       .empty(),
-              "invalid log offset");
-      q("INSERT OR IGNORE INTO logs(run,chunk,offset) VALUES(:run,:chunk,:offset)");
-    }
-    if (op == "beat") {
-      if (!p["base"].empty()) {
-        commit(p["base"]);
-        q("UPDATE tasks SET base=:base WHERE id=:id");
-      }
-      q("UPDATE runs SET expires=CAST(strftime('%s','now') AS INTEGER)+60 WHERE id=:run");
-      return q("SELECT status FROM tasks WHERE id=:id");
-    }
-    auto s = p.at("status");
-    require(s == "failed" || s == "completed" || s == "review" || s == "blocked" || s == "stopped",
-            "invalid outcome");
-    q(R"SQL(UPDATE tasks SET status=CASE WHEN status='stopping' THEN 'stopped' WHEN status='blocked' THEN 'blocked' ELSE :status END,
- memo=CASE WHEN explicit=0 THEN :detail ELSE memo END WHERE id=:id)SQL");
-    return q("UPDATE runs SET status=(SELECT status FROM tasks WHERE "
-             "id=:id),detail=:detail,finished=CAST(strftime('%s','now') AS INTEGER) WHERE id=:run RETURNING status");
-  }
+  if (op == "claim")
+    return claim(db, p, read_only);
+  if (supervision)
+    return supervise(db, p, op);
   number(p.at("id"));
   auto task = q(view + "WHERE t.project=:project AND t.id=:id" +
                 (mail ? string(" AND (t.private=0 OR t.current=:run)") : ""));
   require(!task.empty(), "assignment not found");
   auto status = task.front()["status"];
-  if (op == "show")
+  if (op == "events")
+    return q("SELECT id,run,kind,created FROM events WHERE task=:id ORDER BY id" + page);
+  if (op == "show") {
+    auto last = q("SELECT kind FROM events WHERE task=:id ORDER BY id DESC LIMIT 1");
+    if (!last.empty())
+      task.front()["last_event"] = last.front().at("kind");
     return task;
-  if (op == "thread")
-    return q("SELECT * FROM messages WHERE task=:id ORDER BY id" + page);
+  }
+  if (op == "thread") {
+    const bool desc = p["newest"] == "1";
+    string sql = desc ? "SELECT *,1 AS _newest FROM messages WHERE task=:id"
+                      : "SELECT * FROM messages WHERE task=:id";
+    if (cursor)
+      sql += desc ? " AND id<:cursor" : " AND id>:cursor";
+    return q(sql + (desc ? " ORDER BY id DESC" : " ORDER BY id") + page);
+  }
   if (op == "runs")
-    return q("SELECT id,worker,branch,session,status,started,finished,detail FROM runs WHERE "
+    return q("SELECT id,worker,branch,session,status,actual_base,started,finished,detail FROM runs WHERE "
              "task=:id ORDER BY id" +
              page);
   if (op == "logs") {
@@ -348,7 +555,31 @@ Rows handle(DB &db, Row &p, const string &worker) {
     if (p["run"].empty())
       p["run"] = task[0]["run"];
     require(!q("SELECT 1 FROM runs WHERE task=:id AND id=:run").empty(), "run not found");
-    return q("SELECT id,run,chunk FROM logs WHERE run=:run AND id>:after ORDER BY id LIMIT 32");
+    if (!p["tail"].empty()) {
+      int remaining = number(p["tail"], 1, 1048576);
+      // Read backwards in small pages. A single response cannot exceed the wire row limit.
+      string data;
+      p["before"] = "9223372036854775807";
+      while (remaining > 0) {
+        auto rows = q("SELECT id,typeof(chunk) AS type,chunk FROM logs "
+                      "WHERE run=:run AND id<:before ORDER BY id DESC LIMIT 8");
+        if (rows.empty())
+          break;
+        for (auto &r : rows) {
+          auto bytes = r["type"] == "blob" ? r["chunk"] : decode(r["chunk"]);
+          auto n = std::min<size_t>(remaining, bytes.size());
+          data.append(bytes.rbegin(), bytes.rbegin() + n);
+          remaining -= int(n);
+          if (!remaining)
+            break;
+        }
+        p["before"] = rows.back().at("id");
+      }
+      std::reverse(data.begin(), data.end());
+      return {{{"run", p["run"]}, {"chunk", hex(data)}}};
+    }
+    return q("SELECT id,run,CASE typeof(chunk) WHEN 'blob' THEN lower(hex(chunk)) ELSE chunk END chunk "
+             "FROM logs WHERE run=:run AND id>:after ORDER BY id LIMIT 32");
   }
   if (op == "block" || op == "resume" || op == "resolve" || op == "send" || op == "memo" ||
       op == "reply") {
@@ -467,27 +698,44 @@ Rows dispatch(Row req, const string &restricted_worker) {
   require(req["tags"].size() <= 1024, "too many tags");
   auto &db = database();
   const auto &op = req.at("op");
-  bool read = op == "list" || op == "inbox" || op == "thread" || op == "show" || op == "logs" ||
+  bool read = op == "claim" || op == "status" || op == "doctor" || op == "capabilities" || op == "events" ||
+              op == "list" || op == "inbox" || op == "thread" || op == "show" || op == "logs" ||
               op == "runs" || op == "workers";
   bool committed = false;
   db.script(read ? "BEGIN" : "BEGIN IMMEDIATE");
   try {
     // Readers normally use a WAL snapshot without taking the single writer lock.
     // Reopen as a writer instead of upgrading a potentially stale snapshot.
-    if (read &&
+    // No claim is made from a read snapshot. Only an unchanged, idle
+    // registration can finish without reopening under the writer lock.
+    bool needs_writer = false;
+    if (op == "claim") {
+      req.try_emplace("host", "");
+      needs_writer = db.query(fresh_worker, req).empty() || !db.query(queued_work, req).empty();
+    }
+    if (read && (needs_writer ||
         !db.query("SELECT 1 FROM runs WHERE status='running' AND expires<=CAST(strftime('%s','now') AS INTEGER) LIMIT 1")
-             .empty()) {
+             .empty())) {
       db.script("ROLLBACK");
       db.script("BEGIN IMMEDIATE");
       read = false;
     }
     if (!read)
       expire(db);
-    auto result = handle(db, req, restricted_worker);
+    auto result = handle(db, req, restricted_worker, read);
     db.script("COMMIT");
     committed = true;
-    if (op == "assign" || op == "retry")
-      launch(req.at("project"));
+    if ((op == "assign" || op == "retry") && !result.front().contains("replayed") &&
+        !launch(req.at("project"))) {
+      result.front()["warning"] = "launcher failed, assignment queued";
+      // Never turn a committed assignment into a failed response.
+      try {
+        db.query("INSERT INTO events(task,kind) SELECT id,'launcher failed' FROM tasks "
+                 "WHERE id=:id AND status='queued'", result.front());
+      } catch (const std::exception &e) {
+        std::cerr << "hq: cannot record launcher failure: " << e.what() << '\n';
+      }
+    }
     return result;
   } catch (...) {
     if (!committed)
@@ -501,6 +749,7 @@ void serve(const string &worker, const string &project) {
     try {
       auto req = parse(string(line.data(), std::cin.gcount() - (std::cin.eof() ? 0 : 1)));
       require(project.empty() || req.at("project") == project, "project access denied");
+      require(project.empty() || req["all"] != "1", "project access denied");
       auto rows = dispatch(req, worker);
       std::cout << json(rows) << std::endl;
     } catch (const std::exception &e) {
