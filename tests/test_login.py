@@ -299,6 +299,25 @@ esac''')
         self.assertEqual((self.repo/"copy").read_text(), "two\n")
         self.assertEqual(self.rows("show", 1)[0]["status"], "completed")
 
+    def test_diff_and_merge_see_what_attach_saved_later(self):
+        self.ready()
+        self.orc("run", "x")
+        self.server_worker("echo one > made")
+        self.assertIn("+one", self.orc("diff", 1))
+        branch = self.rows("show", 1)[0]["branch"]
+        tree = self.project()/"state/runs"/branch.removeprefix("orc/")/"work"
+        (tree/"made").write_text("one\nby hand\n")
+        self.git("commit", "-qam", "from attach", cwd=tree)
+        self.git("push", "-q", "origin", "HEAD:"+branch, cwd=tree)
+        self.assertIn("+by hand", self.orc("diff", 1))
+        # Your own commits on top of the job's branch stay.
+        self.git("checkout", "-q", branch)
+        self.git("commit", "-q", "--allow-empty", "-m", "mine")
+        self.git("checkout", "-q", "main")
+        self.orc("merge", 1)
+        self.assertEqual((self.repo/"made").read_text(), "one\nby hand\n")
+        self.assertIn("mine", self.git("log", "--format=%s"))
+
     def test_run_from_any_commit_and_says_what_is_left_out(self):
         self.ready()
         first = self.git("rev-parse", "HEAD")

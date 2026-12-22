@@ -91,8 +91,18 @@ void send_commit(const string &project, const string &commit) {
 
 void fetch_branch(const Client &c, const string &branch) {
   const auto from = hosted(c) ? repository(c.project) : "origin";
-  auto done = git_ssh({"fetch", "-q", "--no-write-fetch-head", from, "refs/heads/" + branch + ":refs/heads/" + branch});
-  require(!done.code, "cannot get branch " + branch + ": " + done.error);
+  const auto ref = "refs/heads/" + branch;
+  auto done = git_ssh({"fetch", "-q", "--no-write-fetch-head", from, ref + ":" + ref});
+  if (!done.code)
+    return;
+  // Our copy may already have everything, for example with your own commits on top.
+  auto theirs = git_ssh({"ls-remote", from, ref});
+  if (!theirs.code && !exec({"git", "rev-parse", "--verify", "--quiet", ref}).code) {
+    const auto commit = theirs.out.substr(0, theirs.out.find('\t'));
+    if (commit.empty() || !exec({"git", "merge-base", "--is-ancestor", commit, ref}).code)
+      return;
+  }
+  fail("cannot get branch " + branch + ": " + done.error);
 }
 
 // Services that run jobs on this computer, one for each agent installed here.
