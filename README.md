@@ -16,24 +16,24 @@ The C++ source, scripts and tests live in [hq-cli/](hq-cli/). Read the
 
 ```text
 $ hq
-headquarters · coordinator hq-headquarters-human · healthy
+demo · local database · needs attention
+  ! 1 job waiting, but no machine has a free slot
+    try: hq workers
+  - Not heard from laptop-codex for over a minute
+    try: check the worker service on that machine
 
-Needs you (1)
-  41  blocked  claude  oracle        2h ago   May I change the public parser API?
-
-Running (2)
-  44  running  claude  oracle        4m ago   Add tests for the config loader
-  43  running  codex   laptop-codex  12m ago  Review error handling in transport …
+Needs you (2)
+  3  blocked  claude   laptop-claude  1m ago  May I change the public parser API? Two callers in to…
+  1  review   claude   laptop-claude  1m ago  Add tests for the config loader and make sure that ev…
 
 Waiting (1)
-  45  queued   claude  laptop        1m ago   Run the GPU smoke test
+  4  queued   default  any            1m ago  Run the GPU smoke test
 
 Machines
-  oracle         full       0/2  claude,codex            just now
-  laptop-claude  available  3/3  claude        gpu,cuda  5s ago
-  laptop-codex   available  2/3  codex         gpu,cuda  5s ago
+  laptop-claude  full   0/1  claude    8s ago
+  laptop-codex   stale  0/1  codex     1m ago
 
-Finished: 38 completed, 3 failed, 1 stopped
+Finished: 1 failed
 
 Common commands
   hq assign "PROMPT"    start a job
@@ -44,28 +44,25 @@ Common commands
   hq help               every command
 ```
 
-These examples follow the formatting code. They were not captured from a run.
-
-One job:
+A job that asks a question:
 
 ```text
-$ hq show 41
-#41  Make the parser accept trailing commas
+$ hq show 3
+#3  Résumé: 修复解析器 🙂 with wide characters and a very long title that must be cut somewhere
+    sensible
   Status   blocked, waiting for your answer
   Agent    claude
-  Machine  oracle
-  Time     running for 2h 4m
-  Branch   hq/hq-41-52-9f1c2a7b3d4e5f60a1b2
+  Machine  laptop-claude
+  Time     running for 1m 19s
+  Branch   hq/hq-3-3-2e8e041f4222f525341c
 
 Question
-  May I change the public parser API? The trailing comma fix needs a new
-  option on parse(), and two callers in tools/ would need updating.
+  May I change the public parser API? Two callers in tools/ need updating.
 
 Next
-  hq resume 41 "answer"  answer and let it continue
-  hq send 41 "text"      add a note, it stays paused
-  hq stop 41             stop it instead
-  hq show 41 --prompt    read the whole prompt
+  hq resume 3 "answer"  answer and let it continue
+  hq send 3 "text"      add a note, it stays paused
+  hq stop 3             stop it instead
 ```
 
 Colour is used sparingly and only on a terminal. It is off with `NO_COLOR=1`,

@@ -5,6 +5,7 @@
 @unfixed marks a known bug. It must fail inside `with self.finding:`, so a broken test
 cannot hide as a known bug. When a fix lands the test becomes an "unexpected success"
 and the suite fails: delete the decorator. HQ_STRICT=1 shows why each one still fails.
+HQ_SLOWER=5 widens the speed budgets for a sanitizer build.
 
 What fixers must match. Anything not listed is free, including exact wording.
 
@@ -1320,7 +1321,7 @@ for op in ('assign x', 'stop 2', 'retry 2', 'send 2 x', 'resume 2 x', 'resolve 2
                 self.assertEqual(code, 0, out[:500])
             if os.getenv("HQ_TIMES"):
                 print(f"{min(times):.3f}s of {budget}s", *command)
-            self.assertLess(min(times), budget, command)
+            self.assertLess(min(times), budget * float(os.getenv("HQ_SLOWER", "1")), command)
 
 
 # Seconds, best of three. First measured: 3 to 8 ms each, and 54 ms for the full list.

@@ -1575,7 +1575,11 @@ void print_help(std::ostream &out, const Style &st, const string &topic) {
     out << '\n' << paint(st, "1", "Example") << "\n  " << c->example << '\n';
     return;
   }
-  out << "hq runs coding agents as jobs on your machines and keeps what they report.\n";
+  auto say = [&](const char *text) {
+    for (auto &line : wrap(text, st.width))
+      out << line << '\n';
+  };
+  say("hq runs coding agents as jobs on your machines and keeps what they report.");
   for (const char *g : {"Start work", "Watch", "Respond", "Manage", "Setup", "Inside a job"}) {
     out << '\n' << paint(st, "1", g) << '\n';
     const int room = st.width - 24;
@@ -1588,8 +1592,9 @@ void print_help(std::ostream &out, const Style &st, const string &topic) {
     if (string(g) == "Inside a job")
       out << "  " << pad("block TEXT", 20) << "  Ask the human and wait for hq resume\n";
   }
-  out << "\nOptions: --json  --project NAME  --connect SSH_ALIAS  --local  --verbose\n"
-         "hq help COMMAND shows usage and an example. hq on its own shows a status summary.\n";
+  out << '\n';
+  say("Options: --json  --project NAME  --connect SSH_ALIAS  --local  --verbose");
+  say("hq help COMMAND shows usage and an example. hq on its own shows a status summary.");
 }
 
 ErrorContext &error_context() {
