@@ -100,7 +100,7 @@ def verify():
             run("systemctl", "--user", "is-active", name)
             run("systemctl", "--user", "is-enabled", name)
             pid = int(run("systemctl","--user","show",name,"--property=MainPID","--value"))
-            check(pid>1 and os.path.samefile(f"/proc/{pid}/exe",Path.home()/".local/lib/hq-cli/hq-cli"),
+            check(pid>1 and os.path.samefile(f"/proc/{pid}/exe", args.bin),
                   f"{agent} process revision changed")
             check(any(w["name"]=="laptop-"+agent and w["liveness"]=="online"
                       and int(w["slots"])==3 for w in workers), f"missing {agent} heartbeat")

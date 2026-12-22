@@ -1,14 +1,20 @@
 # HQ operator guide
 
-Run these commands in WSL Bash. From PowerShell, enter `wsl.exe` first. Use
-`hq-cli` for the C++ client. The shorter `hq` can be a different program.
+Run these commands in WSL Bash. From PowerShell, enter `wsl.exe` first. The
+command is `hq`. `hq-cli` is the same program under its old name and keeps
+working. If `type -a hq` shows an old Python `hq` first, see
+[the root README](../README.md#an-old-python-hq-on-your-path).
+
+`hq` on its own prints a short status summary and the common commands.
+`hq help` lists every command by task and `hq help assign` shows one command
+with an example.
 
 ## Pick a project
 
 ```bash
 hq-register --list
-hq-cli status --project headquarters
-hq-cli list --project emergence
+hq status --project headquarters
+hq list --project emergence
 ```
 
 The registry lives under your Linux account. The plugin reads it again on each
@@ -17,11 +23,11 @@ and task. Inside a registered clone these commands use its project automatically
 
 ```bash
 cd /mnt/c/Users/haris/Desktop/projects/headquarters
-hq-cli context
-hq-cli doctor
-hq-cli workers
-hq-cli list
-hq-cli inbox
+hq context
+hq doctor
+hq workers
+hq list
+hq inbox
 ```
 
 `context` is an offline lookup. Expect the project's Oracle SSH alias.
@@ -77,9 +83,9 @@ Never reuse a name for a different repository.
 
 ```bash
 hq-register --list
-hq-cli context
-hq-cli doctor
-hq-cli workers
+hq context
+hq doctor
+hq workers
 ```
 
 Ask the desktop plugin to list projects. No plugin rebuild is needed.
@@ -88,9 +94,9 @@ Ask the desktop plugin to list projects. No plugin rebuild is needed.
 
 ```bash
 # In the intended clone, using an already provisioned human SSH alias
-hq-cli init --project my-app --connect my-existing-human-alias
+hq init --project my-app --connect my-existing-human-alias
 # In a different, disposable repository for local-only experimentation
-hq-cli init --local --project my-local-test
+hq init --local --project my-local-test
 ```
 
 `init` writes the Git project name and records the current checkout for the
@@ -108,10 +114,10 @@ the CLI reads the submitted commit from the current directory. Uncommitted
 changes are excluded. Each example below creates a real job.
 
 ```bash
-hq-cli assign --agent codex "Review error handling. Report findings only."
-hq-cli assign --agent claude --base submitted "Add tests for the parser."
-hq-cli assign --machine laptop --agent opencode "Inspect the build scripts."
-hq-cli assign --machine laptop --agent codex --requires gpu,cuda "Run the GPU smoke test."
+hq assign --agent codex "Review error handling. Report findings only."
+hq assign --agent claude --base submitted "Add tests for the parser."
+hq assign --machine laptop --agent opencode "Inspect the build scripts."
+hq assign --machine laptop --agent codex --requires gpu,cuda "Run the GPU smoke test."
 ```
 
 | Option | How to use it |
@@ -127,7 +133,7 @@ hq-cli assign --machine laptop --agent codex --requires gpu,cuda "Run the GPU sm
 | `--private` | Restrict discovery between agent mailboxes. Humans with project access can still see the task. |
 
 To submit text that starts with a flag, put it after `--`, for example
-`hq-cli assign --agent codex -- "--help output needs a clearer example"`.
+`hq assign --agent codex -- "--help output needs a clearer example"`.
 A read-only instruction in a prompt expresses intent. It is not an access control.
 
 ## Monitor and respond
@@ -136,32 +142,44 @@ Use the ID from `assign` or `list`. The sample task ID is 42. Attempt 7 is
 an example run ID from `runs 42`, which can differ from the task ID.
 
 ```bash
-hq-cli list                   # full history, newest first
-hq-cli list --limit 10        # ten most recent assignments
-hq-cli inbox --limit 5        # five memos by priority
-hq-cli thread 42 --limit 20   # last twenty messages in conversation order
-hq-cli show 42                # state, branch, worker, memo and recorded base
-hq-cli events 42              # state changes
-hq-cli runs 42                # attempts, actual commits and results
-hq-cli logs 42 --tail 12000   # last 12,000 bytes of the current attempt
-hq-cli logs 42 --run 7        # specific attempt
-hq-cli inbox                  # current memos, blocked questions first
-hq-cli thread 42              # conversation in order
-hq-cli send 42 "Focus on the parser tests."
-hq-cli resume 42 "Use the existing public API."
+hq list                   # newest first; a terminal shows 20, piped shows all
+hq list --limit 10        # ten most recent assignments
+hq inbox --limit 5        # five memos by priority
+hq thread 42 --limit 20   # last twenty messages in conversation order
+hq show 42                # status, machine, time, branch, memo and next steps
+hq show 42 --prompt       # the same plus the full prompt
+hq show 42 --verbose      # the same plus hashes, sessions and internal fields
+hq events 42              # state changes
+hq runs 42                # attempts, actual commits and results
+hq logs 42                # the terminal recording as a readable transcript
+hq logs 42 --follow       # keep printing until the run ends
+hq logs 42 --raw          # exact recorded bytes
+hq logs 42 --tail 12000   # last 12,000 bytes of the current attempt
+hq logs 42 --run 7        # specific attempt
+hq inbox                  # waiting for you, then ready for review, then recent
+hq thread 42              # conversation in order
+hq send 42 "Focus on the parser tests."
+hq resume 42 "Use the existing public API."
 ```
+
+`list`, `inbox`, `workers`, `runs` and `events` print aligned tables that fit
+the terminal width. `inbox` prints one line per job with a memo preview and the
+`hq show` command that prints it in full. On a terminal `logs` replays the tmux
+recording on a virtual screen, so spinners and redraws collapse to the text that
+stayed visible. Piped `logs` and `logs --raw` print the exact bytes. Colour is
+off when `NO_COLOR` is set or output is piped.
 
 `send` appends a message. The worker must read the thread to see it.
 `resume` answers a live blocked run. Oracle's isolated agents do not use the
 interactive mailbox. To join a running interactive laptop terminal from WSL,
-use `hq-cli attach 42`. Press Ctrl+B, then D to detach while keeping it running.
+use `hq attach 42`. Press Ctrl+B, then D to detach while keeping it running.
 
 ## Stop, retry and review
 
 ```bash
-hq-cli stop 42
-hq-cli show 42
-hq-cli retry 42
+hq stop 42
+hq show 42
+hq retry 42
 ```
 
 These are separate actions. Stop cancels queued work or requests a running
@@ -175,7 +193,7 @@ Laptop branches stay on the worker. Handle pull requests and merging separately.
 Then record the actual outcome with a command such as
 
 ```bash
-hq-cli resolve 42 "Reviewed and merged in PR 17."
+hq resolve 42 "Reviewed and merged in PR 17."
 ```
 
 `resolve` only accepts a task in review. It records the message and marks the
@@ -184,18 +202,21 @@ task completed. It does not open a PR, merge a branch or deploy changes.
 ## Diagnostics and automation
 
 ```bash
-hq-cli --help
+hq help
+hq help logs
 hq-register --help
-hq-cli version
-hq-cli capabilities --project headquarters
-hq-cli --json status --project headquarters
-hq-cli --json list --project emergence
-hq-cli --json show 42
+hq version
+hq capabilities --project headquarters
+hq --json status --project headquarters
+hq --json list --project emergence
+hq --json show 42
 systemctl --user status hq-headquarters-codex.service
 journalctl --user -u hq-headquarters-codex.service -n 40 --no-pager
 ```
 
-`--json` returns an array for scripting. `logs --tail` accepts 1 to 1,048,576
+`--json` returns an array for scripting and is unchanged from earlier
+versions. Piped text output is plain but its layout may change, so scripts
+should use `--json`. `logs --tail` accepts 1 to 1,048,576
 bytes. Check each remote project's inbox separately. `inbox --all` is for an
 unrestricted coordinator database and does not aggregate separate Oracle queues.
 
@@ -251,7 +272,7 @@ assume the affected HQ_HOME is already set and the current binary is on PATH.
 ```bash
 python3 scripts/maintenance.py backup "$HOME/hq-before-repair.sqlite3"
 python3 scripts/maintenance.py --home "$HOME/hq-recovered" repair-copy "$HOME/hq-before-repair.sqlite3"
-HQ_HOME="$HOME/hq-recovered" hq-cli --local doctor --project headquarters
+HQ_HOME="$HOME/hq-recovered" hq --local doctor --project headquarters
 ```
 
 Repair validates integrity, foreign keys and the version 3 schema against a

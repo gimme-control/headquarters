@@ -1,4 +1,4 @@
-#include "hq.hpp"
+#include "display.hpp"
 #include <sys/stat.h>
 
 namespace hq {
@@ -36,26 +36,16 @@ void Options::done() const {
     fail("unexpected argument: " + args.front());
 }
 
-void print(Row r, string op) {
-  if (op == "logs") {
-    std::cout << decode(r.at("chunk"));
-    return;
-  }
-  if (op == "thread") {
-    std::cout << r["sender"] << "  " << r["body"] << "\n";
-    return;
-  }
-  if (op == "list" || op == "inbox") {
-    std::cout << r["project"] << " #" << r["id"] << "  " << r["status"] << "  "
-              << (op == "list" ? r["prompt"] : r["memo"]) << "\n";
-    return;
-  }
-  for (auto &[k, v] : r)
-    if (!v.empty())
-      std::cout << k << "  " << v << "\n";
-  if (r.size() > 2)
-    std::cout << '\n';
+namespace {
+// `hq COMMAND -h` asks for that command's help.
+bool short_help(Options &o) {
+  if (o.args.empty() || o.args.front() != "-h")
+    return false;
+  o.args.erase(o.args.begin());
+  return true;
 }
+} // namespace
+
 int run(Args input) {
   if (!input.empty() && input.front() == "_pane")
     return pane(input);
@@ -63,26 +53,35 @@ int run(Args input) {
     return record(input);
   Options o(input);
   bool machine = o.flag("--json");
-  if (o.args.empty() || o.flag("--help")) {
-    std::cout
-        << "hq [--json] COMMAND [--project NAME] [--connect SSH_ALIAS | --local]\n"
-           "version | context | capabilities | status | doctor | events ID\n"
-           "init | assign PROMPT [--agent NAME] [--machine NAME] [--request-id KEY] [--base latest|submitted|SHA] [--requires TAGS] [--private]\n"
-           "list [--limit N] | workers | inbox [--all] [--limit N] | thread ID [--limit N] | show/runs/stop/retry/attach ID\n"
-           "logs ID [--run RUN] [--tail BYTES] | send/memo/block/resume/resolve ID TEXT\n"
-           "worker [--name NAME] [--once] [--interactive] [--concurrency N]\n"
-           "       [--drain] [--github] [--timeout SECONDS] [--log-bytes N] [--machine-slots N] [--gpu-slots N] -- PROGRAM ARGS...\n"
-           "serve [--worker NAME | --mailbox] [--project NAME]\n";
+  error_context().raw = machine;
+  const bool verbose = o.flag("--verbose");
+  bool help = o.flag("--help") || short_help(o);
+  const Style st = detect_style(verbose);
+  // As before, --json or --help without a command prints the usage.
+  if (o.args.empty() && (help || machine)) {
+    print_help(std::cout, st, "");
     return 0;
   }
   bool local = o.flag("--local");
-  auto op = o.pop();
+  string op = o.args.empty() ? "home" : o.pop();
+  help = short_help(o) || help;
+  auto &failure = error_context();
+  failure.op = op;
+  if (op == "help") {
+    print_help(std::cout, st, o.args.empty() ? "" : o.args.front());
+    return 0;
+  }
+  require(op == "home" || find_command(op) != nullptr, "unknown command: " + op);
+  if (help) {
+    print_help(std::cout, st, op);
+    return 0;
+  }
   if (op == "version") {
     o.done();
     if (machine)
       std::cout << json(Rows{build_info()}) << "\n";
     else
-      print(build_info(), op);
+      render_version(std::cout, st);
     return 0;
   }
   Client c{o.get("--connect", env("HQ_CONNECT")),
@@ -90,6 +89,10 @@ int run(Args input) {
            env("HQ_MAIL"),
            {}};
   bool agent = !c.token.empty();
+  if (agent && op == "home") {
+    print_help(std::cout, st, "");
+    return 0;
+  }
   if (agent)
     require(op == "thread" || op == "memo" || op == "reply" || op == "block" || op == "show" ||
                 op == "list" || op == "inbox",
@@ -113,7 +116,12 @@ int run(Args input) {
     // Read the project and route from the same config invocation. -z separates
     // entries even when an invalid value contains a newline.
     auto config = exec({"git", "config", "--local", "-z", "--get-regexp", "^hq[.](project|connect)$"});
-    require(config.code == 0 || config.code == 1, "cannot read HQ configuration");
+    const bool readable = config.code == 0 || config.code == 1;
+    if (!readable && op == "home") {
+      render_intro(std::cout, st);
+      return 0;
+    }
+    require(readable, "cannot read HQ configuration");
     size_t start = 0;
     while (start < config.out.size()) {
       auto end = config.out.find('\0', start);
@@ -128,8 +136,17 @@ int run(Args input) {
       start = end+1;
     }
   }
-  require(!c.project.empty(), "run init --project NAME");
+  if (c.project.empty() && op == "home") {
+    render_intro(std::cout, st);
+    return 0;
+  }
+  require(!c.project.empty(), op == "init" ? "missing value for --project" : "this folder is not an HQ project");
   name(c.project);
+  failure.project = c.project;
+  // `hq` on its own is the status summary followed by common commands.
+  const bool home_view = op == "home";
+  if (home_view)
+    op = "status";
   auto route = home / "routes" / c.project;
   if (local)
     c.host.clear();
@@ -140,13 +157,21 @@ int run(Args input) {
     c.host = name(host);
   } else if (!agent && c.host.empty())
     c.host = repo_host;
+  const string coordinator = c.host.empty() ? "local" : c.host;
+  View view;
+  view.op = op;
+  view.project = c.project;
+  view.coordinator = coordinator;
+  view.agent = agent;
+  view.home = home_view;
+  view.client = &c;
   if (op == "context") {
     o.done();
-    Row info{{"project", c.project}, {"coordinator", c.host.empty() ? "local" : c.host}};
+    Row info{{"project", c.project}, {"coordinator", coordinator}};
     if (machine)
       std::cout << json(Rows{info}) << "\n";
     else
-      print(info, op);
+      render(std::cout, st, view, Rows{info});
     return 0;
   }
   if (op == "worker") {
@@ -155,8 +180,18 @@ int run(Args input) {
   }
   const bool history = op == "list" || op == "inbox" || op == "thread";
   const auto bound = history ? o.get("--limit") : "";
-  const int limit = bound.empty() ? 0 : number(bound, 1, 10000);
+  int limit = bound.empty() ? 0 : number(bound, 1, 10000);
+  // A terminal shows a screenful by default. Scripts and --json still get everything.
+  if (!machine && st.tty && bound.empty() && (op == "list" || op == "inbox")) {
+    view.shown = op == "list" ? 20 : 15;
+    limit = view.shown + 1;
+  }
   const bool newest = op == "thread" && limit;
+  view.prompt = op == "show" && o.flag("--prompt");
+  const bool raw = op == "logs" && o.flag("--raw");
+  const bool follow_long = op == "logs" && o.flag("--follow");
+  const bool follow_short = op == "logs" && o.flag("-f");
+  const bool follow = follow_long || follow_short;
   Rows messages;
   Row p;
   auto body = [&]() {
@@ -195,12 +230,15 @@ int run(Args input) {
     bool target = op == "show" && !o.args.empty();
     if (op == "reply")
       target = o.args.size() + o.cmd.size() > 1;
-    if (!agent || target)
+    if (!agent || target) {
       p["id"] = o.pop();
+      failure.id = p["id"];
+    }
     if (op == "logs") {
       p["run"] = o.get("--run");
       p["tail"] = o.get("--tail");
       p["after"] = "0";
+      failure.run = p["run"];
     }
     if (op == "send" || op == "memo" || op == "reply" || op == "block" || op == "resume" ||
         op == "resolve")
@@ -210,6 +248,17 @@ int run(Args input) {
   require(o.cmd.empty(), "unexpected command");
   if (op == "attach")
     return attach(c.ask("show", p).at(0));
+  if (follow) {
+    require(!machine, "--follow cannot be combined with --json");
+    require(p["tail"].empty(), "--follow prints the whole output, so leave out --tail");
+    follow_logs(c, st, p, raw || !st.tty);
+    return 0;
+  }
+  // Logs on a terminal are replayed through a screen. Piped logs stay byte for byte.
+  std::optional<Replay> screen;
+  if (op == "logs" && !machine && !raw && st.tty)
+    screen.emplace();
+  Rows shown;
   int count = 0;
   while (true) {
     const int batch = limit ? std::min(12, limit - count) : 12;
@@ -244,7 +293,7 @@ int run(Args input) {
     }
     if (op == "status" || op == "doctor" || op == "capabilities") {
       auto &info = rows.at(0);
-      info["coordinator"] = c.host.empty() ? "local" : c.host;
+      info["coordinator"] = coordinator;
       info["client_revision"] = HQ_REVISION;
       info["build_match"] = info.at("revision") == HQ_REVISION ? "yes" : "no";
       if (op != "capabilities") {
@@ -293,8 +342,14 @@ int run(Args input) {
     for (auto &r : rows) {
       if (machine)
         std::cout << (count ? "," : "") << json(r);
-      else
-        print(r, op);
+      else if (op == "logs") {
+        auto bytes = decode(r.at("chunk"));
+        if (screen)
+          screen->feed(bytes);
+        else
+          std::cout << bytes;
+      } else
+        shown.push_back(r);
       ++count;
     }
     if (newest || (limit && count >= limit) || op == "status" || op == "doctor" || rows.size() < (op == "logs" ? 32u : 12u))
@@ -304,8 +359,22 @@ int run(Args input) {
       p["run"] = rows.back().at("run");
     }
   }
-  if (machine)
+  if (machine) {
     std::cout << "]\n";
+    return 0;
+  }
+  if (op == "logs") {
+    if (screen)
+      print_transcript(std::cout, st, *screen, p["id"]);
+    return 0;
+  }
+  if (view.shown && int(shown.size()) > view.shown) {
+    view.more = true;
+    shown.resize(size_t(view.shown));
+  }
+  view.all = p["all"] == "1";
+  view.request = p;
+  render(std::cout, st, view, shown);
   return 0;
 }
 } // namespace hq
@@ -319,7 +388,12 @@ int main(int argc, char **argv) {
     home = fs::absolute(env("HQ_HOME", env("HOME") + "/.local/state/hq-cli"));
     return run(Args(argv + 1, argv + argc));
   } catch (const std::exception &e) {
-    std::cerr << "hq: " << e.what() << "\n";
+    std::cout.flush();
+    try {
+      std::cerr << error_text(e.what());
+    } catch (...) {
+      std::cerr << "hq: " << e.what() << "\n";
+    }
     return 1;
   }
 }

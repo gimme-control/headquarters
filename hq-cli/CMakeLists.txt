@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-project(hq_cli VERSION 0.2.1 LANGUAGES CXX)
-add_executable(hq src/main.cpp src/store.cpp src/process.cpp src/transport.cpp src/turn.cpp src/worker.cpp)
+project(hq_cli VERSION 0.3.0 LANGUAGES CXX)
+add_executable(hq src/main.cpp src/display.cpp src/store.cpp src/process.cpp src/transport.cpp src/turn.cpp src/worker.cpp)
 file(GLOB HQ_INPUTS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" src/*.cpp src/*.hpp src/*.inc)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HQ_INPUTS})
 set(content "")
@@ -22,14 +22,34 @@ if(BUILD_TESTING)
   find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
   add_test(NAME acceptance COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hq.py $<TARGET_FILE:hq> -v)
   add_test(NAME finish COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_finish.py $<TARGET_FILE:hq> -v)
+  add_test(NAME display COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_display.py $<TARGET_FILE:hq> -v)
   add_test(NAME mcp COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mcp.py $<TARGET_FILE:hq> -v)
   add_test(NAME maintenance COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_maintenance.py $<TARGET_FILE:hq> -v)
   add_test(NAME setup COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_setup.py $<TARGET_FILE:hq>)
+  add_test(NAME install COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_install.py $<TARGET_FILE:hq>)
   add_test(NAME registration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_registration.py $<TARGET_FILE:hq>)
 endif()
 install(PROGRAMS scripts/register.py DESTINATION bin RENAME hq-register COMPONENT registration)
 install(FILES scripts/connect-oracle.sh scripts/laptop-service.sh mcp/server.py
         DESTINATION lib/hq-cli/registration COMPONENT registration)
 install(FILES scripts/maintenance.py DESTINATION lib/hq-cli COMPONENT registration)
-# Keep the existing Python hq command intact.
-install(PROGRAMS $<TARGET_FILE:hq> DESTINATION bin RENAME hq-cli)
+# The command is hq. An older Python HQ installed its own hq script in the same
+# place, so say so before replacing it. See the README for removing it from PATH.
+install(CODE [[
+  set(hq_bin "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/hq")
+  if(EXISTS "${hq_bin}")
+    file(STRINGS "${hq_bin}" hq_head LIMIT_COUNT 1)
+    if("${hq_head}" MATCHES "^#!")
+      message(WARNING "Replacing the script ${hq_bin}, probably the retired Python HQ.")
+    endif()
+  endif()
+]])
+install(PROGRAMS $<TARGET_FILE:hq> DESTINATION bin)
+# Workers, systemd units, SSH forced commands, `hq-cli serve` over SSH and the
+# plugin still run hq-cli, so keep it as a symlink to hq.
+install(CODE [[
+  set(hq_alias "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/hq-cli")
+  file(REMOVE "${hq_alias}")
+  file(CREATE_LINK hq "${hq_alias}" SYMBOLIC)
+  message(STATUS "Installing: ${hq_alias} -> hq")
+]])
