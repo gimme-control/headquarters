@@ -176,6 +176,7 @@ class HQTest(unittest.TestCase):
     def test_archive_and_prune(self):
         import sqlite3
         script = str(Path(__file__).resolve().parents[1]/"scripts"/"maintenance.py")
+        self.env["HQ_BIN"] = HQ
         for i in range(2):
             self.hq("assign","job")
             self.worker("print('done')")

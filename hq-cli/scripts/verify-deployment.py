@@ -29,14 +29,15 @@ def verify_timer(name, user=True):
     ctl = ["systemctl", "--user"] if user else ["systemctl"]
     run(*ctl, "is-enabled", f"{name}.timer")
     run(*ctl, "is-active", f"{name}.timer")
-    service = "hq-worker@timer" if name == "hq-worker" else name
+    service = name+"@timer" if name.startswith("hq-worker") else name
     result = run(*ctl, "show", f"{service}.service", "-p", "Result", "--value").strip()
     check(result == b"success", f"last {name} service failed")
 
 
-def verify_backup():
-    verify_timer("hq-backup")
-    backups = Path.home()/".local/state/hq-backups"
+def verify_backup(suffix=""):
+    verify_timer("hq-backup"+suffix)
+    root = Path.home()/".local/state"
+    backups = (root/"hq-projects"/suffix[1:] if suffix else root)/"hq-backups"
     copies = sorted(backups.glob("daily-????-??-??.sqlite3"))
     check(copies, "no daily backup found")
     newest = copies[-1]
@@ -82,7 +83,7 @@ def verify():
             check(package.testzip() is None, "damaged plugin")
             check(package.read("server.py") == (root/"mcp/server.py").read_bytes(),
                   "stale adapter")
-            check(json.loads(package.read("plugin.json"))["version"] == "0.2.1" and
+            check(json.loads(package.read("plugin.json"))["version"] == info["version"] and
                   "history_limit" in info["features"].split(","),
                   "plugin version mismatch")
             config = json.loads(package.read("mcp.json"))["mcpServers"]["hq"]["args"]
@@ -90,7 +91,11 @@ def verify():
                   "plugin must use the project registry")
             check(json.loads(package.read("plugin.json"))["name"]=="hq", "wrong plugin")
     if args.laptop:
-        for agent in ("claude", "codex", "opencode"):
+        # Registration installs a service only for the agents this machine has.
+        units = Path.home()/".config/systemd/user"
+        agents = [a for a in ("claude", "codex", "opencode") if (units/f"hq-{args.project}-{a}.service").exists()]
+        check(agents, "no laptop worker services installed")
+        for agent in agents:
             name = f"hq-{args.project}-{agent}.service"
             run("systemctl", "--user", "is-active", name)
             run("systemctl", "--user", "is-enabled", name)
@@ -99,10 +104,12 @@ def verify():
                   f"{agent} process revision changed")
             check(any(w["name"]=="laptop-"+agent and w["liveness"]=="online"
                       and int(w["slots"])==3 for w in workers), f"missing {agent} heartbeat")
-    if args.expect == "local":
-        verify_timer("hq-worker", user=False)
-        verify_timer("hq-archive")
-    backup = verify_backup() if args.laptop or args.expect == "local" else None
+    backup = None
+    if args.expect == "local":  # the coordinator holds the data, so only it has backups
+        suffix = "-"+args.project if (Path.home()/".local/state/hq-projects"/args.project).is_dir() else ""
+        verify_timer("hq-worker"+suffix, user=False)
+        verify_timer("hq-archive"+suffix)
+        backup = verify_backup(suffix)
     print(json.dumps(dict(version=info["version"], coordinator=args.expect,
                           project=args.project, backup=backup, revision=info["revision"], doctor_ms=elapsed,
                           workers={w["name"]:w["state"] for w in workers})))

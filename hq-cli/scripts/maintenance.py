@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run on the coordinator as its owner. Never overwrite a live database."""
+"""HQ backups and cleanup. Run on the coordinator, except clean, which works on any machine."""
 import argparse
 import hashlib
 from datetime import datetime, timezone
@@ -9,7 +9,9 @@ from pathlib import Path
 import sqlite3
 import re
 import subprocess
+import sys
 import tempfile
+import time
 from contextlib import closing
 
 
@@ -81,37 +83,283 @@ def snapshot(source, target, restore=False, repair=None):
     print(digest.hexdigest(), target)
 
 
-def prune_worktrees(con, home, days, apply):
-    # A retained branch anchors every commit. Never force removal of a dirty,
-    # ignored, locked, detached or redirected checkout.
-    roots = (home/"runs").resolve()
-    if roots != home.resolve()/"runs":
-        raise ValueError("refusing redirected runs directory")
-    candidates = con.execute("""
-        SELECT session,branch FROM runs r JOIN tasks t ON t.id=r.task
-         WHERE r.status='completed' AND t.status='completed'
-           AND r.finished<strftime('%s','now')-?*86400""", (days,))
-    env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
-    for session, branch in candidates:
-        if not re.fullmatch(r"hq-[0-9]+-[0-9]+-[0-9a-f]{20}",session) or branch != "hq/"+session:
-            continue
-        tree = roots/session/"work"
-        if tree.resolve() != tree or not (tree/".git").is_file():
-            continue
-        def git(*args):
-            return subprocess.check_output(["git","-C",str(tree),*args],env=env,timeout=60).strip()
+LABEL = re.compile(r"hq-([0-9]+)-[0-9]+-[0-9a-f]{20}")
+# Directories any tool can recreate. Other ignored files may be results.
+CACHES = {"node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".mypy_cache",
+          ".ruff_cache", ".tox", ".cache", ".next", ".gradle"}
+ANCHORS = ("refs/heads", "refs/remotes", "refs/tags")
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HQ_"))}
+ENV["GIT_TERMINAL_PROMPT"] = "0"
+
+
+class Keep(Exception):
+    """Why something stays. A problem also makes the whole command fail."""
+    def __init__(self, reason, problem=False):
+        super().__init__(reason)
+        self.problem = problem
+
+
+def show(text):
+    return "".join(c if c.isprintable() else "?" for c in str(text))
+
+
+def call(*cmd, ok=(0,), **options):
+    try:
+        # A new session has no terminal, so nothing can stop to ask for a password.
+        p = subprocess.run([str(c) for c in cmd], capture_output=True, stdin=subprocess.DEVNULL,
+                           env=options.pop("env", ENV), timeout=120, start_new_session=True, **options)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Keep(f"{cmd[0]} did not finish: {e}", True)
+    if p.returncode not in ok:
+        raise Keep(f"{cmd[0]} failed: {os.fsdecode(p.stderr).strip()[-300:] or p.returncode}", True)
+    return os.fsdecode(p.stdout).rstrip("\n")
+
+
+def git(where, *args, **options):
+    return call("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                "-C", where, *args, **options)
+
+
+def anchored(repo, commit):
+    try:
+        return bool(git(repo, "for-each-ref", "--count=1", "--contains", commit, *ANCHORS))
+    except Keep:
+        return False  # not even present in this repository
+
+
+def job_state(binary, home, repo, label):
+    """Ask the project's coordinator, wherever it is. Task numbers repeat across
+    coordinators, so only an attempt with this exact random label counts."""
+    task = LABEL.fullmatch(label)[1]
+    def ask(op, where):
+        out = call(binary, "--json", op, task, *where, cwd=repo, env=dict(ENV, HQ_HOME=str(home)))
         try:
-            if git("symbolic-ref","HEAD") != ("refs/heads/"+branch).encode():
+            return json.loads(out)
+        except ValueError:
+            raise Keep("coordinator sent an unreadable reply", True)
+    for where in ([], ["--local"]):
+        if where and not (home/"hq.sqlite3").is_file():
+            break
+        try:
+            run = next((r for r in ask("runs", where) if r["session"] == label), None)
+        except Keep as e:
+            if "assignment not found" in str(e) or "unknown project" in str(e):
                 continue
-            if git("status","--porcelain","--ignored","--untracked-files=all"):
-                continue
-            common = git("rev-parse","--path-format=absolute","--git-common-dir").decode()
-            print("eligible worktree",tree)
+            raise
+        if run:
+            return ask("show", where)[0]["status"], run
+    return None
+
+
+def check_final(state, days):
+    if not state:
+        raise Keep("not a job this coordinator knows")
+    status, run = state
+    if status == "review":
+        raise Keep("waiting for your review, use resolve when done")
+    if status not in ("completed", "failed", "stopped", "lost") or run["status"] == "running":
+        raise Keep(f"job is {status}")
+    age = (time.time() - int(run["finished"] or time.time()))/86400
+    if age < days:
+        raise Keep(f"finished {age:.0f} days ago, kept for {days}")
+    return status
+
+
+def check_status(output, tree=None):
+    """Refuse on anything that is not committed, apart from caches."""
+    def cache(name):
+        path = Path(name)
+        return path.suffix == ".pyc" or any(
+            p.name in CACHES or tree and ((tree/p/"CACHEDIR.TAG").is_file() or (tree/p/"CMakeCache.txt").is_file())
+            for p in (path, *list(path.parents)[:-1]))
+    entries = [e for e in output.split("\0") if e]
+    if any(not e.startswith("!! ") for e in entries):
+        raise Keep("has uncommitted work")
+    results = [e[3:] for e in entries if not cache(e[3:])]
+    if results:
+        raise Keep(f"has {len(results)} ignored files that are not caches, such as {results[0]}. "
+                   "Move or delete them first")
+
+
+def check_tree(tree):
+    for link in Path("/proc").glob("[0-9]*/cwd"):
+        try:
+            if tree.parent in (Path(os.readlink(link))/"x").parents:
+                raise Keep(f"process {link.parent.name} is still using it")
+        except OSError:
+            continue  # it ended, or belongs to another account
+    if (Path(git(tree, "rev-parse", "--absolute-git-dir"))/"locked").exists():
+        raise Keep("locked by git worktree lock")
+    check_status(git(tree, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                     "--ignored=matching"), tree)
+    if not anchored(tree, "HEAD"):
+        raise Keep("has commits that are on no branch")
+
+
+def disk(path):
+    total = 0
+    for root, dirs, files in os.walk(path):
+        for name in (*dirs, *files):
+            info = os.lstat(os.path.join(root, name))
+            total += info.st_blocks*512 // (1 if name in dirs else info.st_nlink)
+    return total
+
+
+def common(path):
+    return Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+
+def main_refs(repo):
+    """Refresh the default branch, then return the refs that count as merged."""
+    if git(repo, "config", "--get", "remote.origin.url", ok=(0, 1)):
+        try:
+            git(repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin")
+        except Keep as e:
+            print("note: using the last known main branch,", show(e))
+    head = git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", ok=(0, 1))
+    names = [head.removeprefix("refs/remotes/origin/")] if head else ["main", "master"]
+    refs = [r+n for n in names for r in ("refs/remotes/origin/", "refs/heads/")]
+    return [r for r in refs if git(repo, "rev-parse", "-q", "--verify", r+"^{commit}", ok=(0, 1))]
+
+
+def check_branch(repo, ref, refs, removed):
+    path = None
+    for line in git(repo, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = line[9:]
+        elif line == "branch "+ref and path not in removed:
+            raise Keep("checked out in "+path)
+    for target in refs:
+        base = git(repo, "merge-base", ref, target, ok=(0, 1))
+        if base and base == git(repo, "rev-parse", ref):
+            return target
+    raise Keep("not merged yet")
+
+
+def check_copy(copy, repo):
+    """Look inside another account's untrusted checkout. Its Git configuration can
+    run programs, so read it in a sandbox without network or sibling jobs."""
+    if call("systemctl", "list-units", "--plain", "--no-legend", f"hq-job-{copy.name}-*.service"):
+        raise Keep("still running")
+    limits = ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateNetwork=yes",
+              "PrivateDevices=yes", "PrivateTmp=yes", "MemoryMax=1G", "TasksMax=64", "RuntimeMaxSec=100",
+              f"TemporaryFileSystem={copy.parent.parent}:ro", f"BindReadOnlyPaths={copy}")
+    out = call("sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--uid=hq-agent",
+               "--gid=hq-agent", *(x for p in limits for x in ("-p", p)), "--", "bash", "-c", """
+        set -eu
+        cd "$1"; du -s -B1 . | cut -f1
+        [[ -e work ]] || exit 0
+        cd work; export GIT_OPTIONAL_LOCKS=0
+        git rev-parse --all HEAD; echo
+        git -c core.fsmonitor=false -c core.hooksPath=/dev/null status --porcelain=v1 -z \
+          --untracked-files=all --ignored=matching""", "_", copy)
+    head, _, status = out.partition("\n\n")
+    size, *commits = head.split()
+    check_status(status)
+    if not all(re.fullmatch("[0-9a-f]{40,64}", c) and anchored(repo, c) for c in commits):
+        raise Keep("has commits that exist nowhere else")
+    return int(size)
+
+
+def clean(home, days, apply, binary):
+    """Remove finished checkouts, merged branches and old Oracle copies.
+    Every commit stays reachable from a branch."""
+    home = home.resolve()
+    if (home/"runs").is_symlink():
+        raise ValueError("refusing redirected runs directory")
+    freed, problems, repos, trees, removed = 0, 0, {}, {}, set()
+
+    def attempt(what, check, remove):
+        nonlocal freed, problems
+        try:
+            why, size = check()
             if apply:
-                subprocess.run(["git","--git-dir",common,"worktree","remove",str(tree)],
-                               check=True,env=env,timeout=60)
-        except (subprocess.SubprocessError, OSError) as e:
-            print("retained",tree,e)
+                remove()
+            freed += size
+            print("removed" if apply else "would remove", show(what), f"({why}, {size/2**20:.1f} MiB)")
+            return True
+        except (Keep, OSError, ValueError, KeyError, TypeError) as e:
+            problems += not isinstance(e, Keep) or e.problem
+            print("kept", show(what)+":", show(e))
+
+    for tree in sorted((home/"runs").glob("hq-*/work")):
+        if LABEL.fullmatch(tree.parent.name) and tree.resolve() == tree and tree.is_dir():
+            try:
+                if not (tree/".git").is_file():
+                    raise Keep("no Git link")
+                repo = common(tree)
+                repos.setdefault(repo, set()).add(tree.parent.name)
+                trees[tree.parent.name] = tree
+            except Keep as e:
+                print("kept", show(tree)+": cannot find its repository,", show(e))
+    known = list((home/"repos").glob("*"))
+    for record in (home/"checkouts").glob("*.json"):
+        try:
+            known.append(Path(json.loads(record.read_text())["repo"]))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print("note: skipped", show(record), show(e))
+    for path in known:
+        try:
+            repos.setdefault(common(path), set())
+        except Keep as e:
+            print("note: skipped", show(path)+",", show(e))
+
+    states, down = {}, {}
+    def state(repo, label):
+        # Do not wait for an unreachable coordinator once per job.
+        if repo in down:
+            raise down[repo]
+        if (repo, label) not in states:
+            try:
+                states[repo, label] = job_state(binary, home, repo, label)
+            except Keep as e:
+                down[repo] = e
+                raise
+        return states[repo, label]
+
+    for repo, labels in repos.items():
+        try:
+            branches = git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/hq/")
+            tips = {ref[14:]: tip for tip, ref in map(str.split, branches.splitlines()) if LABEL.fullmatch(ref[14:])}
+            refs = main_refs(repo) if tips else []
+        except Keep as e:
+            problems += 1
+            print("kept everything in", show(repo)+":", show(e))
+            continue
+        for label in sorted(labels | tips.keys()):
+            tree, ref = trees.get(label), "refs/heads/hq/"+label
+            def tree_check():
+                why = check_final(state(repo, label), days)
+                check_tree(tree)
+                return why+", commits stay on their branch", disk(tree)
+            if tree and attempt(tree, tree_check, lambda: git(repo, "worktree", "remove", tree)):
+                removed.add(str(tree))
+            def branch_check():
+                check_final(state(repo, label), days)
+                return "merged into "+check_branch(repo, ref, refs, removed), 0
+            # The old value makes deletion fail if the branch moved meanwhile.
+            if label in tips:
+                attempt("branch hq/"+label, branch_check, lambda: git(repo, "update-ref", "-d", ref, tips[label]))
+
+    jobs = Path(os.environ.get("ORACLE_AGENT_HOME", "/var/lib/hq-agent"))/"jobs"
+    names = []
+    if jobs.parent.is_dir():
+        try:
+            names = call("sudo", "-n", "-u", "hq-agent", "ls", "-1", jobs).splitlines()
+        except Keep as e:
+            problems += 1
+            print("kept Oracle job copies:", show(e))
+    for label in filter(LABEL.fullmatch, names):
+        def copy_check():
+            repo = next((r for r in repos if state(r, label)), None)
+            why = check_final(repo and state(repo, label), days)
+            return why+", nothing unsaved", check_copy(jobs/label, repo)
+        attempt(jobs/label, copy_check, lambda: call(
+            "sudo", "-n", "-u", "hq-agent", "rm", "-rf", "--one-file-system", "--", jobs/label))
+    print(f"{'Freed' if apply else 'Would free'} {freed/2**20:.1f} MiB."
+          + ("" if apply else " Nothing was removed."))
+    if problems:
+        raise RuntimeError(f"{problems} items could not be checked or removed, see above")
 
 
 def artifacts(home):
@@ -166,7 +414,7 @@ def archived_outputs(archive, home, cutoff, apply):
     with closing(sqlite3.connect(archive.resolve().as_uri()+"?mode=ro", uri=True)) as con:
         for run, session in con.execute("""
             SELECT r.id,r.session FROM runs r JOIN tasks t ON r.task=t.id
-            WHERE r.status='completed' AND t.status='completed' AND r.finished<?""",(cutoff,)):
+            WHERE r.status!='running' AND t.status='completed' AND r.finished<?""",(cutoff,)):
             if not session or not re.fullmatch(r"hq-[0-9]+-[0-9]+-[0-9a-f]{20}",session):
                 continue
             path = roots/session/"output"
@@ -196,15 +444,23 @@ def main():
     repair.add_argument("--binary", default="hq-cli")
     sub.add_parser("storage")
     sub.add_parser("daily")
+    tidy = sub.add_parser("clean", help="list finished checkouts and merged branches that can go, on any machine")
+    tidy.add_argument("--days", type=int, default=7, help="keep jobs that finished more recently")
+    tidy.add_argument("--apply", action="store_true", help="remove them (default only lists)")
     gc = sub.add_parser("gc")
     gc.add_argument("--days", type=int, default=30)
     gc.add_argument("--archive", type=Path, help="apply after writing this fresh backup")
     gc.add_argument("--archive-dir", type=Path, help="generate a unique timestamped archive here")
     gc.add_argument("--outputs", action="store_true", help="include verified duplicate worker output")
     gc.add_argument("--unresolved-logs", action="store_true", help="also archive logs for old inactive unresolved attempts")
-    gc.add_argument("--worktrees", action="store_true", help="include old clean completed worktrees")
+    gc.add_argument("--worktrees", action="store_true", help="also run clean, applied only with an archive")
     args = p.parse_args()
     db = args.home/"hq.sqlite3"
+    hq = os.environ.get("HQ_BIN") or Path.home()/".local/bin/hq-cli"
+    if args.op in ("clean", "gc") and args.days < 1:
+        p.error("retention must be at least one day")
+    if args.op == "clean":
+        return clean(args.home, args.days, args.apply, hq)
     if args.op == "daily":
         root = args.home.parent / "hq-backups"
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -218,6 +474,10 @@ def main():
         for old in sorted(root.glob("daily-????-??-??.sqlite3"))[:-14]:
             if old.is_file() and not old.is_symlink() and old.stat().st_uid == os.getuid():
                 old.unlink()
+        # Doctor reads this. It only moves after a verified snapshot.
+        stamp = args.home/"last-backup.tmp"
+        stamp.write_text(f"{int(target.stat().st_mtime)}\n")
+        stamp.replace(args.home/"last-backup")
         return
     if args.op == "backup":
         return snapshot(db, args.destination)
@@ -226,8 +486,6 @@ def main():
         return snapshot(args.snapshot, db, restore=True, repair=getattr(args,"binary",None))
     if args.op == "storage":
         return storage(args.home, db)
-    if args.days < 1:
-        p.error("retention must be at least one day")
     if args.archive_dir:
         if args.archive:
             p.error("choose one archive destination")
@@ -237,7 +495,7 @@ def main():
     with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=rw", uri=True, timeout=10)) as con:
         cutoff = int(datetime.now(timezone.utc).timestamp()) - args.days*86400
         eligible = """SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task
-            WHERE t.status='completed' AND r.status='completed' AND r.finished<?"""
+            WHERE t.status='completed' AND r.status!='running' AND r.finished<?"""
         if args.unresolved_logs:
             eligible = """SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task
                 WHERE r.status IN ('completed','failed','lost','stopped','review')
@@ -263,8 +521,11 @@ def main():
         if args.outputs and not args.archive:
             archived_outputs(db, args.home, cutoff, False)
         if args.worktrees:
-            prune_worktrees(con, args.home, args.days, bool(args.archive))
+            clean(args.home, args.days, bool(args.archive), hq)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+        sys.exit(f"HQ maintenance failed: {show(error)}")
