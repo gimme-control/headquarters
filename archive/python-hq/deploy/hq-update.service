@@ -1,9 +1,0 @@
-[Unit]
-Description=Update Headquarters from GitHub when idle
-After=network-online.target
-
-[Service]
-Type=oneshot
-WorkingDirectory=%h/bottleneck-hq
-ExecStart=/bin/bash %h/bottleneck-hq/deploy/hq-update
-TimeoutStartSec=5min

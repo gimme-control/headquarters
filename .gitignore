@@ -19,3 +19,6 @@ Thumbs.db
 .aws/
 .claude/
 .codex/
+/build*/
+/out/
+/orc.zip
