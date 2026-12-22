@@ -6,12 +6,13 @@ namespace {
 bool here(const string &branch) {
   return !exec({"git", "show-ref", "--verify", "--quiet", "refs/heads/" + branch}).code;
 }
-// Jobs on this computer share this clone. The server keeps the branches of its own.
+// Jobs on this computer share this clone. The server keeps the branches of its own, and
+// orc attach can add to them after we already have a copy.
 string branch_of(const Client &c, const Row &t) {
   const auto &branch = t.at("branch");
   require(!branch.empty(), "job has no branch");
   require(branch.starts_with("orc/"), "invalid branch");
-  if (!here(branch))
+  if (!here(branch) || (hosted(c) && t.at("worker") == "oracle"))
     fetch_branch(c, branch);
   return branch;
 }
