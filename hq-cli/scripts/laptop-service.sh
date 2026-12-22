@@ -19,7 +19,9 @@ dir=$HOME/.config/systemd/user
 mkdir -p "$dir"
 read -ra agents <<<"${HQ_AGENTS:-}"
 if (( ! ${#agents[@]} )); then
-  for a in claude codex opencode; do if command -v "$a" >/dev/null; then agents+=("$a"); fi; done
+  for a in claude codex opencode; do
+    if command -v "$a" >/dev/null; then agents+=("$a"); else echo "Skipping $a, which is not installed."; fi
+  done
 fi
 (( ${#agents[@]} )) || die "install at least one of claude, codex or opencode"
 for prog in tmux ssh hq-cli "${agents[@]}"; do

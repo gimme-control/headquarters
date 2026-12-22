@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -495,7 +496,7 @@ def main():
     gc.add_argument("--worktrees", action="store_true", help="also run clean, applied only with an archive")
     args = p.parse_args()
     db = args.home/"hq.sqlite3"
-    hq = os.environ.get("HQ_BIN") or Path.home()/".local/bin/hq-cli"
+    hq = os.environ.get("HQ_BIN") or shutil.which("hq-cli") or Path.home()/".local/bin/hq-cli"
     if args.op in ("clean", "gc") and args.days < 1:
         p.error("retention must be at least one day")
     if args.op == "clean":
@@ -530,6 +531,8 @@ def main():
         if args.archive:
             p.error("choose one archive destination")
         args.archive = args.archive_dir/datetime.now(timezone.utc).strftime("weekly-%Y%m%dT%H%M%SZ.sqlite3")
+    if args.worktrees and not db.exists():  # a laptop has checkouts, and its jobs' logs are elsewhere
+        return clean(args.home, args.days, bool(args.archive), hq)
     # A completed run cannot append logs. Bound deletion to IDs visible before
     # the verified backup, then recheck eligibility in short write transactions.
     with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=rw", uri=True, timeout=10)) as con:
