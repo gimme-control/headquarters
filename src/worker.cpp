@@ -62,7 +62,7 @@ struct Config {
   Args cmd, check;
   string mailbox, target;
   string finish;
-  bool interactive, merge, github;
+  bool interactive, merge, push;
   int timeout, log_limit, grace;
 };
 
@@ -429,19 +429,8 @@ struct Attempt {
     }
     return 130;
   }
-  // Start from the newest commit on GitHub's default branch. This moves no local
-  // refs, so jobs that start together cannot collide.
-  void update() {
-    auto head = git(".", {"ls-remote", "--exit-code", "origin", "HEAD"});
-    auto commit = head.substr(0, head.find('\t'));
-    git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", commit});
-    beat({{"base", commit}});
-    job["base"] = commit;
-  }
   void execute() {
-    if (cfg.github && job["policy"] != "submitted")
-      update();
-    else if (cfg.github)
+    if (cfg.push && exec({"git", "cat-file", "-e", job["base"] + "^{commit}"}).code)
       git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", job.at("base")});
     require(!exec({"git", "cat-file", "-e", job["base"] + "^{commit}"}).code,
             "missing base " + job["base"] + ", fetch on worker before retry");
@@ -500,7 +489,7 @@ struct Attempt {
     }
     state = Outcome::Review;
     detail = "changes retained for review";
-    if (cfg.github) {
+    if (cfg.push) {
       if (!ready())
         return;
       detail = push_work(tree, job["branch"], candidate) ? "pushed " + job["branch"] + " for review"
@@ -808,9 +797,9 @@ void worker(Client c, Options o) {
   cfg.log_limit = number(o.get("--log-bytes", env("ORC_LOG_BYTES", "0")), 0);
   cfg.cmd = o.cmd;
   cfg.merge = o.flag("--auto-merge");
-  cfg.github = o.flag("--github");
+  cfg.push = o.flag("--push");
   cfg.interactive = o.flag("--interactive");
-  cfg.mailbox = o.get("--mailbox");
+  cfg.mailbox = o.get("--mailbox", c.host);
   cfg.grace = number(o.get("--detach-grace", env("ORC_DETACH_GRACE", "120")), 0, 604800);
   // Known interactive agents wait for more input instead of exiting.
   cfg.finish = o.get("--finish", "auto");
@@ -822,10 +811,9 @@ void worker(Client c, Options o) {
     cfg.finish = fs::path(cfg.cmd.front()).filename();
   if (!cfg.interactive || !agent(cfg.finish))
     cfg.finish.clear();
-  require(!cfg.github || (!cfg.merge && c.host.empty()), "--github needs a local worker without --auto-merge");
+  require(!cfg.push || (!cfg.merge && c.host.empty()), "--push needs a local worker without --auto-merge");
   if (!c.host.empty()) {
     require(!cfg.merge, "remote integration requires local review");
-    require(!cfg.mailbox.empty(), "remote worker requires --mailbox SSH_ALIAS");
     name(cfg.mailbox);
   }
   cfg.claim = {{"worker", name(o.get("--name", "local"))},

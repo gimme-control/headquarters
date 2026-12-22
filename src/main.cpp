@@ -1,4 +1,5 @@
 #include "display.hpp"
+#include <cstring>
 #include <sys/stat.h>
 
 namespace orc {
@@ -43,6 +44,28 @@ bool short_help(Options &o) {
     return false;
   o.args.erase(o.args.begin());
   return true;
+}
+string default_name() {
+  auto saved = exec({"git", "config", "--local", "--get", "orc.project"}).out;
+  if (!saved.empty())
+    return saved.substr(0, saved.find('\n'));
+  string found = fs::path(git(".", {"rev-parse", "--show-toplevel"})).filename();
+  for (auto &ch : found)
+    if (!isalnum(static_cast<unsigned char>(ch)) && !strchr("_.-", ch))
+      ch = '-';
+  found.erase(0, found.find_first_not_of(".-"));
+  return found.empty() ? "project" : found.substr(0, 80);
+}
+// Two folders called app are usually two projects. Two clones of one repository are one.
+void check_name(const string &project) {
+  std::ifstream file(home / "checkouts" / (project + ".json"));
+  string line;
+  if (!std::getline(file, line))
+    return;
+  const auto other = parse(line).at("repo");
+  auto theirs = exec({"git", "-C", other, "rev-list", "--max-parents=0", "HEAD"});
+  if (!theirs.code && theirs.out.find(first_commit()) == string::npos)
+    fail("name taken: " + project);
 }
 } // namespace
 
@@ -94,6 +117,12 @@ int run(Args input) {
       render_version(std::cout, st);
     return 0;
   }
+  if (op == "login") {
+    require(env("ORC_MAIL").empty(), "agent access denied");
+    const auto host = o.args.empty() ? "" : o.pop();
+    o.done();
+    return login(host);
+  }
   Client c{o.get("--connect", env("ORC_CONNECT")),
            o.get("--project", env("ORC_PROJECT")),
            env("ORC_MAIL"),
@@ -117,15 +146,29 @@ int run(Args input) {
     }
     require(w.empty() || !c.project.empty(), "restricted serve needs --project");
     o.done();
+    // On the server every project has its own database.
+    if (!c.project.empty() && env("ORC_HOME").empty() && fs::is_directory(project_home(c.project)))
+      home = project_home(c.project);
     serve(w, c.project);
     return 0;
   }
-  const bool from_repo = c.project.empty() && op != "init";
-  string repo_host;
+  const bool laptop = op == "init" && o.flag("--laptop");
+  if (op == "init") {
+    require(!exec({"git", "rev-parse", "--show-toplevel"}).code, "not a Git repository");
+    require(!exec({"git", "rev-parse", "--verify", "HEAD"}).code, "no commit yet");
+    const bool chosen = !c.project.empty() || !o.args.empty();
+    if (c.project.empty())
+      c.project = o.args.empty() ? default_name() : o.pop();
+    failure.id = c.project;
+    require(c.project.front() != '.' && c.project.find('@') == string::npos, "invalid name: " + c.project);
+    if (!chosen)
+      check_name(c.project);
+  }
+  const bool from_repo = c.project.empty();
   if (from_repo) {
     // Read the project and route from the same config invocation. -z separates
     // entries even when an invalid value contains a newline.
-    auto config = exec({"git", "config", "--local", "-z", "--get-regexp", "^orc[.](project|connect)$"});
+    auto config = exec({"git", "config", "--local", "-z", "--get-regexp", "^orc[.]project$"});
     const bool readable = config.code == 0 || config.code == 1;
     if (!readable && op == "home") {
       render_intro(std::cout, st);
@@ -139,8 +182,6 @@ int run(Args input) {
       auto entry = config.out.substr(start, end-start);
       if (entry.starts_with("orc.project\n"))
         c.project = name(entry.substr(12));
-      else if (entry.starts_with("orc.connect\n"))
-        repo_host = name(entry.substr(12));
       else
         fail("missing value in Orc configuration");
       start = end+1;
@@ -150,7 +191,7 @@ int run(Args input) {
     render_intro(std::cout, st);
     return 0;
   }
-  require(!c.project.empty(), op == "init" ? "missing value for --project" : "this folder is not an Orc project");
+  require(!c.project.empty(), "this folder is not an Orc project");
   name(c.project);
   failure.project = c.project;
   // `orc` on its own is the status summary followed by common commands.
@@ -158,6 +199,9 @@ int run(Args input) {
   if (home_view)
     op = "status";
   auto route = home / "routes" / c.project;
+  // init follows the login, whatever this project used before.
+  if (op == "init" && c.host.empty())
+    c.host = server();
   if (local)
     c.host.clear();
   else if (!agent && c.host.empty() && fs::exists(route)) {
@@ -165,8 +209,7 @@ int run(Args input) {
     string host;
     require(bool(std::getline(file, host)), "cannot read pinned coordinator");
     c.host = name(host);
-  } else if (!agent && c.host.empty())
-    c.host = repo_host;
+  }
   const string coordinator = c.host.empty() ? "local" : c.host;
   View view;
   view.op = op;
@@ -218,17 +261,13 @@ int run(Args input) {
     p["request_id"] = o.get("--request-id");
     p["tags"] = o.get("--requires");
     p["private"] = o.flag("--private") ? "1" : "0";
+    const auto base = o.get("--base", "HEAD");
     p["prompt"] = body();
-    auto base = o.get("--base", "auto");
-    p["policy"] = base;
-    if (base == "auto" || base == "latest" || base == "submitted")
-      base = "HEAD";
-    else {
-      require((base.size() == 40 || base.size() == 64) &&
-              base.find_first_not_of("0123456789abcdef") == string::npos, "invalid base");
-      p["policy"] = "submitted";
-    }
-    p["base"] = git(".", {"rev-parse", "--verify", base + "^{commit}"});
+    const auto found = exec({"git", "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"});
+    require(!found.code, "invalid base: " + base);
+    p["base"] = found.out.substr(0, found.out.find('\n'));
+    if (!machine && !exec({"git", "--no-optional-locks", "status", "--porcelain"}).out.empty())
+      view.note = "Your changes that are not committed are not part of this job.";
   } else if (op == "inbox")
     p["all"] = o.flag("--all") ? "1" : "0";
   else if (op == "init") {
@@ -256,11 +295,15 @@ int run(Args input) {
   }
   o.done();
   require(o.cmd.empty(), "unexpected command");
+  if (op == "assign" && hosted(c))
+    send_commit(c.project, p["base"]);
+  if (op == "init" && hosted(c))
+    host_project(c.project);
   if (op == "diff" || op == "merge") {
     require(!machine, op + " has no --json");
     const auto task = c.ask("show", p).at(0);
     if (op == "diff")
-      return diff(task, stat);
+      return diff(c, task, stat);
     std::cout << merge(c, task, title_of(task.at("prompt"), true)) << '\n';
     return 0;
   }
@@ -368,7 +411,9 @@ int run(Args input) {
     }
     if (op == "init") {
       git(".", {"config", "--local", "orc.project", c.project});
-      if (!c.host.empty()) {
+      if (c.host.empty())
+        fs::remove(route);
+      else {
         fs::create_directories(route.parent_path());
         auto tmp = route.parent_path() / nonce();
         std::ofstream file(tmp);
@@ -387,6 +432,9 @@ int run(Args input) {
       file.close();
       require(bool(file), "cannot persist checkout");
       fs::rename(tmp, registry / (c.project + ".json"));
+      // Never touch services for a database that is not the usual one.
+      if (env("ORC_HOME").empty() && (c.host.empty() || laptop))
+        view.shown = work_here(c.project, c.host) ? 1 : 2;
     }
     if (machine && !count)
       std::cout << "[";

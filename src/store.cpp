@@ -233,7 +233,7 @@ void revive(DB &db, Row &p) {
     "ORDER BY id LIMIT 1),'') ELSE '' END, "
     "status=CASE status WHEN 'lost' THEN :before ELSE 'stopping' END WHERE id=:id");
 }
-// A project with this file starts its own workers. See scripts/setup-oracle.sh.
+// A project with this file starts its own workers. See scripts/project.sh.
 fs::path launcher(const string &project) { return home / "launch" / project; }
 bool launch(const string &project) {
   // The job is already saved, so a failed start must not look like a failed request.
@@ -357,13 +357,6 @@ Rows supervise(DB &db, Row &p, const string &op, const string &run_status) {
     q("INSERT OR IGNORE INTO logs(run,chunk,offset) VALUES(:run,:binary,:offset)");
   }
   if (op == "beat") {
-    if (!p["base"].empty()) {
-      commit(p["base"]);
-      require(!q("SELECT 1 FROM tasks WHERE id=:id AND policy!='submitted'").empty(),
-              "pinned base cannot be changed");
-      q("UPDATE tasks SET base=:base WHERE id=:id");
-      q("UPDATE runs SET actual_base=:base WHERE id=:run");
-    }
     q("UPDATE runs SET expires=CAST(strftime('%s','now') AS INTEGER)+60 WHERE id=:run");
     return q("SELECT status FROM tasks WHERE id=:id");
   }
@@ -386,11 +379,7 @@ Rows assign(DB &db, Row &p, const string &project) {
   bool own = fs::is_regular_file(launcher(project)) && (machine.empty() || machine == "oracle");
   if (own)
     machine = "oracle";
-  auto &policy = p["policy"];
-  if (policy.empty() || policy == "auto")
-    policy = own ? "latest" : "submitted";
-  require(policy == "submitted" || (own && policy == "latest"),
-          "latest requires an Oracle launcher, otherwise use submitted or a commit");
+  p["policy"] = "submitted";
   if (!machine.empty() && p["agent"] == "default")
     p["agent"] = "claude";
   name(p.at("agent"));
@@ -844,6 +833,6 @@ Rows Client::ask(string op, Row p) const {
       throw;
     }
   }
-  return exchange_ssh(host, op, json(p) + "\n");
+  return exchange_ssh(host, project, op, json(p) + "\n");
 }
 } // namespace orc

@@ -168,7 +168,7 @@ class DisplayTest(unittest.TestCase):
         for hidden in ("worker", "serve", "memo", "assign", "resolve"):
             self.assertNotIn(f"\n  {hidden} ", text)
         everything = self.run_orc("help", "--all")
-        for group in ("Start", "Look", "Decide", "More", "Setup", "Inside a job"):
+        for group in ("Start", "Look", "Decide", "More", "Services", "Inside a job"):
             self.assertIn(f"\n{group}\n", everything)
         self.assertIn("--limit", text)  # bench_history.py looks for it
         logs = self.run_orc("help", "logs")
@@ -207,7 +207,7 @@ class DisplayTest(unittest.TestCase):
         outside.mkdir()
         text = self.run_orc(cwd=outside)
         self.assertIn("not an Orc project", text)
-        self.assertIn("orc init --project NAME", text)
+        self.assertIn("orc init", text)
 
     # Piped output ----------------------------------------------------------------
 
@@ -299,7 +299,7 @@ class DisplayTest(unittest.TestCase):
         self.run_orc("assign", "work")
         self.worker("print('hi')")
         status = self.run_orc("status")
-        self.assertIn("demo · local database · healthy", status)
+        self.assertIn("demo · this computer · healthy", status)
         self.assertIn("Machines", status)
         self.assertIn("Finished: 1 completed", status)
         self.assertIsNone(HASH.search(status))
@@ -327,7 +327,7 @@ class DisplayTest(unittest.TestCase):
         self.assertIn("Stopped job 1 before it started", self.run_orc("stop", 1))
         self.assertIn("Job 1 is queued again", self.run_orc("retry", 1))
         self.assertIn("Note saved in job 1", self.run_orc("send", 1, "note"))
-        self.assertIn("Coordinator  local", self.run_orc("context"))
+        self.assertIn("Server       this computer", self.run_orc("context"))
 
     # Terminal output -----------------------------------------------------------------
 

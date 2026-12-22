@@ -1,8 +1,8 @@
 // Reopen the conversation of an Oracle job.
 //
 // `orc attach ID` runs `orc _oracle open PROJECT ID LABEL [--stop]` on Oracle
-// over the user's own SSH login, never over Orc's restricted keys. There the Orc
-// account holds the run's lock, lets scripts/oracle-job.sh open the session with
+// over the SSH login from `orc login`. There orc
+// holds the run's lock, lets scripts/oracle-job.sh open the session with
 // the job's own restrictions, and saves the changes like a finished job's.
 #include "orc.hpp"
 #include <csignal>
@@ -27,15 +27,6 @@ struct Lock {
       close(fd);
   }
 };
-
-// The folder that setup-oracle.sh gave this project.
-fs::path oracle_home(const string &project) {
-  const fs::path state = fs::path(env("HOME")) / ".local/state";
-  for (auto &dir : {state / "orc-projects" / project / "state", state / "orc"})
-    if (fs::is_regular_file(dir / "launch" / project))
-      return dir;
-  fail("this login does not run Orc for project " + project + ". Point orc.oracleLogin at the account that does");
-}
 
 struct Session {
   string id, label;
@@ -164,14 +155,8 @@ struct Session {
 int attach_oracle(const Client &c, Row t, bool yes) {
   const string id = t["id"];
   require(!t["session"].empty(), "no live run");
-  auto login = env("ORC_ORACLE_LOGIN");
-  if (login.empty())
-    login = exec({"git", "config", "--local", "--get", "orc.oracleLogin"}).out;
-  while (!login.empty() && login.back() == '\n')
-    login.pop_back();
-  require(!login.empty(), "no SSH login for Oracle jobs");
-  name(login);
-  require(login != c.host, "orc.oracleLogin must be your own SSH login. " + login + " only runs Orc requests");
+  const auto login = server();
+  require(!login.empty(), "not logged in");
   require(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO), "attach needs a terminal");
   const bool running = t["run_status"] == "running";
   if (running && !yes) {
@@ -226,7 +211,8 @@ int oracle(Args input) {
   const bool stop = input.size() == 6 && input[5] == "--stop";
   require((input.size() == 5 || stop) && input[1] == "open", "usage: _oracle open PROJECT ID LABEL [--stop]");
   const auto project = name(input[2]), id = to_string(number(input[3])), label = name(input[4]);
-  home = oracle_home(project);
+  home = project_home(project);
+  require(fs::is_directory(home), "this server does not have project " + project);
   Session s{id, label, {"", project, "", ""}, home / "runs" / label,
             fs::path(env("ORACLE_AGENT_HOME", "/var/lib/orc-agent")) / "jobs" / label, {}};
   // A dropped connection must still save the work.

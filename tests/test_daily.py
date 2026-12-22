@@ -21,9 +21,9 @@ What fixers must match. Anything not listed is free, including exact wording.
   7       | `assign --model NAME --effort LEVEL` become claude's own --model and --effort.
           | show --json contains the model that ran in some field
   9       | laptop prompts gain instructions naming the `memo` and `thread` commands
-  10, 12  | assign prints machine, starting commit (7+ hex digits) or "latest", and warnings
+  10, 12  | assign prints machine, starting commit (7+ hex digits), and warnings
   11      | `git config orc.setup COMMAND` in the worker's checkout, run by sh in the new tree
-  16      | errors in an unregistered folder mention orc-register
+  16      | errors in an unregistered folder mention orc init
   17      | `--project X` uses X's saved checkout. stop prints the project name
   18      | from Claude's hooks (PermissionRequest or Notification) passed with --settings
   20      | `wait ID` returns 0 for completed or review, not 0 for failed
@@ -86,7 +86,7 @@ BUSY = "log('starts', os.getpid()); open('result', 'w').write('work'); print('re
 
 # `down` cuts every connection like a dead network, `down-ROLE` just one key's.
 SSH = """
-role = next(a for a in sys.argv if a.startswith('orc-demo-')).rsplit('-', 1)[1]
+role = sys.argv[sys.argv.index('.local/bin/orc') - 1].rsplit('-', 1)[1]
 def down(): return (d/'down').exists() or (d/('down-' + role)).exists()
 if down():
     log('refused', role)
@@ -375,7 +375,7 @@ class Daily(Base):
 
     def laptop_service(self):
         env = dict(self.env, HOME=str(self.user), PATH=f"{self.user}/.local/bin:/usr/bin:/bin")
-        r = subprocess.run(["bash", SCRIPTS / "laptop-service.sh", self.repo, "demo", "orc-demo"], env=env,
+        r = subprocess.run(["bash", SCRIPTS / "laptop-service.sh", self.repo, "demo", "orc-demo-claude"], env=env,
                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
         self.units = self.user / ".config/systemd/user"
         return r.returncode, r.stdout
@@ -766,7 +766,6 @@ if 'tests' in prompt:
         with self.finding:
             text = self.say("assign", "x")[1].lower()
             self.assertIn("oracle", text)
-            self.assertRegex(text, "latest|newest|default branch|github")
             text = self.say("assign", "x", "--machine", "laptop")[1].lower()
             self.assertIn("laptop", text)
             self.assertIn(self.git("rev-parse", "HEAD")[:7], text)
@@ -812,20 +811,9 @@ if 'tests' in prompt:
             self.assertIn("feature/login", self.say("assign", "x")[1])
             self.assertEqual(len(json.loads(self.run_cmd(Orc, "--json", "assign", "x"))), 1)
 
-    @unfixed
-    def test_13_unpushed_base_is_refused_at_assign(self):
-        self.oracle_job(job=False)
-        self.git("commit", "--allow-empty", "-qm", "local only")
-        with self.finding:
-            code, text = self.say("assign", "x", "--base", "submitted")
-            self.assertNotEqual(code, 0)
-            self.assertRegex(text, "(?i)push")
-            self.assertEqual(self.orc("list"), [])
-
-    @unfixed
     def test_14_options_before_the_prompt(self):
         with self.finding:
-            code, text = self.say("assign", "--agent", "claude", "--base", "submitted", "Add tests")
+            code, text = self.say("assign", "--agent", "claude", "--base", "HEAD", "Add tests")
             self.assertEqual(code, 0, text)
         self.assertEqual(self.show()["prompt"], "Add tests")
 
@@ -860,7 +848,7 @@ if 'tests' in prompt:
         with self.finding:
             code, text = self.say("list", cwd=repo)
             self.assertNotEqual(code, 0)
-            self.assertIn("orc-register", text)
+            self.assertIn("orc init", text)
             self.assertRegex(self.say("init", "--project", "dead", cwd=repo)[1], "(?i)no .*worker")
 
     @unfixed
@@ -969,7 +957,7 @@ final = 'answered ' + input()
         other = dict(self.env, ORC_HOME=str(self.tmp / "second"))
         (self.home / "capacity").mkdir()
         (self.tmp / "second").mkdir()
-        (self.tmp / "second/capacity").symlink_to(self.home / "capacity")  # as setup-oracle.sh does
+        (self.tmp / "second/capacity").symlink_to(self.home / "capacity")  # as project.sh does
         self.say("init", "--project", "second", env=other, cwd=repo)
         for _ in range(5):
             self.orc("assign", "x")
@@ -1316,7 +1304,6 @@ final = 'answered ' + input()
         for root in (self.tmp, self.user):
             self.assertEqual(list(root.rglob("pwned")), [])
 
-    @unfixed
     def test_security_names(self):
         for bad in ("../x", "-x", "a b", "a\nb", "a;id", "$(id)", "a/b", "\x1b[2J", "x" * 200):
             self.assertNotEqual(self.say("init", f"--project={bad}")[0], 0, bad)
@@ -1354,7 +1341,7 @@ for op in ('assign x', 'stop 2', 'retry 2', 'send 2 x', 'resume 2 x', 'resolve 2
             self.assertNotIn(secret, seen)
 
     def test_security_restricted_keys(self):
-        """What connect-oracle.sh's forced commands accept from a stolen key."""
+        """What a connection limited with --worker or --mailbox can do."""
         for _ in range(2):
             self.orc("assign", "x")
         claim = dict(agent="default", slots="1", interactive="0", tags="")

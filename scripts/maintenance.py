@@ -162,7 +162,7 @@ def check_final(state, days, copy=False, used=0):
         raise Keep("waiting for your review, merge or close it first")
     if status not in ("completed", "failed", "stopped", "lost", "review") or run["status"] == "running":
         raise Keep(f"job is {status}")
-    age = (time.time() - max(used, int(run["finished"] or time.time())))/86400
+    age = max(0, time.time() - max(used, int(run["finished"] or time.time())))/86400
     if age < days:
         raise Keep(f"last used {age*24:.0f} hours ago, kept for {days*24:g}" if copy else
                    f"finished {age:.0f} days ago, kept for {days}")

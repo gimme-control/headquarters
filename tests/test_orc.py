@@ -48,10 +48,6 @@ class OrcTest(unittest.TestCase):
 
     def test_context_health_and_idempotent_assignment(self):
         self.assertEqual(self.orc("context")[0]["coordinator"], "local")
-        self.git("config", "orc.connect", "test-alias")
-        self.assertEqual(self.orc("context")[0]["coordinator"], "test-alias")
-        self.assertEqual(self.orc("--local", "context")[0]["coordinator"], "local")
-        self.git("config", "--unset", "orc.connect")
         self.assertEqual(self.orc("doctor")[0]["integrity"], "ok")
         self.assertEqual(self.orc("status")[0]["build_match"], "yes")
         args = ("assign", "--request-id", "one", "job")
@@ -256,32 +252,6 @@ class OrcTest(unittest.TestCase):
         self.assertEqual(self.run_cmd(Orc,"logs","1").strip(), "result")
         self.assertEqual(self.run_cmd(Orc,"logs","1","--tail","3").strip(), "lt")
         self.assertEqual(self.orc("doctor")[0]["schema"], "3")
-
-    def test_daily_snapshot_health(self):
-        import runpy
-        import sqlite3
-        from unittest.mock import patch
-        scripts = Path(__file__).resolve().parents[1]/"scripts"
-        self.orc("assign", "backup")
-        self.run_cmd(PY, scripts/"maintenance.py", "daily")
-        check = runpy.run_path(str(scripts/"verify-deployment.py"))["verify_backup"]
-        root = self.home.parent
-        with patch.dict(check.__globals__, {"verify_timer": lambda _: None}), \
-             patch.object(Path, "home", return_value=root):
-            # Simulate the service layout without touching the real user home.
-            (root/".local/state").mkdir(parents=True)
-            (root/"orc-backups").rename(root/".local/state/orc-backups")
-            file = root/".local/state/orc-backups"/check()
-            file.chmod(0o644)
-            with self.assertRaisesRegex(RuntimeError,"permissions"):
-                check()
-            file.chmod(0o600)
-            os.utime(file,(1,1))
-            with self.assertRaisesRegex(RuntimeError,"stale"):
-                check()
-            file.write_bytes(b"invalid database")
-            with self.assertRaises(sqlite3.DatabaseError):
-                check()
 
     def test_backup_restore(self):
         script = str(Path(__file__).resolve().parents[1]/"scripts"/"maintenance.py")
@@ -498,7 +468,7 @@ else:os.execl(os.environ["TEST_BIN"],"orc","serve","--worker","node","--project"
         self.assertFalse(Path("/proc", pid).exists())
 
     def test_slow_transport_slots(self):
-        opts = self.transport("""alias=sys.argv[-3]
+        opts = self.transport("""alias=sys.argv[sys.argv.index('.local/bin/orc')-1]
 os.environ.pop("ORC_MAIL",None)
 role=['--worker','node'] if alias=='fake' else ['--mailbox']
 p=subprocess.Popen([os.environ['TEST_BIN'],'serve',*role,'--project','demo'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
@@ -1245,7 +1215,7 @@ open('result','w').write('ok')
         )
 
     def oracle(self, code, slots="2"):
-        """Start a worker for every assignment, like scripts/setup-oracle.sh does."""
+        """Start a worker for every assignment, like scripts/project.sh does."""
         origin = self.home.parent / "origin.git"
         self.git("clone", "-q", "--bare", str(self.repo), str(origin))
         self.git("remote", "add", "origin", str(origin))
@@ -1254,7 +1224,7 @@ open('result','w').write('ok')
         launch.parent.mkdir()
         self.oracle_worker = [Orc, "worker", "--name", "oracle"]
         self.oracle_worker += ["--agent", "claude,codex", "--concurrency", slots]
-        self.oracle_worker += ["--drain", "--github", "--", PY, "-uc", code]
+        self.oracle_worker += ["--drain", "--push", "--", PY, "-uc", code]
         launch.write_text(
             f"#!{PY}\nimport subprocess\n"
             f"p=subprocess.Popen({self.oracle_worker!r},cwd={str(self.repo)!r},"
@@ -1340,14 +1310,14 @@ open('result','w').write('ok')
         self.oracle("print('pinned')")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
         old = self.git("rev-parse", "HEAD")
-        self.orc("assign", "old", "--base", "submitted")
+        self.orc("assign", "old", "--base", "HEAD")
         self.git("commit","--allow-empty","-qm","newer")
         self.git("push","-q","origin","main")
         self.run_cmd(*self.oracle_worker)
         self.assertEqual(self.show()["base"], old)
         self.assertEqual(self.orc("runs",1)[0]["actual_base"], old)
 
-    def test_oracle_uses_latest_commit_and_pushes_only_its_branch(self):
+    def test_oracle_uses_your_commit_and_pushes_only_its_branch(self):
         self.oracle("open('result','w').write('done')")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
         other = self.home.parent / "other"
@@ -1357,10 +1327,11 @@ open('result','w').write('ok')
         self.git("-C", str(other), *author, "commit", "--allow-empty", "-qm", "newer")
         self.git("-C", str(other), "push", "-q", "origin", "main")
         newest = self.git("-C", str(other), "rev-parse", "HEAD")
+        mine = self.git("rev-parse", "HEAD")
         self.orc("assign", "edit")
         self.run_cmd(*self.oracle_worker)
         job = self.show()
-        self.assertEqual((job["status"], job["base"]), ("review", newest))
+        self.assertEqual((job["status"], job["base"]), ("review", mine))
         self.assertIn("pushed", job["detail"])
         refs = self.git("-C", str(origin), "for-each-ref", "--format=%(refname)")
         self.assertEqual(
@@ -1368,7 +1339,7 @@ open('result','w').write('ok')
         )
         self.assertEqual(self.git("-C", str(origin), "rev-parse", "main"), newest)
         parent = self.git("-C", str(origin), "rev-parse", job["branch"] + "^")
-        self.assertEqual(parent, newest)
+        self.assertEqual(parent, mine)
         # A failed push keeps the work and says so.
         hook = origin / "hooks/pre-receive"
         hook.write_text("#!/bin/sh\nexit 1\n")
@@ -1445,10 +1416,10 @@ open('result','w').write('ok')
         root = self.home.parent
         tools, login, self.units, self.go = (root / n for n in ("tools", "login", "units", "go"))
         self.agent = root / "agent home"
-        for path in (tools, login / ".local/bin", login / ".local/state", self.units, self.agent / "jobs"):
+        for path in (tools, login / ".local/bin", login / ".local/state/orc-projects/demo", self.units, self.agent / "jobs"):
             path.mkdir(parents=True)
         (login / ".local/bin/orc").symlink_to(Orc)
-        (login / ".local/state/orc").symlink_to(self.home)
+        (login / ".local/state/orc-projects/demo/state").symlink_to(self.home)
         scripts = {
             "ssh": f"""
 i=a.index('--')
@@ -1528,8 +1499,8 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
         for name, text in scripts.items():
             (tools / name).write_text(f"#!{PY}\nimport json,os,pathlib,signal,subprocess,sys,time\na=sys.argv[1:]\n{text}")
             (tools / name).chmod(0o700)
-        self.env.update(PATH=f"{tools}:{self.env['PATH']}", ORACLE_AGENT_HOME=str(self.agent),
-                        ORC_ORACLE_LOGIN="my-login")
+        self.env.update(PATH=f"{tools}:{self.env['PATH']}", ORACLE_AGENT_HOME=str(self.agent))
+        (self.home / "server").write_text("my-login\n")
         self.oracle("")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
         script = Path(__file__).resolve().parent.parent / "scripts/oracle-job.sh"
@@ -1656,12 +1627,12 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
             return r.stderr
         self.assertIn("needs a terminal", error("attach", 1))
         for bad in ("-oProxyCommand=evil", "host;id", "a b"):
-            self.env["ORC_ORACLE_LOGIN"] = bad
+            (self.home / "server").write_text(bad)
             self.assertIn("nvalid name", error("attach", 1))
-        del self.env["ORC_ORACLE_LOGIN"]
-        self.assertIn("git config --local orc.oracleLogin", error("attach", 1))
+        (self.home / "server").unlink()
+        self.assertIn("orc login", error("attach", 1))
         self.assertFalse((self.home.parent / "ssh-calls").exists())
-        self.git("config", "orc.oracleLogin", "my-login")
+        (self.home / "server").write_text("my-login\n")
         import fcntl
         fd = os.open(run, os.O_RDONLY)
         fcntl.flock(fd, fcntl.LOCK_EX)

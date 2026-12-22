@@ -1,4 +1,4 @@
-"""cmake --install puts a working orc and orc-register in place, also over an older one."""
+"""cmake --install puts a working orc in place, also over an older one."""
 import json
 import os
 from pathlib import Path
@@ -24,6 +24,9 @@ with tempfile.TemporaryDirectory(prefix="orc install ") as tmp:
     assert run(bin/"orc", "version").startswith("orc ")
     request = json.dumps(dict(v="1", op="init", project="demo"))+"\n"
     assert json.loads(run(bin/"orc", "serve", input=request)) == [{"project": "demo"}]
-    assert sorted(p.name for p in bin.iterdir()) == ["orc", "orc-register"]
-    assert (root/"user/lib/orc/maintenance.py").is_file()
+    assert sorted(p.name for p in bin.iterdir()) == ["orc"]
+    # Everything `orc login` sends to a server.
+    share = root/"user/share/orc"
+    for name in ("CMakeLists.txt", "src/main.cpp", "scripts/server.sh", "scripts/maintenance.py", "mcp/server.py"):
+        assert (share/name).is_file(), name
 print("Install checks passed")

@@ -291,35 +291,19 @@ eval "${{line//%h/\\"$HOME\\"}}"
     def test_timers_survive_logout_or_fail(self):
         self.fake_systemd()
         (self.root/"no-sudo").touch()
-        for script in ("backup-timer.sh", "archive-timer.sh"):
-            self.assertIn("sudo loginctl enable-linger", self.timers(script, ok=False))
+        for args in ((), ("--archive",)):
+            self.assertIn("sudo loginctl enable-linger", self.timers("backup-timer.sh", *args, ok=False))
         self.assertFalse((self.root/"systemctl").exists())
         (self.root/"no-sudo").unlink()
         self.assertIn("Last backup:", self.timers())
         self.assertTrue((self.root/"linger").exists())
-        self.timers("archive-timer.sh")
+        self.timers("backup-timer.sh", "--archive")
         self.timers()  # safe to repeat
         self.assertIn("enable --now orc-archive.timer", (self.root/"systemctl").read_text())
         unit = (self.user/".config/systemd/user/orc-archive.service").read_text()
         self.assertIn('gc --days 30 --worktrees --outputs --archive-dir', unit)
         self.assertIn("no database", self.timers("backup-timer.sh", "unknown", ok=False))
         self.assertIn("one project name", self.timers("backup-timer.sh", "../x", ok=False))
-
-    def test_deployment_check_finds_a_project_backup(self):
-        import runpy
-        from unittest.mock import patch
-        root = self.user/".local/state/orc-projects/demo"
-        self.env["ORC_HOME"] = str(root/"state")
-        self.run_cmd(Orc, "init", "--project", "demo")
-        self.run_cmd(sys.executable, TOOL, "daily")
-        check = runpy.run_path(str(ROOT/"scripts/verify-deployment.py"))["verify_backup"]
-        timers = []
-        with patch.dict(check.__globals__, {"verify_timer": timers.append}), \
-             patch.object(Path, "home", return_value=self.user):
-            self.assertRegex(check("-demo"), "^daily-")
-            self.assertEqual(timers, ["orc-backup-demo"])
-            with self.assertRaisesRegex(RuntimeError, "no daily backup"):
-                check()
 
     def test_failed_backup_is_loud_and_not_recorded(self):
         self.fake_systemd()

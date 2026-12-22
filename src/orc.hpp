@@ -96,7 +96,7 @@ Result exec(const Args &, const string &input = {});
 string checked(const Args &);
 string git(const fs::path &, Args);
 int terminal(const Args &);
-Rows exchange_ssh(const string &host, const string &op, const string &request);
+Rows exchange_ssh(const string &host, const string &project, const string &op, const string &request);
 using Environment = std::map<string, string>;
 class Process {
   struct Impl;
@@ -147,7 +147,17 @@ int pane(Args);
 // keeps unfinished work, so it skips repository hooks and signing.
 void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue = false);
 bool push_work(const fs::path &tree, const string &branch, const string &commit);
-int diff(const Row &task, bool stat);
+// The server from `orc login`. See server.cpp.
+string server();
+bool hosted(const Client &);
+fs::path project_home(const string &project);
+int login(const string &host);
+string first_commit();
+void host_project(const string &project);
+void send_commit(const string &project, const string &commit);
+void fetch_branch(const Client &, const string &branch);
+bool work_here(const string &project, const string &host);
+int diff(const Client &, const Row &task, bool stat);
 string merge(const Client &, const Row &task, const string &title);
 string unmerged(const Row &task);
 int attach(const Client &, const Row &task, bool yes, bool watch);
