@@ -155,6 +155,39 @@ hq-cli resume 42 "Use the existing public API."
 `resume` answers a live blocked run. Oracle's isolated agents do not use the
 interactive mailbox. To join a running interactive laptop terminal from WSL,
 use `hq-cli attach 42`. Press Ctrl+B, then D to detach while keeping it running.
+`hq-cli watch 42` shows a laptop terminal read-only.
+
+## Open or watch an Oracle job
+
+```bash
+hq-cli watch 42          # follow the conversation live, read-only
+hq-cli attach 42         # reopen the same Claude conversation interactively
+hq-cli attach --yes 42   # same, without the stop confirmation
+```
+
+`attach` on a running Oracle job explains that it stops the unattended run, asks,
+stops it, then opens that conversation with its files as they were. Finished,
+failed or stopped jobs reopen directly while their copy is kept (72 hours by
+default). Leave the session as usual. HQ then commits the changes to the job's
+`hq/*` branch, pushes it and adds a note to the thread. If anything prevents
+that, it says so and keeps the patch and the copy. A dropped SSH connection
+ends the session and still saves. While a job is open it cannot be retried.
+
+Both commands use your ordinary SSH login to Oracle, never HQ's restricted keys.
+Set it up once per repository:
+
+```bash
+# ~/.ssh/config
+Host oracle-login
+    HostName 192.0.2.1
+    User ubuntu
+
+ssh oracle-login true
+git config --local hq.oracleLogin oracle-login   # or export HQ_ORACLE_LOGIN
+```
+
+Oracle needs this version of `hq-cli` in `~/.local/bin` (or set
+`hq.oracleBin`) and passwordless sudo for that account, as setup already requires.
 
 ## Stop, retry and review
 

@@ -187,7 +187,8 @@ sudo -iu hq-agent codex login --device-auth
 * `--agent` is `claude` (default) or `codex`. `--machine laptop` sends the job to a polling worker named `laptop` or `laptop-AGENT` instead. It waits if that machine is off.
 * Oracle uses the latest default branch unless you specify --base submitted or a full SHA available on origin. Each run records the actual commit.
 * The agent runs as `hq-agent` on a private copy of the repo, without access to the HQ database, keys or tokens. Up to the last 60,000 bytes of the final message become the memo. HQ applies its changes as a patch and pushes them to the job's own `hq/*` branch, never forced. If the push fails, the job says so and keeps the work on Oracle. The deploy key itself can write to any branch, so protect `main` on GitHub too.
-* Jobs can't use the mailbox commands (`block`, `reply`) on Oracle. Stopping a job leaves its copy in `/var/lib/hq-agent/jobs`.
+* Jobs can't use the mailbox commands (`block`, `reply`) on Oracle. Each job's copy and Claude session are kept for `ORACLE_RESUME_HOURS` (default 72, set it in the worker unit, 0 keeps nothing), and the next job removes expired ones. `runs/LABEL/resume.env` records the session, expiry and disk use.
+* `hq attach ID` reopens an Oracle job's Claude conversation in its kept copy, as `hq-agent` with the job's restrictions. A running job is stopped first, after confirmation (`--yes` skips it). When you leave, the changes are committed to the job branch, pushed, and noted in the thread. `hq watch ID` follows a job's conversation read-only. Both use your own SSH login, configured once with `git config --local hq.oracleLogin ALIAS` (see CLI.md). Codex sessions are only kept with `ORACLE_CODEX_RESUME=1`.
 
 The MCP server can run there too, with `--repo ~/.local/state/hq-cli/repos/PROJECT --pull`. Give it its own SSH key with that command forced in `authorized_keys`, and have the desktop app run `ssh`.
 

@@ -59,6 +59,8 @@ void print(Row r, string op) {
 int run(Args input) {
   if (!input.empty() && input.front() == "_pane")
     return pane(input);
+  if (!input.empty() && input.front() == "_oracle")
+    return oracle(input);
   Options o(input);
   bool machine = o.flag("--json");
   if (o.args.empty() || o.flag("--help")) {
@@ -75,6 +77,7 @@ int run(Args input) {
   }
   bool local = o.flag("--local");
   auto op = o.pop();
+  const bool yes = op == "attach" && o.flag("--yes");
   if (op == "version") {
     o.done();
     if (machine)
@@ -206,8 +209,8 @@ int run(Args input) {
   }
   o.done();
   require(o.cmd.empty(), "unexpected command");
-  if (op == "attach")
-    return attach(c.ask("show", p).at(0));
+  if (op == "attach" || op == "watch")
+    return remote(op, c, c.ask("show", p).at(0), yes);
   int count = 0;
   while (true) {
     const int batch = limit ? std::min(12, limit - count) : 12;

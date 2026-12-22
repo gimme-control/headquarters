@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(hq_cli VERSION 0.2.0 LANGUAGES CXX)
-add_executable(hq src/main.cpp src/store.cpp src/process.cpp src/transport.cpp src/worker.cpp)
+add_executable(hq src/main.cpp src/store.cpp src/process.cpp src/transport.cpp src/worker.cpp src/remote.cpp)
 file(GLOB HQ_INPUTS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" src/*.cpp src/*.hpp src/*.inc)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HQ_INPUTS})
 set(content "")

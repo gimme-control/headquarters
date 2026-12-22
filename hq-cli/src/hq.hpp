@@ -103,4 +103,11 @@ public:
 void worker(Client, Options);
 int attach(const Row &);
 int pane(Args);
+// remote.cpp: reopen and watch Oracle jobs (laptop side), and the server
+// side that runs over the user's own SSH login.
+int remote(const string &op, const Client &, const Row &task, bool yes);
+int oracle(Args);
+bool session_open(const string &label);
+// Queries on the in-memory SQLite codec, used for its JSON functions.
+Rows sql(const string &, const Row & = {});
 } // namespace hq

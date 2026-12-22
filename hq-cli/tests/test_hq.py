@@ -1426,6 +1426,325 @@ open('result','w').write('ok')
         self.assertEqual(kept.stat().st_size, 256)
         self.assertEqual(list(jobs.iterdir()), [])
 
+    def fake_oracle(self):
+        """Fake ssh, sudo, systemd-run, systemctl and agents for attach and watch.
+
+        ssh runs the remote command in a fake login home whose HQ state is this
+        test's home. sudo runs systemd-run commands directly, as the existing
+        job script test does. The job agent writes the stream-json format.
+        """
+        import shutil
+
+        tools = self.home.parent / "tools"
+        tools.mkdir()
+        # systemd splits paths on spaces, so the agent home has none.
+        agent_home = Path(tempfile.mkdtemp(prefix="hqagent"))
+        self.addCleanup(shutil.rmtree, agent_home, True)
+        (agent_home / "jobs").mkdir()
+        self.agent_jobs = agent_home / "jobs"
+        remote = self.home.parent / "remote"
+        (remote / ".local/bin").mkdir(parents=True)
+        (remote / ".local/state").mkdir(parents=True)
+        (remote / ".local/bin/hq-cli").symlink_to(HQ)
+        self.calls = self.home.parent / "calls"
+        self.go = self.home.parent / "go"
+        calls = str(self.calls)
+        ssh = (
+            f"#!{PY}\nimport os,sys\na=sys.argv[1:]\ni=a.index('--')\n"
+            f"open({calls!r},'a').write('ssh '+' '.join(a[:i+2])+'\\n')\n"
+            f"os.chdir({str(remote)!r})\n"
+            f"env=dict(os.environ,HOME={str(remote)!r})\n"
+            "os.execvpe('sh',['sh','-c',' '.join(a[i+2:])],env)\n"
+        )
+        sudo = (
+            f"#!{PY}\nimport os,sys\na=sys.argv[1:]\nassert a[0]=='-n',a\na=a[1:]\n"
+            f"open({calls!r},'a').write('sudo '+' '.join(a)+'\\n')\n"
+            "if a[:2]==['-u','hq-agent']: os.execvp(a[2],a[2:])\n"
+            "if a[0]=='systemctl': sys.exit()\n"
+            "assert a[0]=='systemd-run',a\n"
+            "i=a.index('--')\nopts=a[:i]\n"
+            "for need in ('--uid=hq-agent','NoNewPrivileges=yes','ProtectSystem=strict','ProtectHome=yes'):\n"
+            " assert need in opts,(need,opts)\n"
+            "assert any(o.startswith('BindPaths=') and '/jobs/hq-' in o for o in opts)\n"
+            "assert any(o.startswith('TemporaryFileSystem=') and o.endswith('/jobs:ro') for o in opts)\n"
+            "for o in opts:\n"
+            " if o.startswith('--working-directory='): os.chdir(o.split('=',1)[1])\n"
+            "env={k:v for k,v in os.environ.items() if not k.startswith('HQ_')}\n"
+            "if '--pty' in opts: env['FAKE_PTY']='1'\n"
+            "os.execvpe(a[i+1],a[i+1:],env)\n"
+        )
+        systemctl = f"#!{PY}\nimport sys\nopen({calls!r},'a').write('systemctl '+' '.join(sys.argv[1:])+'\\n')\n"
+        claude = (
+            f"#!{PY}\nimport json,os,pathlib,sys,time\na=sys.argv[1:]\n"
+            "assert not [k for k in os.environ if k.startswith('HQ_')]\n"
+            "if '--resume' in a:\n"
+            " sid=a[a.index('--resume')+1]\n"
+            " assert os.environ.get('FAKE_PTY')=='1' and '--strict-mcp-config' in a\n"
+            " assert pathlib.Path('../session').read_text()==sid\n"
+            " assert os.isatty(0)\n"
+            " open('interactive','w').write('opened\\n')\n"
+            " print('resumed',sid)\n"
+            " sys.exit(0)\n"
+            "sid=a[a.index('--session-id')+1]\n"
+            "assert a[a.index('--output-format')+1]=='stream-json' and '--verbose' in a\n"
+            "pathlib.Path('../session').write_text(sid)\n"
+            "prompt=sys.stdin.read()\n"
+            "def emit(o): print(json.dumps(o),flush=True)\n"
+            "emit({'type':'system','subtype':'init','session_id':sid,'model':'fake'})\n"
+            "emit({'type':'assistant','message':{'content':[{'type':'text','text':'hello from agent'},"
+            "{'type':'tool_use','name':'Bash','input':{'command':'ls -la'}}]}})\n"
+            "emit({'type':'user','message':{'content':[{'type':'tool_result','content':'\\x1b[31mred\\x1b[0m output'}]}})\n"
+            "open('edited','w').write('by job\\n')\n"
+            "if 'wait' in prompt:\n"
+            f" while not pathlib.Path({str(self.go)!r}).exists(): time.sleep(.05)\n"
+            "emit({'type':'result','subtype':'success','result':'memo from stream','num_turns':2,"
+            "'total_cost_usd':0.01,'session_id':sid})\n"
+        )
+        codex = f"#!{PY}\nimport sys\nsys.stdin.read()\nprint('codex memo')\n"
+        for name, text in (("ssh", ssh), ("sudo", sudo), ("systemctl", systemctl),
+                           ("claude", claude), ("codex", codex)):
+            (tools / name).write_text(text)
+            (tools / name).chmod(0o700)
+        self.env.update(
+            PATH=f"{tools}:{self.env['PATH']}",
+            ORACLE_AGENT_HOME=str(agent_home),
+            ORACLE_UNIT="test.service",
+            HQ_ORACLE_LOGIN="oracle-login",
+        )
+        self.oracle("")
+        (self.home / "launch/demo").write_text("#!/bin/sh\n")
+        (remote / ".local/state/hq-cli").symlink_to(self.home)
+        script = Path(__file__).resolve().parent.parent / "scripts/oracle-job.sh"
+        self.job_worker = [*self.oracle_worker[:-3], "bash", str(script)]
+
+    def pty_run(self, *args, answer=None, timeout=40):
+        """Run hq on a pseudo terminal. Returns (exit code, output)."""
+        import pty
+        import select
+
+        master, slave = pty.openpty()
+        p = subprocess.Popen([HQ, *map(str, args)], env=self.env, cwd=self.repo,
+                             stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        out = b""
+        sent = answer is None
+        deadline = time.time() + timeout
+        try:
+            while time.time() < deadline:
+                ready = select.select([master], [], [], 0.1)[0]
+                if ready:
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError:
+                        data = b""
+                    out += data
+                    if not data and p.poll() is not None:
+                        break
+                if not sent and b"[y/N]" in out:
+                    os.write(master, answer.encode() + b"\n")
+                    sent = True
+                if not ready and p.poll() is not None:
+                    break
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait(5)
+            os.close(master)
+        return p.returncode, out.decode(errors="replace")
+
+    def origin_file(self, branch, path):
+        origin = self.home.parent / "origin.git"
+        return self.git("--git-dir", str(origin), "show", f"{branch}:{path}")
+
+    def test_oracle_watch_and_reopen_finished_job(self):
+        self.fake_oracle()
+        self.hq("assign", "quick edit")
+        self.run_cmd(*self.job_worker)
+        job = self.show()
+        self.assertEqual((job["status"], job["memo"]), ("review", "memo from stream"))
+        run = self.home / "runs" / job["session"]
+        meta = dict(l.split("=", 1) for l in (run / "resume.env").read_text().splitlines())
+        sid = (run / "agent-session").read_text()
+        self.assertEqual((meta["agent"], meta["session"], meta["hours"]), ("claude", sid, "72"))
+        self.assertEqual(meta["copy"], str(self.agent_jobs / job["session"]))
+        self.assertTrue((self.agent_jobs / job["session"] / "work/edited").exists())
+        self.assertRegex(meta["captured"], "^[0-9a-f]{40}$")
+        self.assertRegex(meta["bytes"], "^[0-9]+$")
+        self.assertIn("kept_bytes=", self.run_cmd(HQ, "logs", "1"))
+
+        # Watch a finished run: its saved transcript, rendered as text only.
+        out = self.run_cmd(HQ, "watch", "1")
+        for text in (f"--- session {sid} · model fake ---", "hello from agent", "-> Bash  ls -la",
+                     "red", "--- finished (success) · 2 turns", "[run ended: review]"):
+            self.assertIn(text, out)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("ssh -Tn -oServerAliveInterval=15 -oServerAliveCountMax=4 -- oracle-login",
+                      self.calls.read_text())
+
+        # Reopen directly: only the new file is patched onto the pushed branch.
+        rc, out = self.pty_run("attach", "1")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("resumed " + sid, out)
+        self.assertIn("Interactive Oracle session saved", out)
+        self.assertIn("pushed to origin", out)
+        self.assertIn("ssh -t -oServerAliveInterval=15", self.calls.read_text())
+        self.assertNotIn("Stopping", out)
+        self.assertEqual(self.origin_file(job["branch"], "interactive"), "opened")
+        self.assertEqual(self.origin_file(job["branch"], "edited"), "by job")
+        log = self.git("--git-dir", str(self.home.parent / "origin.git"), "log",
+                       "--format=%s", job["branch"])
+        self.assertEqual(log.splitlines()[:2], ["HQ interactive session for assignment 1",
+                                                "HQ assignment 1"])
+        self.assertIn("Interactive Oracle session saved", self.hq("thread", 1)[-1]["body"])
+        self.assertEqual(self.show()["status"], "review")
+        self.assertFalse((run / "attached").exists() and self.session_locked(run))
+        # Nothing new the second time.
+        rc, out = self.pty_run("attach", "1")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("No file changes", out)
+
+    def session_locked(self, run):
+        import fcntl
+        with open(run / "attached") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+
+    def test_oracle_watch_running_job_is_read_only(self):
+        self.fake_oracle()
+        self.hq("assign", "wait for go")
+        worker = subprocess.Popen(self.job_worker, env=self.env, cwd=self.repo)
+        self.addCleanup(lambda: worker.poll() is None and worker.kill())
+        session = lambda: self.home / "runs" / self.show()["session"] / "session.jsonl"
+        for _ in range(400):
+            if self.show()["session"] and session().exists() and "hello" in session().read_text():
+                break
+            time.sleep(0.05)
+        watch = subprocess.Popen([HQ, "watch", "1"], env=self.env, cwd=self.repo,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(2)
+        self.assertIsNone(watch.poll())
+        self.assertEqual(self.show()["status"], "running")
+        self.go.touch()
+        out, err = watch.communicate(timeout=30)
+        self.assertEqual(watch.returncode, 0, err)
+        self.assertIn("read-only", out)
+        self.assertIn("hello from agent", out)
+        self.assertIn("[run ended: review]", out)
+        self.assertEqual(worker.wait(30), 0)
+        self.assertEqual(self.show()["memo"], "memo from stream")
+
+    def test_oracle_attach_running_job_stops_then_reopens(self):
+        self.fake_oracle()
+        self.hq("assign", "wait for go")
+        worker = subprocess.Popen(self.job_worker, env=self.env, cwd=self.repo)
+        self.addCleanup(lambda: worker.poll() is None and worker.kill())
+        for _ in range(400):
+            job = self.show()
+            if job["session"] and (self.agent_jobs / job["session"] / "work/edited").exists():
+                break
+            time.sleep(0.05)
+        # Without a terminal nothing happens.
+        self.assertIn("interactive terminal", self.hq_error("attach", "1"))
+        self.assertEqual(self.show()["status"], "running")
+        # Declining changes nothing.
+        rc, out = self.pty_run("attach", "1", answer="n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("stop the unattended run", out)
+        self.assertIn("Nothing changed.", out)
+        self.assertEqual(self.show()["status"], "running")
+        # Confirmed: stop, reopen, save everything from the base.
+        rc, out = self.pty_run("attach", "--yes", "1")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Stopping the unattended run", out)
+        self.assertIn("resumed", out)
+        self.assertIn("Interactive Oracle session saved", out)
+        self.assertEqual(worker.wait(30), 0)
+        job = self.show()
+        self.assertEqual(job["status"], "stopped")
+        self.assertEqual(self.origin_file(job["branch"], "edited"), "by job")
+        self.assertEqual(self.origin_file(job["branch"], "interactive"), "opened")
+        # It waited for the job's units to be gone before opening.
+        self.assertIn(f"systemctl list-units --plain --no-legend --no-pager hq-job-{job['session']}-*",
+                      self.calls.read_text())
+
+    def hq_error(self, *args):
+        """Run hq without a terminal, expect failure, return its error output."""
+        r = subprocess.run([HQ, *map(str, args)], env=self.env, cwd=self.repo, capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, timeout=30)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        return r.stderr
+
+    def test_oracle_attach_failures(self):
+        self.fake_oracle()
+        self.hq("assign", "quick edit")
+        self.hq("assign", "codex job", "--agent", "codex")
+        self.run_cmd(*self.job_worker)
+        first, second = self.show(1), self.show(2)
+        self.assertEqual(second["memo"], "codex memo")
+        run = self.home / "runs" / first["session"]
+
+        # The login alias is required and validated.
+        del self.env["HQ_ORACLE_LOGIN"]
+        self.assertIn("git config --local hq.oracleLogin", self.hq_error("attach", 1))
+        self.assertIn("hq.oracleLogin", self.hq_error("watch", 1))
+        for bad in ("-oProxyCommand=evil", "host;id", "a b"):
+            self.env["HQ_ORACLE_LOGIN"] = bad
+            self.assertIn("invalid hq.oracleLogin", self.hq_error("attach", 1))
+        del self.env["HQ_ORACLE_LOGIN"]
+        self.assertNotIn("ProxyCommand", self.calls.read_text())
+        self.git("config", "hq.oracleLogin", "oracle-login")
+
+        # Codex sessions are not recorded unless enabled, and the copy is gone.
+        self.assertFalse((self.agent_jobs / second["session"]).exists())
+        rc, out = self.pty_run("attach", "2")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("ORACLE_CODEX_RESUME", out)
+
+        # While open, the job cannot be retried or opened a second time.
+        import fcntl
+        with open(run / "attached", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("open interactively", self.hq_error("retry", 1))
+            rc, out = self.pty_run("attach", "1")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("already open", out)
+
+        # A patch that cannot be applied is kept, with the copy, and reported.
+        blocker = run / "work/interactive"
+        blocker.write_text("conflict\n")
+        rc, out = self.pty_run("attach", "1")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("NOT saved", out)
+        self.assertTrue(list(run.glob("attach-*.patch")))
+        self.assertTrue((self.agent_jobs / first["session"] / "work/interactive").exists())
+        blocker.unlink()
+        rc, out = self.pty_run("attach", "1")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.origin_file(first["branch"], "interactive"), "opened")
+
+        # Expired copies are removed by the next job, and attach says so.
+        meta = (run / "resume.env").read_text()
+        (run / "resume.env").write_text(
+            "\n".join("expires=1" if l.startswith("expires=") else l for l in meta.splitlines()) + "\n")
+        self.hq("assign", "another")
+        self.run_cmd(*self.job_worker)
+        self.assertFalse((self.agent_jobs / first["session"]).exists())
+        self.assertTrue((run / "resume.removed").exists())
+        rc, out = self.pty_run("attach", "1")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("was removed", out)
+        self.assertIn("removed_expired_copy=" + first["session"], self.run_cmd(HQ, "logs", "3"))
+
+        # A run from before resume support has nothing to reopen.
+        (run / "resume.removed").unlink()
+        rc, out = self.pty_run("attach", "1")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("before resume support", out)
+        self.hq("retry", 1)
+
     def test_race(self):
         self.hq("assign", "one")
         with concurrent.futures.ThreadPoolExecutor(6) as pool:

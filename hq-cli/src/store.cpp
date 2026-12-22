@@ -616,6 +616,8 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   if (op == "retry") {
     require(!live && status != "queued" && status != "running" && status != "stopping",
             "already active");
+    require(task.front()["session"].empty() || !session_open(task.front()["session"]),
+            "open interactively on Oracle, leave that session before retry");
     // Authored memos and questions remain in messages. A fresh run owns its own preview.
     return q("UPDATE tasks SET status='queued',current=NULL,memo='',explicit=0 "
              "WHERE id=:id RETURNING id,status");
@@ -650,6 +652,7 @@ string decode(const string &s) {
   return out;
 }
 string nonce() { return codec().query("SELECT lower(hex(randomblob(24))) AS value")[0]["value"]; }
+Rows sql(const string &query, const Row &values) { return codec().query(query, values); }
 string json(const Row &row) {
   string out = "{";
   for (auto &[k, v] : row) {
