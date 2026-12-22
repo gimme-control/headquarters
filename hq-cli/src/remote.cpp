@@ -1,0 +1,241 @@
+// Reopen the conversation of an Oracle job.
+//
+// `hq attach ID` runs `hq-cli _oracle open PROJECT ID LABEL [--stop]` on Oracle
+// over the user's own SSH login, never over HQ's restricted keys. There the HQ
+// account holds the run's lock, lets scripts/oracle-job.sh open the session with
+// the job's own restrictions, and saves the changes like a finished job's.
+#include "hq.hpp"
+#include <csignal>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+namespace hq {
+namespace {
+volatile std::sig_atomic_t dropped = 0;
+
+// Held on the run's folder while a session is open. maintenance.py takes it too.
+struct Lock {
+  int fd;
+  bool held;
+  explicit Lock(const string &label)
+      : fd(::open((home / "runs" / name(label)).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)),
+        held(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB)) {}
+  Lock(const Lock &) = delete;
+  ~Lock() {
+    if (fd >= 0)
+      close(fd);
+  }
+};
+
+// The folder that setup-oracle.sh gave this project.
+fs::path oracle_home(const string &project) {
+  const fs::path state = fs::path(env("HOME")) / ".local/state";
+  for (auto &dir : {state / "hq-projects" / project / "state", state / "hq-cli"})
+    if (fs::is_regular_file(dir / "launch" / project))
+      return dir;
+  fail("this login does not run HQ for project " + project + ". Point hq.oracleLogin at the account that does");
+}
+
+struct Session {
+  string id, label;
+  Client local;
+  fs::path dir, copy;
+  Row resume;
+
+  Row task() {
+    auto t = local.ask("show", {{"id", id}}).at(0);
+    require(t["session"] == label && t["worker"] == "oracle", "job " + id + " now has another run. See hq show " + id);
+    return t;
+  }
+  // Also tells the thread, because the connection may be gone.
+  int result(const string &text, bool saved = true) {
+    std::cout << text << std::endl;
+    try {
+      local.ask("send", {{"id", id}, {"body", text}});
+    } catch (const std::exception &e) {
+      std::cerr << "This was not added to the thread: " << e.what() << std::endl;
+    }
+    return saved ? 0 : 3;
+  }
+  // Only one agent may use the conversation and its files.
+  bool idle(const string &units, int seconds) {
+    for (int i = 0;; ++i) {
+      if (checked({"systemctl", "list-units", "--plain", "--no-legend", "--no-pager", units}).empty())
+        return true;
+      if (i >= seconds * 2)
+        return false;
+      std::this_thread::sleep_for(500ms);
+    }
+  }
+  bool close_session() {
+    const string units = "hq-open-" + label + "-*";
+    if (idle(units, 0))
+      return true;
+    exec({"sudo", "-n", "systemctl", "stop", units});
+    return idle(units, 100);
+  }
+  // Checked before stopping a run and again before opening it.
+  void check(const Row &t) {
+    resume.clear();
+    std::ifstream file(dir / "resume.env");
+    for (string line; std::getline(file, line);)
+      if (auto at = line.find('='); at != string::npos)
+        resume[line.substr(0, at)] = line.substr(at + 1); // the last one counts
+    const string branch = ". Its saved work is on branch " + t.at("branch");
+    require(!resume["script"].empty() && resume["agent"] == t.at("agent"),
+            "this run started before HQ could reopen Oracle jobs" + branch);
+    require(!exec({"sudo", "-n", "-u", "hq-agent", "test", "-d", copy / "work"}).code,
+            "the copy of this run was cleaned up" + branch);
+  }
+  int save(const string &branch) {
+    const auto tree = dir / "work", patch = dir / "attach.patch";
+    const string failed = "Changes from the Oracle session were NOT saved to " + branch + ": ";
+    const string again = "\nThey are still in " + copy.string() + ". `hq attach " + id + "` tries again.";
+    bool applied = false;
+    try {
+      // The branch holds what was saved last, so only newer changes are left.
+      const auto from = git(tree, {"rev-parse", "HEAD^{tree}"});
+      Process script({"bash", resume["script"], "_save", label, from}, dir, {}, patch, {}, false, false, -1, false,
+                     dir / "attach.err");
+      if (script.wait()) {
+        std::ifstream error(dir / "attach.err");
+        fail(string(std::istreambuf_iterator<char>(error), {}).substr(0, 1000));
+      }
+      if (!fs::file_size(patch)) {
+        std::cout << "No new changes to save. " << branch << " has everything.\n";
+        return 0;
+      }
+      require(git(tree, {"status", "--porcelain", "--untracked-files=all"}).empty(),
+              "HQ's own checkout has other changes, in " + tree.string());
+      git(tree, {"apply", "--index", "--whitespace=nowarn", patch});
+      applied = true;
+      commit_work(tree, branch, "HQ session for assignment " + id, true);
+    } catch (const std::exception &e) {
+      if (applied)
+        exec({"git", "-C", tree, "apply", "-R", "--index", "--whitespace=nowarn", patch});
+      return result(failed + e.what() + again, false);
+    }
+    string text = "Changes from the Oracle session were saved to " + branch;
+    if (exec({"git", "-C", tree, "remote", "get-url", "origin"}).code)
+      return result(text + ".");
+    if (push_work(tree, branch, "HEAD"))
+      return result(text + " and pushed.");
+    return result(text + " on Oracle, but the push failed.", false);
+  }
+  int open(bool stop) {
+    Lock lock(label);
+    require(lock.fd >= 0, "this server has no folder for that run");
+    require(lock.held, "this run is already open in another session, or is being cleaned up");
+    auto t = task();
+    if (t["run_status"] == "running") {
+      require(stop, "job " + id + " is running. Run hq attach " + id + " again");
+      check(t);
+      require(!resume["session"].empty(), "the agent has not started a session yet. Try again in a moment");
+      std::cout << "Stopping the unattended run..." << std::endl;
+      local.ask("stop", {{"id", id}});
+      for (int i = 0; task()["run_status"] == "running"; ++i) {
+        require(i < 240 && !dropped, "the run did not stop in time. See hq show " + id);
+        std::this_thread::sleep_for(500ms);
+      }
+    }
+    require(idle("hq-job-" + label + "-*", 60), "the agent is still shutting down. Try again in a moment");
+    // We hold the lock, so an open session is left over from a helper that died.
+    require(close_session(), "an earlier session of this run does not stop");
+    t = task();
+    require(t["run_status"] != "running" && t["status"] != "queued", "job " + id + " was started again");
+    check(t);
+    if (resume["session"].empty())
+      std::cout << "This run has no conversation to reopen. Saving its files instead." << std::endl;
+    else {
+      std::cout << "Leave the session as usual, for example with /exit. HQ then saves your changes to " << t["branch"]
+                << "." << std::endl;
+      terminal({"bash", resume["script"], "_open", label, t["agent"], resume["session"]});
+    }
+    const bool closed = close_session();
+    fs::last_write_time(dir / "resume.env", fs::file_time_type::clock::now()); // the copy is kept from its last use
+    if (!closed)
+      return result("The session does not stop, so its changes were NOT saved. `hq attach " + id + "` tries again.",
+                    false);
+    return save(t["branch"]);
+  }
+};
+
+int attach_oracle(const Client &c, Row t, bool yes) {
+  const string id = t["id"];
+  require(!t["session"].empty(), "no live run");
+  auto login = env("HQ_ORACLE_LOGIN");
+  if (login.empty())
+    login = exec({"git", "config", "--local", "--get", "hq.oracleLogin"}).out;
+  while (!login.empty() && login.back() == '\n')
+    login.pop_back();
+  require(!login.empty(), "no SSH login for Oracle jobs");
+  name(login);
+  require(login != c.host, "hq.oracleLogin must be your own SSH login. " + login + " only runs HQ requests");
+  require(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO), "attach needs a terminal");
+  const bool running = t["run_status"] == "running";
+  if (running && !yes) {
+    std::cout << "Job " << id << " is running unattended on Oracle. Attaching stops that run and reopens the same\n"
+              << "conversation for you. It does not go on by itself afterwards.\n"
+              << "To only watch: hq watch " << id << "\nStop it and open the session? [y/N] " << std::flush;
+    string answer;
+    std::getline(std::cin, answer);
+    if (answer != "y" && answer != "Y" && answer != "yes") {
+      std::cout << "Nothing changed.\n";
+      return 1;
+    }
+  }
+  // Every word is a checked name or number, so the remote shell has nothing to interpret.
+  Args cmd{"ssh", "-t", "-oServerAliveInterval=15", "--", login, ".local/bin/hq-cli", "_oracle", "open",
+           name(c.project), id, name(t["session"])};
+  if (running)
+    cmd.push_back("--stop");
+  const int rc = terminal(cmd);
+  if (rc == 255)
+    std::cerr << "The connection to " << login << " failed or dropped. If the session was open, Oracle closes it,\n"
+              << "saves its changes and says so in hq thread " << id << ".\n";
+  return rc;
+}
+} // namespace
+
+bool session_open(const string &label) {
+  Lock lock(label);
+  return lock.fd >= 0 && !lock.held;
+}
+
+int attach(const Client &c, const Row &t, bool yes, bool watch) {
+  if (t.at("worker") == "oracle" && !watch)
+    return attach_oracle(c, t, yes);
+  require(t.at("run_status") == "running", "no live run");
+  require(t.at("interactive") == "1", "headless run");
+  auto label = name(t.at("session"));
+  Args cmd{"tmux", "-L", label, "attach-session", "-t", "=" + label};
+  if (watch)
+    cmd.push_back("-r"); // read-only, so no key reaches the job
+  if (!t.at("host").empty() && env("HQ_ATTACH") != "local") {
+    auto alias = env("HQ_ATTACH");
+    require(alias == t.at("worker") + "=" + t.at("host"), "remote attach requires trusted HQ_ATTACH=WORKER=ALIAS");
+    cmd.insert(cmd.begin(), {"ssh", "-tt", name(t.at("host"))});
+  }
+  return terminal(cmd);
+}
+
+// The Oracle end: _oracle open PROJECT ID LABEL [--stop]
+int oracle(Args input) {
+  require(env("HQ_MAIL").empty(), "not available inside a job");
+  const bool stop = input.size() == 6 && input[5] == "--stop";
+  require((input.size() == 5 || stop) && input[1] == "open", "usage: _oracle open PROJECT ID LABEL [--stop]");
+  const auto project = name(input[2]), id = to_string(number(input[3])), label = name(input[4]);
+  home = oracle_home(project);
+  Session s{id, label, {"", project, "", ""}, home / "runs" / label,
+            fs::path(env("ORACLE_AGENT_HOME", "/var/lib/hq-agent")) / "jobs" / label, {}};
+  // A dropped connection must still save the work.
+  struct sigaction action {};
+  action.sa_handler = [](int) { dropped = 1; };
+  for (int signal : {SIGHUP, SIGTERM, SIGINT})
+    sigaction(signal, &action, nullptr);
+  signal(SIGPIPE, SIG_IGN);
+  s.task();
+  return s.open(stop);
+}
+} // namespace hq

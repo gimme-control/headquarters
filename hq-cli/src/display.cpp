@@ -509,9 +509,11 @@ std::vector<std::pair<string, string>> next_steps(const Row &t) {
     s.push_back({"hq workers", "check that a machine can take it"});
     s.push_back({"hq stop " + id, "cancel it"});
   } else if (status == "running") {
-    s.push_back({"hq logs " + id + " --follow", "watch its output"});
+    s.push_back({"hq watch " + id, "watch it live"});
     if (get(t, "interactive") == "1")
       s.push_back({"hq attach " + id, "join its terminal"});
+    else if (get(t, "worker") == "oracle")
+      s.push_back({"hq attach " + id, "stop it and take over the conversation"});
     s.push_back({"hq send " + id + " \"text\"", "add guidance, the agent reads it from the thread"});
     s.push_back({"hq stop " + id, "stop it"});
   } else if (status == "blocked" && live) {
@@ -525,6 +527,8 @@ std::vector<std::pair<string, string>> next_steps(const Row &t) {
     if (!get(t, "branch").empty())
       s.push_back({"git fetch origin " + clean(get(t, "branch"), false), "get the branch, if the worker pushed it"});
     s.push_back({"hq logs " + id, "see what it did"});
+    if (get(t, "worker") == "oracle")
+      s.push_back({"hq attach " + id, "reopen the conversation"});
     s.push_back({"hq resolve " + id + " \"decision\"", "close it once you have reviewed it"});
     s.push_back({"hq retry " + id, "run it again"});
   } else if (status == "completed") {
@@ -535,6 +539,8 @@ std::vector<std::pair<string, string>> next_steps(const Row &t) {
     s.push_back({"hq show " + id, "check again in a few seconds"});
   } else {
     s.push_back({"hq logs " + id, "see why it ended"});
+    if (get(t, "worker") == "oracle")
+      s.push_back({"hq attach " + id, "reopen the conversation and save its files"});
     s.push_back({"hq runs " + id, "every attempt"});
     s.push_back({"hq retry " + id, "try again"});
   }
@@ -1050,6 +1056,11 @@ Hint explain(const string &m, const ErrorContext &e) {
     return {"Job " + id + " is not queued or running, so there is nothing to stop.", "hq show " + id};
   if (has("already active"))
     return {"Job " + id + " is still active.", "hq stop " + id + ", then retry once it has stopped"};
+  if (has("no SSH login for Oracle jobs"))
+    return {"Attaching to an Oracle job uses your own SSH login to that server, and none is set for this checkout.",
+            "git config --local hq.oracleLogin SSH_ALIAS"};
+  if (has("open in hq attach"))
+    return {"Job " + id + " is open in hq attach. Leave that session first.", "hq show " + id};
   if (m == "no live run")
     return {"Job " + id + " has no live run to join.", "hq logs " + id};
   if (m == "headless run")
@@ -1472,8 +1483,15 @@ const std::vector<Command> &commands() {
       {"runs", "Watch", "ID", "Every attempt of a job", "hq runs ID [--verbose]",
        "--verbose adds each attempt's branch and commit.", "hq runs 12"},
       {"events", "Watch", "ID", "State changes of a job", "hq events ID", "", "hq events 12"},
-      {"attach", "Watch", "ID", "Join a live interactive terminal", "hq attach ID",
-       "Press Ctrl-b then d to leave it running. Headless jobs have no terminal.", "hq attach 12"},
+      {"attach", "Watch", "ID", "Join a job's terminal or reopen an Oracle job", "hq attach ID [--yes]",
+       "On the laptop, press Ctrl-b then d to leave the job running.\n"
+       "On Oracle, this stops an unattended run, reopens its conversation with its files and saves your\n"
+       "changes to the job's branch when you leave. It uses your own SSH login:\n"
+       "  git config --local hq.oracleLogin SSH_ALIAS\n"
+       "  --yes   stop a running Oracle job without asking",
+       "hq attach 12"},
+      {"watch", "Watch", "ID", "Watch a job live without touching it", "hq watch ID",
+       "Shows a laptop job's terminal read-only, and follows the log of any other job.", "hq watch 12"},
       {"resume", "Respond", "ID TEXT", "Answer a blocked job and let it continue", "hq resume ID TEXT",
        "Only works while the blocked run is alive. Otherwise send guidance and retry.",
        "hq resume 12 \"Yes, keep the public API\""},
@@ -2280,7 +2298,7 @@ void print_transcript(std::ostream &out, const Style &st, Replay &screen, const 
   if (!any)
     out << paint(st, "2", "No output yet.") << '\n';
   else if (screen.redrawn())
-    out << paint(st, "2", "(Replay redraws replayed as text. Exact bytes: hq logs " + clean(id, false) + " --raw)")
+    out << paint(st, "2", "(Screen redraws replayed as text. Exact bytes: hq logs " + clean(id, false) + " --raw)")
         << '\n';
 }
 

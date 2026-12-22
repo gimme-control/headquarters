@@ -51,6 +51,8 @@ int run(Args input) {
     return pane(input);
   if (!input.empty() && input.front() == "_turn")
     return record(input);
+  if (!input.empty() && input.front() == "_oracle")
+    return oracle(input);
   Options o(input);
   bool machine = o.flag("--json");
   error_context().raw = machine;
@@ -76,6 +78,7 @@ int run(Args input) {
     print_help(std::cout, st, op);
     return 0;
   }
+  const bool yes = op == "attach" && o.flag("--yes");
   if (op == "version") {
     o.done();
     if (machine)
@@ -247,8 +250,14 @@ int run(Args input) {
   o.done();
   require(o.cmd.empty(), "unexpected command");
   if (op == "attach")
-    return attach(c.ask("show", p).at(0));
-  if (follow) {
+    return attach(c, c.ask("show", p).at(0), yes, false);
+  if (op == "watch") {
+    // A live terminal, read-only. Other jobs have only their log to watch.
+    const auto task = c.ask("show", p).at(0);
+    if (task.at("run_status") == "running" && task.at("interactive") == "1")
+      return attach(c, task, false, true);
+  }
+  if (follow || op == "watch") {
     require(!machine, "--follow cannot be combined with --json");
     require(p["tail"].empty(), "--follow prints the whole output, so leave out --tail");
     follow_logs(c, st, p, raw || !st.tty);

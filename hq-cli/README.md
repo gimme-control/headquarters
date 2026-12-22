@@ -176,7 +176,7 @@ Tool input cannot select arbitrary paths or hosts.
 Run this on Oracle as the HQ database owner. Each additional project has a
 private queue under ~/.local/state/hq-projects/PROJECT/state, a dedicated worker
 timer and project-scoped SSH aliases. All workers share the machine limits.
-For public repositories append --local-review to keep review branches on Oracle
+For public repositories append --local-review, or --private-review for a private one with a read-only key, to keep review branches on Oracle
 in state/review.git without creating a GitHub write key. From a registered WSL clone,
 run bash /path/to/hq-cli/scripts/connect-oracle.sh ORACLE_IP --services to pin
 the route and enable optional laptop workers. Omit --machine for Oracle jobs.
@@ -200,7 +200,9 @@ sudo -iu hq-agent codex login --device-auth
 * `--agent` is `claude` (default) or `codex`. `--machine laptop` sends the job to a polling worker named `laptop` or `laptop-AGENT` instead. It waits if that machine is off.
 * Oracle uses the latest default branch unless you specify --base submitted or a full SHA available on origin. Each run records the actual commit.
 * The agent runs as `hq-agent` on a private copy of the repo, without access to the HQ database, keys or tokens. Up to the last 60,000 bytes of the final message become the memo. HQ applies its changes as a patch and pushes them to the job's own `hq/*` branch, never forced. If the push fails, the job says so and keeps the work on Oracle. The deploy key itself can write to any branch, so protect `main` on GitHub too.
-* Jobs can't use the mailbox commands (`block`, `reply`) on Oracle. Stopping a job leaves its copy in `/var/lib/hq-agent/jobs`.
+* Jobs can't use the mailbox commands (`block`, `reply`) on Oracle. The log shows what the agent says and runs as it happens.
+* `hq attach ID` reopens a job's Claude or Codex conversation in its copy under `/var/lib/hq-agent/jobs`, through your own SSH login. See [the operator guide](CLI.md#watch-or-reopen-an-oracle-job). `runs/LABEL/resume.env` records the session.
+* A copy stays `ORACLE_RESUME_HOURS` (default 72) after its last use. Set it with a systemd drop-in for the worker unit. The next job then removes the copy with the same checks as `maintenance.py clean`: its files must equal a commit on the job's branch, and it must hold no other commits, stashes, nested repositories or ignored files that are not caches. Otherwise it stays, whatever its age.
 
 The MCP server can run there too, with `--repo ~/.local/state/hq-cli/repos/PROJECT --pull`. Give it its own SSH key with that command forced in `authorized_keys`, and have the desktop app run `ssh`.
 
@@ -348,13 +350,15 @@ Restore requires a fresh directory and expires old leases. Never run a restored
 queue alongside production. The timer keeps 14 daily snapshots on the same host.
 Keep a separate off-host copy for disaster recovery. GC previews completed runs.
 Adding --archive takes a verified database backup before discarding eligible log
-rows. With --worktrees, only clean completed checkouts on expected branches are
-removed. Branches remain. Failed, lost and review runs are retained. Weekly archives are kept in
-~/.local/state/hq-archives until an operator moves them to longer-term storage.
+rows. With --worktrees it also runs `clean`, which removes finished checkouts with
+nothing unsaved and branches already merged into the default branch. Jobs in review
+stay. Weekly archives are kept in ~/.local/state/hq-archives until an operator moves
+them to longer-term storage. Backup and archive timers belong on the coordinator
+only. `hq doctor` shows the age of the last backup.
 
 On configured WSL hosts run `bash scripts/laptop-service.sh /absolute/repo PROJECT SSH_PREFIX`
 to enable supervised polling. Retire previous pollers only after verifying they
-are idle. WSL must be running. The three services share nine reservations in
+are idle. WSL must be running. It installs a service for each agent this PC has. The services share nine reservations in
 HQ_HOME. --gpu-slots controls jobs tagged gpu or cuda. NVIDIA detection occurs
 at installation. Check CUDA dependencies separately. Configure HQ_MIN_FREE_MIB,
 HQ_MIN_DISK_MIB, HQ_MAX_LOAD and HQ_JOB_TIMEOUT per machine. Zero disables a

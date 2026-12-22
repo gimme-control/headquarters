@@ -625,6 +625,8 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   if (op == "retry") {
     require(!live && status != "queued" && status != "running" && status != "stopping",
             "already active");
+    require(task.front()["session"].empty() || !session_open(task.front()["session"]),
+            "open in hq attach, leave that session before retry");
     // Authored memos and questions remain in messages. A fresh run owns its own preview.
     return q("UPDATE tasks SET status='queued',current=NULL,memo='',explicit=0 "
              "WHERE id=:id RETURNING id,status");

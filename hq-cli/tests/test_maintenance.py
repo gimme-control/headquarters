@@ -41,8 +41,8 @@ class Base(unittest.TestCase):
         self.assertEqual(p.returncode == 0, ok, (cmd, p.stdout, p.stderr))
         return p.stdout if ok else p.stdout+p.stderr
 
-    def git(self, *args, cwd=None):
-        return self.run_cmd("git", *args, cwd=cwd).strip()
+    def git(self, *args, cwd=None, ok=True):
+        return self.run_cmd("git", *args, cwd=cwd, ok=ok).strip()
 
     def hq(self, *args):
         return json.loads(self.run_cmd(HQ, "--json", *args))
@@ -244,6 +244,20 @@ exec "$@"
         self.clean("--apply")
         self.assertFalse(empty.exists())
         self.assertTrue(all(p.exists() for p in (dirty, commits, stash, stranger)))
+        # The same files on another branch do not count, on the job's own branch they do.
+        self.git("checkout", "-q", "-b", "elsewhere")
+        (self.repo/"result").write_text("x")
+        self.git("add", "result")
+        self.git("commit", "-q", "-m", "same files")
+        self.git("checkout", "-q", "main")
+        self.assertIn("uncommitted work", self.clean("--copies", "0", "--apply"))
+        self.assertTrue(dirty.exists())
+        own = self.home/"runs"/dirty.name/"work"
+        self.git("merge", "-q", "--ff-only", "elsewhere", cwd=own)
+        self.clean("--copies", "0", "--apply")
+        self.assertFalse(dirty.exists())
+        self.assertTrue(own.exists())  # only copies were looked at
+        self.assertTrue(all(p.exists() for p in (commits, stash, stranger)))
         self.assertFalse((self.root/"pwned").exists())
         calls = (self.root/"sudo").read_text()
         self.assertIn("PrivateNetwork=yes", calls)

@@ -21,10 +21,10 @@ git remote add origin "$base/origin.git"
 python3 - "$root/scripts/oracle-job.sh" "$base/job" <<'PY'
 import pathlib,sys
 s = pathlib.Path(sys.argv[1]).read_text()
-before="codex) cmd=(codex exec --sandbox workspace-write --color never -) ;;"
+before="codex) cmd=(codex exec --json --sandbox workspace-write --color never -) ;;"
 after="""codex) cmd=(bash -ec 'test -z "${HQ_MAIL:-}"; test ! -r /home/ubuntu/.ssh/authorized_keys; test ! -w ../..; cat >/dev/null; echo checked > smoke.txt; echo passed') ;;"""
 assert before in s
-pathlib.Path(sys.argv[2]).write_text(s.replace(before,after).replace("unit=hq-job-$label","unit=hq-smoke-$label"))
+pathlib.Path(sys.argv[2]).write_text(s.replace(before,after).replace('use "$label" hq-job','use "$label" hq-smoke'))
 PY
 mkdir -p "$HQ_HOME/launch"
 ln -s /bin/true "$HQ_HOME/launch/smoke"

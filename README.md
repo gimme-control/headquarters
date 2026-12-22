@@ -100,7 +100,7 @@ when the two builds differ.
 ```text
 Start work   hq assign PROMPT, hq retry ID
 Watch        hq status, hq list, hq inbox, hq show ID, hq logs ID [--follow],
-             hq thread ID, hq runs ID, hq events ID, hq attach ID
+             hq watch ID, hq thread ID, hq runs ID, hq events ID, hq attach ID
 Respond      hq resume ID TEXT, hq send ID TEXT, hq resolve ID TEXT,
              hq block ID TEXT, hq stop ID
 Manage       hq workers, hq doctor, hq context, hq version

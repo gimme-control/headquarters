@@ -458,12 +458,7 @@ struct Attempt {
     if (!ready())
       return;
     detail = "prepare commit";
-    require(g({"symbolic-ref", "HEAD"}) == "refs/heads/" + job["branch"],
-            "assignment branch changed");
-    if (!clean(tree)) {
-      g({"add", "-A", "--", "."});
-      g({"commit", "-q", "-m", "HQ assignment " + job["id"]});
-    }
+    commit_work(tree, job["branch"], "HQ assignment " + job["id"]);
     auto candidate = g({"rev-parse", "HEAD"});
     // Never complete or merge past what looks like a question to the user.
     const bool question = turns && turns->question();
@@ -475,15 +470,10 @@ struct Attempt {
     state = Outcome::Review;
     detail = "changes retained for review";
     if (cfg.github) {
-      // Only ever this job's own branch, and never forced.
-      auto ref = "refs/heads/" + job["branch"];
-      require(ref.starts_with("refs/heads/hq/hq-"), "invalid branch");
       if (!ready())
         return;
-      if (exec({"git", "push", "-q", "origin", candidate + ":" + ref}).code)
-        detail = "push failed, changes retained for review";
-      else
-        detail = "pushed " + job["branch"] + " for review";
+      detail = push_work(tree, job["branch"], candidate) ? "pushed " + job["branch"] + " for review"
+                                                         : "push failed, changes retained for review";
     }
     if (question)
       detail = "ended with a question, " + detail;
@@ -523,16 +513,7 @@ struct Attempt {
     } guard;
     cancel_git = &expired;
     try {
-      require(git(tree, {"rev-parse", "--symbolic-full-name", "HEAD"}) == "refs/heads/" + job["branch"],
-              "the agent switched branches");
-      if (!git(tree, {"status", "--porcelain", "--untracked-files=all"}).empty()) {
-        // A killed Git process leaves its lock behind.
-        fs::remove(tree / git(tree, {"rev-parse", "--git-path", "index.lock"}));
-        // Repository hooks and signing prompts must not block a rescue commit.
-        git(tree, {"-c", "core.hooksPath=/dev/null", "add", "-A", "--", "."});
-        git(tree, {"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "-q",
-                   "-m", "HQ assignment " + job["id"] + " " + why + ", INCOMPLETE work"});
-      }
+      commit_work(tree, job["branch"], "HQ assignment " + job["id"] + " " + why + ", INCOMPLETE work", true);
       if (git(tree, {"rev-parse", "HEAD"}) != job["base"])
         detail += ", INCOMPLETE work committed to " + job["branch"];
     } catch (const std::exception &e) {
@@ -624,6 +605,26 @@ struct Attempt {
   }
 };
 } // namespace
+void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue) {
+  // Repository hooks and signing prompts must not block a rescue commit.
+  auto run = [&](Args args) {
+    if (rescue)
+      args.insert(args.begin(), {"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"});
+    return git(tree, args);
+  };
+  require(run({"rev-parse", "--symbolic-full-name", "HEAD"}) == "refs/heads/" + branch, "the agent switched branches");
+  if (run({"status", "--porcelain", "--untracked-files=all"}).empty())
+    return;
+  if (rescue) // a killed Git process leaves its lock behind
+    fs::remove(tree / run({"rev-parse", "--git-path", "index.lock"}));
+  run({"add", "-A", "--", "."});
+  run({"commit", "-q", "-m", message});
+}
+bool push_work(const fs::path &tree, const string &branch, const string &commit) {
+  // Only ever this job's own branch, and never forced.
+  require(branch.starts_with("hq/hq-"), "invalid branch");
+  return !exec({"git", "-C", tree, "push", "-q", "origin", commit + ":refs/heads/" + branch}).code;
+}
 int pane(Args input) {
   require(input.size() == 2 && !env("HQ_MAIL").empty(), "invalid pane");
   fs::path dir = input[1];
@@ -675,19 +676,6 @@ int pane(Args input) {
   std::ofstream(dir / "done.tmp") << rc;
   fs::rename(dir / "done.tmp", dir / "done");
   return rc;
-}
-int attach(const Row &r) {
-  require(r.at("run_status") == "running", "no live run");
-  require(r.at("interactive") == "1", "headless run");
-  auto label = name(r.at("session"));
-  Args cmd{"tmux", "-L", label, "attach-session", "-t", "=" + label};
-  if (!r.at("host").empty() && env("HQ_ATTACH") != "local") {
-    auto alias = env("HQ_ATTACH");
-    require(alias == r.at("worker") + "=" + r.at("host"),
-            "remote attach requires trusted HQ_ATTACH=WORKER=ALIAS");
-    cmd.insert(cmd.begin(), {"ssh", "-tt", name(r.at("host"))});
-  }
-  return terminal(cmd);
 }
 void worker(Client c, Options o) {
   bool once = o.flag("--once");

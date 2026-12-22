@@ -133,6 +133,12 @@ public:
 Row turn_event(const string &payload);
 int record(Args);
 void worker(Client, Options);
-int attach(const Row &);
 int pane(Args);
+// Commits everything in a job's checkout, on that job's branch only. A rescue
+// keeps unfinished work, so it skips repository hooks and signing.
+void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue = false);
+bool push_work(const fs::path &tree, const string &branch, const string &commit);
+int attach(const Client &, const Row &task, bool yes, bool watch);
+int oracle(Args);
+bool session_open(const string &label);
 } // namespace hq

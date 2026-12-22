@@ -58,6 +58,9 @@ not test GitHub access or make changes on Oracle. Pick **one** of these commands
 # Public repo, review branches kept on Oracle, no new GitHub write key
 hq-register my-app --oracle "$ORACLE" --apply
 
+# Private repo, read-only deploy key, review branches kept on Oracle
+hq-register my-app --oracle "$ORACLE" --private --apply
+
 # GitHub review branches and optional PC workers, like Headquarters
 hq-register my-app --oracle "$ORACLE" --write --laptop --apply
 ```
@@ -74,7 +77,8 @@ A deploy key has repository write access, so keep these rules enabled.
 
 On apply, HQ prepares a separate queue, on-demand worker, recovery timer,
 daily snapshots and weekly archival. It then creates restricted SSH access,
-pins the checkout and optionally installs three WSL worker services.
+pins the checkout and, with `--laptop`, installs a WSL worker service for each of
+Claude, Codex and OpenCode that this PC has.
 In public review mode the review remote is
 `~/.local/state/hq-projects/my-app/state/review.git` on Oracle.
 A failure after provisioning begins can leave partial setup. Inspect the error
@@ -174,6 +178,36 @@ off when `NO_COLOR` is set or output is piped.
 interactive mailbox. To join a running interactive laptop terminal from WSL,
 use `hq attach 42`. Press Ctrl+B, then D to detach while keeping it running.
 
+## Watch or reopen an Oracle job
+
+```bash
+hq watch 42          # follow it live without touching it
+hq attach 42         # reopen the same conversation, with its files
+hq attach 42 --yes   # do not ask before stopping a running job
+```
+
+`watch` works for every job. It shows a laptop terminal read-only and follows the
+log of anything else. An Oracle job's log lists what the agent says and runs while
+it works.
+
+`attach` on a running Oracle job asks first, stops the unattended run, then opens
+the conversation as `hq-agent` with the job's restrictions. Finished, failed and
+stopped jobs open directly. When you leave, HQ commits the changes to the job's
+`hq/*` branch, pushes it and adds a note to the thread. A dropped connection does
+the same. If saving fails, HQ says why and the files stay where they are.
+
+It uses your own SSH login to Oracle, never HQ's restricted keys. Set it once per
+checkout. Oracle needs this version of `hq-cli` in `~/.local/bin`.
+
+```bash
+ssh oracle-login true    # a host in your ~/.ssh/config
+git config --local hq.oracleLogin oracle-login
+```
+
+A job's files stay on Oracle for 72 hours after they were last used. After that the
+next job removes them, but only if everything is on the job's branch. A stopped
+job's files are not on a branch until you attach, so they stay until then.
+
 ## Stop, retry and review
 
 ```bash
@@ -240,6 +274,19 @@ Oracle, Headquarters uses `~/.local/state/hq-projects/headquarters/state`.
 The original Emergence queue uses `~/.local/state/hq-cli`. A WSL worker has
 its own files. Its local database does not contain the remote queue.
 
+Finished checkouts take the most space. `clean` lists the ones that can go, on any
+machine, and removes them with `--apply`.
+
+```bash
+python3 scripts/maintenance.py clean
+python3 scripts/maintenance.py clean --days 7 --apply
+```
+
+It keeps active jobs, jobs waiting for your review, uncommitted files, ignored files
+that are not caches, commits that are on no branch, and branches that are not merged
+into the default branch. It says why it kept each one. It does not recognise squash
+merges, so those branches stay.
+
 ```bash
 python3 scripts/maintenance.py storage
 python3 scripts/maintenance.py gc --days 30 --worktrees --outputs
@@ -253,7 +300,7 @@ targets. GC reports eligible records without deleting them until you pass
 `--archive /new/path.sqlite3` or `--archive-dir /path`. Archive files contain
 private project data. Keep them outside the checkout with restricted access.
 
-The completed-run policy can remove clean worktrees and byte-identical copies
+The completed-run policy also runs `clean` and removes byte-identical copies
 of verified, archived log output. Edited or redacted copies are retained.
 `--unresolved-logs` includes old inactive failed, stopped, lost and review logs
 in the database archive. It does not remove unresolved checkouts or their files.

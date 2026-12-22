@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """HQ backups and cleanup. Run on the coordinator, except clean, which works on any machine."""
 import argparse
+import fcntl
 import hashlib
 from datetime import datetime, timezone
 import json
@@ -151,17 +152,19 @@ def job_state(binary, home, repo, label):
     return None
 
 
-def check_final(state, days):
+def check_final(state, days, copy=False, used=0):
     if not state:
         raise Keep("not a job this coordinator knows")
     status, run = state
-    if status == "review":
+    # A review needs the branch. The Oracle copy is only for reopening the job.
+    if status == "review" and not copy:
         raise Keep("waiting for your review, use resolve when done")
-    if status not in ("completed", "failed", "stopped", "lost") or run["status"] == "running":
+    if status not in ("completed", "failed", "stopped", "lost", "review") or run["status"] == "running":
         raise Keep(f"job is {status}")
-    age = (time.time() - int(run["finished"] or time.time()))/86400
+    age = (time.time() - max(used, int(run["finished"] or time.time())))/86400
     if age < days:
-        raise Keep(f"finished {age:.0f} days ago, kept for {days}")
+        raise Keep(f"last used {age*24:.0f} hours ago, kept for {days*24:g}" if copy else
+                   f"finished {age:.0f} days ago, kept for {days}")
     return status
 
 
@@ -238,8 +241,10 @@ def check_branch(repo, ref, refs, removed):
 
 def check_copy(copy, repo):
     """Look inside another account's untrusted checkout. Its Git configuration can
-    run programs, so read it in a sandbox without network or sibling jobs."""
-    if call("systemctl", "list-units", "--plain", "--no-legend", f"hq-job-{copy.name}-*.service"):
+    run programs, so read it in a sandbox without network or sibling jobs. Its
+    files are safe when a commit in HQ's own repository has exactly the same tree."""
+    if call("systemctl", "list-units", "--plain", "--no-legend",
+            *(f"hq-{kind}-{copy.name}-*.service" for kind in ("job", "open"))):
         raise Keep("still running")
     limits = ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateNetwork=yes",
               "PrivateDevices=yes", "PrivateTmp=yes", "MemoryMax=1G", "TasksMax=64", "RuntimeMaxSec=100",
@@ -250,20 +255,37 @@ def check_copy(copy, repo):
         cd "$1"; du -s -B1 . | cut -f1
         [[ -e work ]] || exit 0
         cd work; export GIT_OPTIONAL_LOCKS=0
+        git() { command git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+        tmp=$(mktemp -d); index=$(git rev-parse --path-format=absolute --git-path index)
+        objects=$(git rev-parse --path-format=absolute --git-path objects); mkdir "$tmp/objects"
+        # Hash the files as they are now, without writing to the copy.
+        tree=$(export GIT_INDEX_FILE=$tmp/index GIT_OBJECT_DIRECTORY=$tmp/objects
+          export GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects
+          [[ ! -f $index ]] || cp "$index" "$tmp/index"
+          git add -A && if git ls-files -s | grep -q ^160000; then echo nested; else git write-tree; fi)
+        rm -rf "$tmp"
+        echo "$tree"
         git rev-parse --all HEAD; echo
-        git -c core.fsmonitor=false -c core.hooksPath=/dev/null status --porcelain=v1 -z \
-          --untracked-files=all --ignored=matching""", "_", copy)
+        git status --porcelain=v1 -z --untracked-files=all --ignored=matching""", "_", copy)
     head, _, status = out.partition("\n\n")
-    size, *commits = head.split()
+    size, tree, *commits = [*head.split(), ""]
+    commits = commits[:-1]
+    if tree == "nested":
+        raise Keep("has another Git repository inside")
+    # Saved means on the job's own branch, or anywhere once that was merged and removed.
+    branch = "refs/heads/hq/"+copy.name
+    where = [branch] if git(repo, "for-each-ref", branch) else ["--branches", "--remotes", "--tags"]
+    if tree and tree in git(repo, "log", "--format=%T", *where, "--").split():
+        status = "\0".join(e for e in status.split("\0") if e.startswith("!! "))
     check_status(status)
     if not all(re.fullmatch("[0-9a-f]{40,64}", c) and anchored(repo, c) for c in commits):
         raise Keep("has commits that exist nowhere else")
     return int(size)
 
 
-def clean(home, days, apply, binary):
-    """Remove finished checkouts, merged branches and old Oracle copies.
-    Every commit stays reachable from a branch."""
+def clean(home, days, apply, binary, copies=False):
+    """Remove finished checkouts, merged branches and old Oracle copies, or only
+    the copies. Every commit stays reachable from a branch."""
     home = home.resolve()
     if (home/"runs").is_symlink():
         raise ValueError("refusing redirected runs directory")
@@ -317,7 +339,35 @@ def clean(home, days, apply, binary):
                 raise
         return states[repo, label]
 
-    for repo, labels in repos.items():
+    jobs = Path(os.environ.get("ORACLE_AGENT_HOME", "/var/lib/hq-agent"))/"jobs"
+    names, left = [], set()  # copies that stay
+    if jobs.parent.is_dir():
+        try:
+            names = call("sudo", "-n", "-u", "hq-agent", "ls", "-1", jobs).splitlines()
+        except Keep as e:
+            problems += 1
+            print("kept everything, cannot list Oracle job copies:", show(e))
+            copies = True
+    for label in filter(LABEL.fullmatch, names):
+        run = home/"runs"/label
+        held = os.open(run, os.O_RDONLY) if run.is_dir() else None
+        def copy_check():
+            try:  # `hq attach` locks the run folder while a copy is open
+                if held is not None:
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Keep("open in hq attach")
+            repo = next((r for r in repos if state(r, label)), None)
+            record = run/"resume.env"  # attach renews its time
+            why = check_final(repo and state(repo, label), days, True, record.exists() and record.stat().st_mtime)
+            return why+", everything saved", check_copy(jobs/label, repo)
+        if not attempt(jobs/label, copy_check, lambda: call(
+                "sudo", "-n", "-u", "hq-agent", "rm", "-rf", "--one-file-system", "--", jobs/label)):
+            left.add(label)
+        if held is not None:
+            os.close(held)
+
+    for repo, labels in {} if copies else repos.items():
         try:
             branches = git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/hq/")
             tips = {ref[14:]: tip for tip, ref in map(str.split, branches.splitlines()) if LABEL.fullmatch(ref[14:])}
@@ -328,6 +378,9 @@ def clean(home, days, apply, binary):
             continue
         for label in sorted(labels | tips.keys()):
             tree, ref = trees.get(label), "refs/heads/hq/"+label
+            if label in left:  # hq attach saves that copy to this branch
+                print("kept", show(tree or "branch hq/"+label)+": its Oracle copy is still there")
+                continue
             def tree_check():
                 why = check_final(state(repo, label), days)
                 check_tree(tree)
@@ -340,22 +393,6 @@ def clean(home, days, apply, binary):
             # The old value makes deletion fail if the branch moved meanwhile.
             if label in tips:
                 attempt("branch hq/"+label, branch_check, lambda: git(repo, "update-ref", "-d", ref, tips[label]))
-
-    jobs = Path(os.environ.get("ORACLE_AGENT_HOME", "/var/lib/hq-agent"))/"jobs"
-    names = []
-    if jobs.parent.is_dir():
-        try:
-            names = call("sudo", "-n", "-u", "hq-agent", "ls", "-1", jobs).splitlines()
-        except Keep as e:
-            problems += 1
-            print("kept Oracle job copies:", show(e))
-    for label in filter(LABEL.fullmatch, names):
-        def copy_check():
-            repo = next((r for r in repos if state(r, label)), None)
-            why = check_final(repo and state(repo, label), days)
-            return why+", nothing unsaved", check_copy(jobs/label, repo)
-        attempt(jobs/label, copy_check, lambda: call(
-            "sudo", "-n", "-u", "hq-agent", "rm", "-rf", "--one-file-system", "--", jobs/label))
     print(f"{'Freed' if apply else 'Would free'} {freed/2**20:.1f} MiB."
           + ("" if apply else " Nothing was removed."))
     if problems:
@@ -447,6 +484,8 @@ def main():
     tidy = sub.add_parser("clean", help="list finished checkouts and merged branches that can go, on any machine")
     tidy.add_argument("--days", type=int, default=7, help="keep jobs that finished more recently")
     tidy.add_argument("--apply", action="store_true", help="remove them (default only lists)")
+    tidy.add_argument("--copies", type=int, metavar="HOURS",
+                      help="only look at Oracle copies, last used this long ago (oracle-job.sh runs this)")
     gc = sub.add_parser("gc")
     gc.add_argument("--days", type=int, default=30)
     gc.add_argument("--archive", type=Path, help="apply after writing this fresh backup")
@@ -460,7 +499,8 @@ def main():
     if args.op in ("clean", "gc") and args.days < 1:
         p.error("retention must be at least one day")
     if args.op == "clean":
-        return clean(args.home, args.days, args.apply, hq)
+        only = args.copies is not None
+        return clean(args.home, args.copies/24 if only else args.days, args.apply, hq, only)
     if args.op == "daily":
         root = args.home.parent / "hq-backups"
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")

@@ -1425,7 +1425,289 @@ open('result','w').write('ok')
         self.assertEqual(new, bytes(range(256)))
         kept = self.home / "runs" / rows[2]["session"] / "work/new"
         self.assertEqual(kept.stat().st_size, 256)
-        self.assertEqual(list(jobs.iterdir()), [])
+        # The copies stay for hq attach. test_oracle_cleanup covers their removal.
+        self.assertEqual({p.name for p in jobs.iterdir()}, {r["session"] for r in rows})
+
+    def fake_oracle(self):
+        """Stand-ins for ssh, sudo, systemd and the agents. ssh runs the command in
+        a login home whose HQ state is this test's. Units are files with their PID."""
+        root = self.home.parent
+        tools, login, self.units, self.go = (root / n for n in ("tools", "login", "units", "go"))
+        self.agent = root / "agent home"
+        for path in (tools, login / ".local/bin", login / ".local/state", self.units, self.agent / "jobs"):
+            path.mkdir(parents=True)
+        (login / ".local/bin/hq-cli").symlink_to(HQ)
+        (login / ".local/state/hq-cli").symlink_to(self.home)
+        scripts = {
+            "ssh": f"""
+i=a.index('--')
+open({str(root/'ssh-calls')!r},'a').write(' '.join(a)+'\\n')
+os.chdir({str(login)!r})
+os.environ['HOME']={str(login)!r}
+os.execvp('sh',['sh','-c',' '.join(a[i+2:])])
+""",
+            "sudo": f"""
+assert a.pop(0)=='-n'
+if a[0]=='systemctl': os.execvp(a[0],a)
+if a[0]=='-u': os.execvp(a[2],a[2:])
+i=a.index('--')
+o,cmd=a[1:i],a[i+1:]
+assert a[0]=='systemd-run' and '--uid=hq-agent' in o
+for need in ('NoNewPrivileges=yes','ProtectSystem=strict','ProtectHome=yes','PrivateDevices=yes'): assert need in o,need
+assert any(v.startswith('TemporaryFileSystem=') and v.endswith(':ro') for v in o)
+assert any('BindPaths=' in v or 'BindReadOnlyPaths=' in v for v in o)
+for v in o:
+    if v.startswith('--working-directory='): os.chdir(v.split('=',1)[1])
+env={{k:v for k,v in os.environ.items() if not k.startswith('HQ_')}}
+unit=[v[7:] for v in o if v.startswith('--unit=')]
+if not unit: os.execvpe(cmd[0],cmd,env)
+p=subprocess.Popen(cmd,env=env,start_new_session='--pty' not in o)
+f=pathlib.Path({str(self.units)!r},unit[0]+'.service')
+f.write_text(str(p.pid))
+signal.signal(signal.SIGHUP,signal.SIG_IGN)
+rc=p.wait()
+f.unlink(missing_ok=True)
+sys.exit(abs(rc))
+""",
+            "systemctl": f"""
+import fnmatch
+for f in pathlib.Path({str(self.units)!r}).iterdir():
+    if not any(fnmatch.fnmatch(f.name,x if x.endswith('.service') else x+'.service') for x in a[1:]): continue
+    if a[0]=='list-units': print(f.name,'loaded active')
+    if a[0]=='stop':
+        try: os.kill(int(f.read_text()),signal.SIGKILL)
+        except (OSError,ValueError): pass
+        f.unlink(missing_ok=True)
+""",
+            "claude": f"""
+assert not [k for k in os.environ if k.startswith('HQ_')]
+if '--resume' in a:
+    assert os.isatty(0) and pathlib.Path('../session').read_text()==a[a.index('--resume')+1]
+    print('RESUMED',flush=True)
+    for line in sys.stdin:
+        word=line.strip()
+        if word=='exit': sys.exit()
+        open(word,'w').write('by hand\\n')
+        print('WROTE '+word,flush=True)
+    sys.exit()
+sid=a[a.index('--session-id')+1]
+assert a[a.index('--output-format')+1]=='stream-json' and '--verbose' in a
+pathlib.Path('../session').write_text(sid)
+prompt=sys.stdin.read()
+def emit(**e): print(json.dumps(e),flush=True)
+emit(type='system',subtype='init',session_id=sid)
+emit(type='assistant',message=dict(content=[dict(type='text',text='Reading files'),
+    dict(type='tool_use',name='Bash',input=dict(command='ls -la'))]))
+emit(type='user',message=dict(content=[dict(type='tool_result',content=[dict(type='text',text='1\\n2\\n3\\n4\\n5')])]))
+open('edited','w').write('by job\\n')
+while 'wait' in prompt and not pathlib.Path({str(self.go)!r}).exists(): time.sleep(.05)
+emit(type='result',subtype='success',result='All done')
+""",
+            "codex": """
+assert a[:2]==['exec','--json']
+sys.stdin.read()
+def emit(**e): print(json.dumps(e),flush=True)
+emit(type='thread.started',thread_id='0199a213-81c0-7800-8aa1-bbab2a035a53')
+emit(type='item.started',item=dict(type='command_execution',command='make'))
+emit(type='item.completed',item=dict(type='command_execution',command='make',aggregated_output='ok',exit_code=0))
+emit(type='something.new',item=None)
+emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
+""",
+        }
+        for name, text in scripts.items():
+            (tools / name).write_text(f"#!{PY}\nimport json,os,pathlib,signal,subprocess,sys,time\na=sys.argv[1:]\n{text}")
+            (tools / name).chmod(0o700)
+        self.env.update(PATH=f"{tools}:{self.env['PATH']}", ORACLE_AGENT_HOME=str(self.agent),
+                        HQ_ORACLE_LOGIN="my-login")
+        self.oracle("")
+        (self.home / "launch/demo").write_text("#!/bin/sh\n")
+        script = Path(__file__).resolve().parent.parent / "scripts/oracle-job.sh"
+        self.job_worker = [*self.oracle_worker[:-3], "bash", str(script)]
+
+    def job_copy(self, n=1):
+        return self.agent / "jobs" / self.show(n)["session"]
+
+    def start_job(self, prompt="wait for go"):
+        self.hq("assign", prompt)
+        worker = subprocess.Popen(self.job_worker, env=self.env, cwd=self.repo)
+        self.addCleanup(lambda: worker.poll() is None and worker.kill())
+        self.until(lambda: self.show()["session"] and (self.job_copy() / "work/edited").exists())
+        return worker
+
+    def on_terminal(self, *args, say=(), hangup=False):
+        """Run hq on a new terminal. SAY has pairs of what to wait for and what to type."""
+        import pty
+        import select
+
+        pid, fd = pty.fork()
+        if not pid:
+            os.chdir(self.repo)
+            os.execve(HQ, [HQ, *map(str, args)], dict(self.env, TERM="xterm"))
+        out, say, deadline = "", list(say), time.time() + 40
+        while time.time() < deadline:
+            if say and say[0][0] in out:
+                os.write(fd, say.pop(0)[1].encode() + b"\n")
+            if hangup and not say and "WROTE" in out:
+                break
+            if select.select([fd], [], [], 0.05)[0]:
+                try:
+                    out += os.read(fd, 65536).decode(errors="replace")
+                except OSError:
+                    break
+        else:
+            os.kill(pid, 9)
+            self.fail(out)
+        os.close(fd)  # for a running command this is a dropped connection
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), out
+
+    def origin(self, *args):
+        return self.git("--git-dir", str(self.home.parent / "origin.git"), *args)
+
+    def cleanup(self, hours=0):
+        script = Path(__file__).resolve().parent.parent / "scripts/maintenance.py"
+        return self.run_cmd("env", "HQ_BIN=" + HQ, PY, str(script), "--home", str(self.home), "clean",
+                            "--copies", str(hours), "--apply")
+
+    def test_oracle_log_and_reopen(self):
+        self.fake_oracle()
+        self.hq("assign", "edit")
+        self.hq("assign", "edit", "--agent", "codex")
+        self.run_cmd(*self.job_worker)
+        job, other = self.show(1), self.show(2)
+        self.assertEqual((job["status"], job["memo"]), ("review", "All done"))
+        self.assertEqual((other["status"], other["memo"]), ("completed", "codex memo"))
+        log = self.run_cmd(HQ, "logs", "1")
+        self.assertIn("Reading files\n> Bash ls -la\n  1\n  2\n  3\n  (2 more lines)\nAll done\n", log)
+        self.assertIn("> make\n  ok\ncodex memo\n", self.run_cmd(HQ, "logs", "2"))
+        record = (self.home / "runs" / other["session"] / "resume.env").read_text()
+        self.assertTrue(record.endswith("session=0199a213-81c0-7800-8aa1-bbab2a035a53\n"), record)
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
+        self.assertEqual(code, 0, out)
+        self.assertIn("saved to " + job["branch"] + " and pushed", out)
+        self.assertEqual(self.origin("show", job["branch"] + ":extra"), "by hand")
+        self.assertEqual(self.origin("show", job["branch"] + ":edited"), "by job")
+        subjects = self.origin("log", "--format=%s", job["branch"]).splitlines()
+        self.assertEqual(subjects[:2], ["HQ session for assignment 1", "HQ assignment 1"])
+        self.assertIn("were saved to", self.hq("thread", 1)[-1]["body"])
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
+        self.assertIn("No new changes", out)
+        self.assertIn(" -- my-login .local/bin/hq-cli _oracle open demo 1 ", (self.home.parent / "ssh-calls").read_text())
+
+    def test_oracle_attach_takes_over_a_running_job(self):
+        self.fake_oracle()
+        worker = self.start_job()
+        code, out = self.on_terminal("attach", 1, say=[("[y/N]", "n")])
+        self.assertEqual((code, self.show()["status"]), (1, "running"), out)
+        self.assertIn("Nothing changed", out)
+        code, out = self.on_terminal("attach", 1, "--yes", say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
+        self.assertEqual(code, 0, out)
+        worker.wait(30)
+        job = self.show()
+        self.assertEqual(job["status"], "stopped")
+        self.assertEqual(self.origin("show", job["branch"] + ":edited"), "by job")
+        self.assertEqual(self.origin("show", job["branch"] + ":extra"), "by hand")
+
+    def test_oracle_dropped_connection_still_saves(self):
+        self.fake_oracle()
+        self.hq("assign", "edit")
+        self.run_cmd(*self.job_worker)
+        self.on_terminal("attach", 1, say=[("RESUMED", "extra")], hangup=True)
+        self.until(lambda: any("saved to" in m["body"] for m in self.hq("thread", 1)))
+        self.assertEqual(self.origin("show", self.show()["branch"] + ":extra"), "by hand")
+        self.until(lambda: not list(self.units.iterdir()))
+
+    def test_oracle_watch_does_not_disturb(self):
+        self.fake_oracle()
+        worker = self.start_job()
+        watch = subprocess.Popen([HQ, "watch", "1"], env=self.env, cwd=self.repo, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: watch.poll() is None and watch.kill())
+        text = ""
+        while "Reading files" not in text:
+            line = watch.stdout.readline()
+            self.assertTrue(line, "watch ended early")
+            text += line
+        self.assertEqual(self.show()["status"], "running")
+        self.go.touch()
+        self.assertIn("All done", watch.communicate(timeout=30)[0])
+        self.assertEqual((worker.wait(30), self.show()["memo"]), (0, "All done"))
+
+    def test_oracle_attach_failures(self):
+        self.fake_oracle()
+        self.hq("assign", "edit")
+        self.run_cmd(*self.job_worker)
+        job = self.show()
+        run = self.home / "runs" / job["session"]
+
+        def error(*args):
+            r = subprocess.run([HQ, *map(str, args)], env=self.env, cwd=self.repo, capture_output=True,
+                               text=True, stdin=subprocess.DEVNULL, timeout=30)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            return r.stderr
+        self.assertIn("needs a terminal", error("attach", 1))
+        for bad in ("-oProxyCommand=evil", "host;id", "a b"):
+            self.env["HQ_ORACLE_LOGIN"] = bad
+            self.assertIn("nvalid name", error("attach", 1))
+        del self.env["HQ_ORACLE_LOGIN"]
+        self.assertIn("git config --local hq.oracleLogin", error("attach", 1))
+        self.assertFalse((self.home.parent / "ssh-calls").exists())
+        self.git("config", "hq.oracleLogin", "my-login")
+        import fcntl
+        fd = os.open(run, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertIn("open in hq attach", error("retry", 1))
+        self.assertIn("open in hq attach", self.cleanup())
+        code, out = self.on_terminal("attach", 1)
+        self.assertIn("already open", out)
+        os.close(fd)
+        # HQ's own checkout is in the way. The work stays in the copy, and is not cleaned up.
+        (run / "work/blocker").write_text("x")
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
+        self.assertEqual(code, 3, out)
+        self.assertIn("NOT saved", out)
+        self.assertIn("NOT saved", self.hq("thread", 1)[-1]["body"])
+        self.assertIn("uncommitted work", self.cleanup())
+        (run / "work/blocker").unlink()
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
+        self.assertEqual(self.origin("show", job["branch"] + ":extra"), "by hand")
+        self.assertIn("removed", self.cleanup())
+        code, out = self.on_terminal("attach", 1)
+        self.assertIn("was cleaned up", out)
+        self.assertNotEqual(code, 0)
+
+    def test_oracle_cleanup(self):
+        self.fake_oracle()
+        self.hq("assign", "edit")
+        self.run_cmd(*self.job_worker)
+        saved = self.job_copy()
+        self.assertIn("0 hours ago, kept for 1", self.cleanup(1))
+        (saved / "work/late").write_text("x")
+        self.assertIn("uncommitted work", self.cleanup())
+        (saved / "work/late").unlink()
+        (saved / "work/nested").mkdir()
+        self.git("init", "-q", str(saved / "work/nested"))
+        self.git("-C", str(saved / "work/nested"), "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                 "commit", "-q", "--allow-empty", "-m", "x")
+        self.assertIn("another Git repository", self.cleanup())
+        (saved / "work/nested").rename(self.home.parent / "nested")
+        # The next job cleans up by itself. A stopped job's unsaved files stay.
+        self.env["ORACLE_RESUME_HOURS"] = "0"
+        self.hq("assign", "edit")
+        self.run_cmd(*self.job_worker)
+        self.assertFalse(saved.exists())
+        self.assertIn(f"removed {saved}", self.run_cmd(HQ, "logs", "2"))
+        self.hq("assign", "wait")
+        worker = subprocess.Popen(self.job_worker, env=self.env, cwd=self.repo)
+        self.until(lambda: self.show(3)["session"] and (self.job_copy(3) / "work/edited").exists())
+        self.assertIn("job is running", self.cleanup())
+        self.hq("stop", 3)
+        worker.wait(30)
+        self.until(lambda: not list(self.units.iterdir()))
+        self.assertIn("uncommitted work", self.cleanup())
+        self.assertTrue((self.job_copy(3) / "work/edited").exists())
+        code, out = self.on_terminal("attach", 3, say=[("RESUMED", "exit")])
+        self.assertEqual(self.origin("show", self.show(3)["branch"] + ":edited"), "by job")
+        self.cleanup()
+        self.assertEqual(list((self.agent / "jobs").iterdir()), [])
 
     def test_race(self):
         self.hq("assign", "one")
