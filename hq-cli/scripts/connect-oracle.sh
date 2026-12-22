@@ -12,11 +12,17 @@ case "$mode" in --oracle-only|--services|"") ;; *) echo "Unknown connection mode
 scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
 cd "$(git rev-parse --show-toplevel)"
 git rev-parse --verify HEAD >/dev/null
+# hq-register passes the agents it found. Otherwise look for them here.
+read -ra agents <<<"${HQ_AGENTS:-}"
+if (( ! ${#agents[@]} )); then
+  for a in claude codex opencode; do if command -v "$a" >/dev/null; then agents+=("$a"); fi; done
+fi
 roles=(human)
 tools=(hq-cli ssh ssh-keygen)
 if [[ $mode != --oracle-only ]]; then
-  roles+=(mail claude codex opencode)
-  tools+=(tmux claude codex opencode)
+  (( ${#agents[@]} )) || { echo "Install at least one of claude, codex or opencode" >&2; exit 1; }
+  roles+=(mail "${agents[@]}")
+  tools+=(tmux "${agents[@]}")
 fi
 for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
@@ -84,13 +90,13 @@ if [[ $mode == --oracle-only ]]; then
   hq-cli doctor
   exit 0
 elif [[ $mode == --services ]]; then
-  bash "$scripts/laptop-service.sh" "$PWD" "$project" "$prefix"
+  HQ_AGENTS="${agents[*]}" bash "$scripts/laptop-service.sh" "$PWD" "$project" "$prefix"
 else
 tags=""
 if command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then
   tags=gpu,cuda
 fi
-for role in claude codex opencode; do
+for role in "${agents[@]}"; do
   # An installed user service owns the polling process across WSL restarts.
   # Never create a second tmux poller for the same registration.
   if systemctl --user is-enabled --quiet "hq-$project-$role.service" 2>/dev/null; then
@@ -117,10 +123,10 @@ for attempt in {1..10}; do
   workers=$(hq-cli workers --json)
   if python3 -c 'import json,sys
 online = {w["name"] for w in json.load(sys.stdin) if w["liveness"] == "online"}
-sys.exit(not {"laptop-claude","laptop-codex","laptop-opencode"} <= online)' <<< "$workers"; then
+sys.exit(not {"laptop-"+a for a in sys.argv[1:]} <= online)' "${agents[@]}" <<< "$workers"; then
     hq-cli workers
     exit 0
   fi
 done
-echo "Not all three workers checked in. Inspect tmux ls and hq-cli workers." >&2
+echo "Not all of these workers checked in: ${agents[*]}. Inspect tmux ls and hq-cli workers." >&2
 exit 1

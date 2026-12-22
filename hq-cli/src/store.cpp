@@ -499,6 +499,13 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
     if (op == "doctor") {
       info["integrity"] = db.query("PRAGMA quick_check(1)").front().at("quick_check");
       info["journal"] = db.query("PRAGMA journal_mode").front().at("journal_mode");
+      // maintenance.py writes this only after a verified snapshot.
+      long long saved = 0;
+      std::ifstream(home / "last-backup") >> saved;
+      info["last_backup"] = to_string(saved);
+      const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+      info["backup"] = saved <= 0 ? "never" : now - saved > 36 * 3600 ? "STALE" : "ok";
       info["disk_free_bytes"] = to_string(fs::space(home).available);
     }
     for (auto &r : q("SELECT status,count(*) n FROM tasks WHERE project=:project GROUP BY status"))

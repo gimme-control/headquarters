@@ -3,25 +3,33 @@
 # Usage: bash laptop-service.sh /absolute/repo project ssh-prefix
 set -euo pipefail
 umask 077
+die() { echo "HQ laptop workers: $*" >&2; exit 1; }
 repo=$(realpath "${1:?repository}")
 project=${2:?project}
 prefix=${3:?ssh-prefix}
 # Seconds a finished session stays open after the last person detached.
 grace=${HQ_DETACH_GRACE:-120}
-[[ $grace =~ ^[0-9]{1,5}$ ]]
-[[ $project =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $prefix =~ ^hq-[a-zA-Z0-9_.-]+$ ]]
-[[ $repo =~ ^/[a-zA-Z0-9_./-]+$ && $HOME =~ ^/[a-zA-Z0-9_./-]+$ ]]
-[[ $(git -C "$repo" config --local --get hq.project) == "$project" ]]
+[[ $grace =~ ^[0-9]{1,5}$ ]] || die "HQ_DETACH_GRACE must be whole seconds"
+[[ $project =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $prefix =~ ^hq-[a-zA-Z0-9_.-]+$ ]] || die "invalid project or SSH prefix"
+[[ $repo =~ ^/[a-zA-Z0-9_./-]+$ && $HOME =~ ^/[a-zA-Z0-9_./-]+$ ]] || die "paths with spaces are not supported: $repo"
+[[ $(git -C "$repo" config --local --get hq.project) == "$project" ]] || die "$repo is not registered as $project"
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin:/usr/lib/wsl/lib"
 bin=$HOME/.local/bin/hq-cli
 dir=$HOME/.config/systemd/user
 mkdir -p "$dir"
-for prog in tmux claude codex opencode ssh hq-cli; do command -v "$prog" >/dev/null; done
+read -ra agents <<<"${HQ_AGENTS:-}"
+if (( ! ${#agents[@]} )); then
+  for a in claude codex opencode; do if command -v "$a" >/dev/null; then agents+=("$a"); fi; done
+fi
+(( ${#agents[@]} )) || die "install at least one of claude, codex or opencode"
+for prog in tmux ssh hq-cli "${agents[@]}"; do
+  command -v "$prog" >/dev/null || die "$prog is not installed"
+done
 tags=""
 if command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then
   tags="--tags gpu,cuda"
 fi
-for role in claude codex opencode; do
+for role in "${agents[@]}"; do
   unit="hq-$project-$role.service"
   program=$(command -v "$role")
   if [[ $role == opencode ]]; then
@@ -54,4 +62,4 @@ EOF
   mv "$dir/$unit.new" "$dir/$unit"
 done
 systemctl --user daemon-reload
-systemctl --user enable --now "hq-$project-claude.service" "hq-$project-codex.service" "hq-$project-opencode.service"
+systemctl --user enable --now "${agents[@]/#/hq-$project-}"

@@ -2,14 +2,16 @@
 # Run once on Oracle, as the user that owns the HQ database (it needs sudo).
 # Afterwards each assignment starts its own worker. Safe to run again.
 #
-#   scripts/setup-oracle.sh OWNER/REPO PROJECT [--local-review]
+#   scripts/setup-oracle.sh OWNER/REPO PROJECT [--local-review | --private-review]
 #
 # Additional projects use separate queues and units with shared capacity.
 set -euo pipefail
 umask 077
 repo=${1:?Usage: setup-oracle.sh OWNER/REPO PROJECT}
 project=${2:?Usage: setup-oracle.sh OWNER/REPO PROJECT}
-[[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && $project =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || exit 2
+[[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && $project =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] ||
+  { echo "Invalid repository or project name" >&2; exit 2; }
+trap 'echo "setup-oracle.sh stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
 hq=$HOME/.local/bin/hq-cli
 home=$HOME/.local/state/hq-cli
 base=$home
@@ -33,19 +35,25 @@ id hq-agent >/dev/null 2>&1 || sudo useradd --system --create-home \
 sudo install -d -m 700 -o hq-agent -g hq-agent /var/lib/hq-agent /var/lib/hq-agent/jobs
 chmod o-rwx "$HOME"
 
-if [[ ${3:-} == --local-review ]]; then
-  # Fetch from public GitHub anonymously. Publish only to a private bare repo.
+if [[ ${3:-} == --local-review || ${3:-} == --private-review ]]; then
+  # Fetch anonymously, or with the read-only key hq-register made. Publish only
+  # to a private bare repo.
   mkdir -p "$home/repos"
   url="https://github.com/$repo.git"
+  if [[ $3 == --private-review ]]; then
+    url="git@github.com:$repo.git"
+    export GIT_SSH_COMMAND="ssh -i '$HOME/.ssh/hq-read-$project' -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ConnectTimeout=10"
+  fi
   if [[ ! -e $clone ]]; then
     GIT_TERMINAL_PROMPT=0 git -c credential.helper= clone -q "$url" "$clone"
   fi
   [[ $(git -C "$clone" remote get-url origin) == "$url" ]]
   git -C "$clone" config credential.helper ""
+  [[ $3 != --private-review ]] || git -C "$clone" config core.sshCommand "$GIT_SSH_COMMAND"
   git init --bare -q "$home/review.git"
   git -C "$clone" config --replace-all remote.origin.pushurl "$home/review.git"
 else
-[[ -z ${3:-} ]] || exit 2
+[[ -z ${3:-} ]] || { echo "Unknown option $3" >&2; exit 2; }
 # A key for this repo only.
 [[ -e $key ]] || ssh-keygen -q -t ed25519 -N '' -C "hq-$project" -f "$key"
 public=$(cut -d' ' -f1,2 "$key.pub")
