@@ -82,7 +82,8 @@ def verify():
             check(package.testzip() is None, "damaged plugin")
             check(package.read("server.py") == (root/"mcp/server.py").read_bytes(),
                   "stale adapter")
-            check(json.loads(package.read("plugin.json"))["version"] == "0.2.1" and
+            binary = json.loads(run(args.bin, "--json", "version"))[0]["version"]
+            check(json.loads(package.read("plugin.json"))["version"] == binary and
                   "history_limit" in info["features"].split(","),
                   "plugin version mismatch")
             config = json.loads(package.read("mcp.json"))["mcpServers"]["hq"]["args"]

@@ -1,20 +1,33 @@
-# HQ CLI
+# hq
 
 Start with the [operator guide](CLI.md) for Oracle registration with `hq-register`, task examples and troubleshooting.
 
 Run independent processes against pinned Git commits. A human assigns work, reads one current memo per assignment and can join a live terminal. A worker supplies the command and capacity. HQ needs no model account.
 
+The command is `hq`. Installation also creates `hq-cli` as a symlink to it, because installed workers, systemd units, SSH forced commands, the `hq-cli serve` request each client sends to its coordinator, and the plugin use that name. Both behave identically. The state directory remains `~/.local/state/hq-cli`.
+
 ## Operations
 
 ```sh
-hq-cli version
-hq-cli context --project emergence
-hq-cli status --project emergence
-hq-cli doctor --project emergence
-hq-cli events 42
-hq-cli runs 42
-hq-cli logs 42 --tail 12000
+hq version
+hq context --project emergence
+hq status --project emergence
+hq doctor --project emergence
+hq events 42
+hq runs 42
+hq logs 42 --tail 12000
 ```
+
+## Reading output
+
+On a terminal, every command prints aligned, width-fitted text with restrained colour. `hq` on its own shows the status summary and common commands. `hq help` lists commands by task and `hq help COMMAND` gives usage and an example. Hashes, sessions and internal fields appear only with `--verbose`. `hq show ID --prompt` prints a whole prompt. Elsewhere a prompt is cut to its first line.
+
+* `NO_COLOR=1`, `TERM=dumb` or piped output turn colour off. Status words are always printed.
+* Piped output is plain text 100 columns wide, or `COLUMNS` wide. On a terminal `list` shows the newest 20 and `inbox` the first 15. Piped output and `--json` list everything unless `--limit` is given.
+* `--json` output has not changed. Scripts and the MCP plugin should use it.
+* `hq logs` on a terminal replays the recording through a 120×40 screen like the tmux pane. Cursor movement, redraws and spinners collapse into the text that stayed on screen. A cleared screen that is reprinted from the start (Ink, which Claude Code uses, does this) is not repeated, and the last view of a full-screen program is kept. Runs of an identical line are folded. `--raw` prints the exact bytes and piped `hq logs` always does. `--follow` (`-f`) keeps printing until the run ends.
+* Text from jobs, agents and prompts is cleaned before display. Escape sequences, other control characters and bidirectional overrides are removed or shown as `^X`, so they cannot control your terminal. `--raw` and piped logs are the exception.
+* Errors are one sentence plus the command that fixes it. A mistyped command suggests the closest one.
 
 Version includes a C++ source fingerprint. Context displays the destination offline.
 Status shows the server build, task counts and worker capacity. Doctor also checks
@@ -61,10 +74,10 @@ ctest --test-dir /tmp/hq-release --output-on-failure
 python3 tests/bench.py /tmp/hq-release/hq
 python3 -B tests/bench_remote.py /tmp/hq-release/hq --sshd=/usr/sbin/sshd
 cmake --install /tmp/hq-release --prefix "$HOME/.local"
-H="$HOME/.local/bin/hq-cli"
+H="$HOME/.local/bin/hq"
 ```
 
-The build produces `hq`. Installation uses `hq-cli` to preserve Python HQ. The tests use absolute binary paths and disposable repositories. They require PTYs and Unix sockets. To include real OpenSSH tests, set `HQ_TEST_SSHD=/usr/sbin/sshd` before CTest. They run an unprivileged sshd over pipes with temporary keys, without a network listener. The lost-response, malformed stream and deadline tests use simulated SSH commands. Use verbose CTest output to see the individual cases and skips. The timeout test deliberately waits 25 seconds. For ASan and UBSan, use a fresh Debug build with `-DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -no-pie"`.
+The build produces `hq`. Installation puts `hq` and the `hq-cli -> hq` symlink in `bin`. If an older Python HQ script is at `bin/hq`, the install warns before replacing it. See [the root README](../README.md#an-old-python-hq-on-your-path) to remove it from PATH. The tests use absolute binary paths and disposable repositories. They require PTYs and Unix sockets. To include real OpenSSH tests, set `HQ_TEST_SSHD=/usr/sbin/sshd` before CTest. They run an unprivileged sshd over pipes with temporary keys, without a network listener. The lost-response, malformed stream and deadline tests use simulated SSH commands. Use verbose CTest output to see the individual cases and skips. The timeout test deliberately waits 25 seconds. For ASan and UBSan, use a fresh Debug build with `-DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -no-pie"`.
 
 The remote benchmark requires GNU time at /usr/bin/time. Omit --sshd to run the simulated transport alone. The OpenSSH mode runs a disposable local sshd over pipes. Both modes count newline JSON bytes in each direction before SSH framing and encryption. Timings include worker startup, claim, checkout, process execution, uploads and finish. The benchmark reads the logs back separately and compares every byte. Peak RSS is GNU time's maximum for the command and its children. Pause and resume timings run from the human command launch until Linux reports the corresponding process state.
 
@@ -75,7 +88,7 @@ Use a dedicated account on Oracle. Keep its SQLite database and WAL on local Lin
 In a committed clone on Oracle, configure Git author identity and choose a unique, stable project name. HQ saves it in local Git config shared by linked worktrees. Other clones must opt into the same name. Use a distinct worker name per command and machine.
 
 ```sh
-H="$HOME/.local/bin/hq-cli"
+H="$HOME/.local/bin/hq"
 unset HQ_CONNECT HQ_PROJECT
 "$H" init --project emergence
 "$H" worker --name oracle-cpu --tags cpu --concurrency 2 -- python3 -c 'import sys; print(sys.argv[1])' '{prompt}'
@@ -125,8 +138,8 @@ The server discovers names from the local project table and saved routes on each
 call. A saved remote route takes priority over a local project of the same name.
 No repository path, account name or SSH alias is bundled. If the same project
 exists on both coordinators, use the CLI with --local for its local history.
-Each `hq-cli init --project NAME` records the current checkout in HQ_HOME/checkouts.
-For a remote registration use `hq-cli init --project NAME --connect ALIAS`.
+Each `hq init --project NAME` records the current checkout in HQ_HOME/checkouts.
+For a remote registration use `hq init --project NAME --connect ALIAS`.
 Register existing clones once to enable assignments. A missing or mismatched
 checkout prevents assignment. Rebuild with `python3 scripts/package-mcp.py`
 after adapter changes. Adding a project does not require rebuilding the plugin.
@@ -193,7 +206,7 @@ The MCP server can run there too, with `--repo ~/.local/state/hq-cli/repos/PROJE
 
 ## Laptop and SSH
 
-Use separate SSH keys for the human, worker and mailbox. On Oracle place the following forced commands on their respective lines in the coordinator account's authorized_keys. Substitute the installation path and real public keys. The human key grants full coordinator authority. Keep it off worker accounts.
+Use separate SSH keys for the human, worker and mailbox. On Oracle place the following forced commands on their respective lines in the coordinator account's authorized_keys. Substitute the installation path and real public keys. The human key grants full coordinator authority. Keep it off worker accounts. These lines use `hq-cli`, the symlink to `hq`, so existing keys keep working after an upgrade.
 
 ```text
 restrict,command="/home/hq/.local/bin/hq-cli serve" ssh-ed25519 HUMAN_PUBLIC_KEY
@@ -217,12 +230,12 @@ Host oracle-human oracle-worker oracle-mail
     BatchMode yes
 ```
 
-A remote human runs `export HQ_CONNECT=oracle-human` and `"$H" init --project emergence` in their clone. Commands can override defaults with `--connect` and `--project`. The client requests `hq-cli serve` over SSH. The forced command runs the absolute binary, reads versioned newline JSON on stdin and exits on EOF. No HQ daemon or shared network database is needed.
+A remote human runs `export HQ_CONNECT=oracle-human` and `"$H" init --project emergence` in their clone. Commands can override defaults with `--connect` and `--project`. The client requests `hq-cli serve` over SSH, so an upgraded client still reaches a coordinator that only has the old binary. The forced command runs the absolute binary, reads versioned newline JSON on stdin and exits on EOF. No HQ daemon or shared network database is needed.
 
 On the laptop, in a separate clone containing experiment.py and the exact submitted commit, run
 
 ```sh
-H="$HOME/.local/bin/hq-cli"
+H="$HOME/.local/bin/hq"
 git config --local hq.project emergence
 git fetch origin
 "$H" worker --connect oracle-worker --mailbox oracle-mail --name laptop \
@@ -281,7 +294,7 @@ Only resume a live run. If the process has exited, send guidance and retry after
 
 Upgrade the coordinator before workers. Worker slots reuse an ordered SSH session across claims, uploads and results. A separate monitor connection handles heartbeats for long runs. Log records carry up to 128 KiB of raw output each. Each exchange has a 25-second deadline. A timeout, malformed reply or disconnect closes the stream. A fresh request opens a new session. HQ never replays a request after losing its acknowledgment. A lost upload reply can leave the attempt running in the coordinator until its lease expires. Inspect the worker's output file for any missing tail before retrying. Single CLI invocations still start their own SSH process.
 
-Data commands accept `--json` and emit arrays of objects with string values. Empty strings represent missing values. Diagnostics go to stderr and command errors return nonzero. Text fields are limited to 64 KiB. Logs stream raw bytes or JSON with hex chunks, ordered by log ID. The coordinator checks contiguous 64-bit byte offsets and rejects conflicting duplicates. Treat output as untrusted terminal data. Keep secrets out of prompts, output and terminal sessions.
+Data commands accept `--json` and emit arrays of objects with string values. Empty strings represent missing values. Diagnostics go to stderr and command errors return nonzero. Text fields are limited to 64 KiB. Piped logs stream raw bytes, and `--json` logs carry hex chunks, ordered by log ID. The coordinator checks contiguous 64-bit byte offsets and rejects conflicting duplicates. Treat output as untrusted terminal data. Keep secrets out of prompts, output and terminal sessions.
 
 ## Results and recovery
 
