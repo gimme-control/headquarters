@@ -410,10 +410,14 @@ class HQTest(unittest.TestCase):
             if n == 1:
                 self.hq("stop", n)
             else:
+                # HQ gave up on the job and a retry replaced it. The old one must not merge.
                 with sqlite3.connect(self.home / "hq.sqlite3") as db:
                     db.execute("UPDATE runs SET expires=0 WHERE status='running'")
+                    db.commit()
+                    db.execute("UPDATE runs SET status='lost' WHERE status='running'")
+                    db.execute("UPDATE tasks SET status='queued',current=NULL WHERE id=2")
             p.wait(8)
-            self.assertEqual(self.show(n)["status"], "stopped" if n == 1 else "lost")
+            self.assertEqual(self.show(n)["status"], "stopped" if n == 1 else "queued")
             self.assertFalse((self.repo / "result").exists())
 
     def test_lost_paused(self):
@@ -427,9 +431,15 @@ class HQTest(unittest.TestCase):
         self.until(lambda: Path(f"/proc/{pid}/stat").read_text().split()[2] == "T")
         with sqlite3.connect(self.home / "hq.sqlite3") as db:
             db.execute("UPDATE runs SET expires=0")
+        # The worker reports back and the question is open again. Nothing ran meanwhile.
+        self.until(lambda: [e["kind"] for e in self.hq("events", 1)][-2:] == ["lost", "blocked"])
+        self.assertEqual(self.show()["memo"], "question")
+        self.assertEqual(Path(f"/proc/{pid}/stat").read_text().split()[2], "T")
+        self.hq("resume", 1, "go on")
+        self.until(lambda: Path(f"/proc/{pid}/stat").read_text().split()[2] != "T")
+        self.hq("stop", 1)
         p.wait(6)
-        self.assertEqual(self.show()["status"], "lost")
-        self.hq("resume", 1, "late", ok=False)
+        self.assertEqual(self.show()["status"], "stopped")
         self.assertFalse(Path(f"/proc/{pid}").exists())
 
     def transport(self, code):
@@ -469,13 +479,14 @@ else:os.execl(os.environ["TEST_BIN"],"hq","serve","--worker","node","--project",
     req=json.loads(line)
     result=subprocess.check_output([os.environ['TEST_BIN'],'serve','--worker','node','--project','demo'],input=line,text=True)
     if req.get('chunk'):
+        first=not (d/'sent').exists()
         with (d/'sent').open('a') as f: print(req['offset'],file=f)
-        break
+        if first: break
     print(result,end='',flush=True)
 """)
         self.hq("assign", "one")
-        self.hq("worker", "--once", *opts, "--", "echo", "once", ok=False)
-        self.assertEqual((self.home / "sent").read_text().splitlines(), ["0"])
+        self.run_cmd(HQ, "worker", "--once", *opts, "--", "echo", "once")
+        self.assertEqual((self.home / "sent").read_text().splitlines(), ["0", "0"])
         self.assertEqual(self.run_cmd(HQ, "logs", "1"), "once\n")
 
     def test_timeout(self):

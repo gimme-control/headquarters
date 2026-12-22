@@ -204,16 +204,34 @@ const string view =
     R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,
  r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status
  FROM tasks t LEFT JOIN runs r ON r.id=t.current )SQL";
+const string silent = "No contact with the worker. The job may still be running there and "
+                      "reports back by itself. A retry replaces it.";
 void expire(DB &db) {
   // Use the exact set of expired attempts even if the second changes mid-transaction.
   auto lost = db.query(
-      "UPDATE runs SET status='lost',detail='Lease expired. Inspect before retry.',"
+      "UPDATE runs SET status='lost',detail='" + silent + "',"
       "finished=CAST(strftime('%s','now') AS INTEGER) WHERE status='running' AND expires<=CAST(strftime('%s','now') AS INTEGER) RETURNING task,id");
   for (const auto &run : lost)
     db.query(
         "UPDATE tasks SET status='lost',memo=CASE WHEN status='blocked' OR memo='' "
-        "THEN 'Lease expired. Inspect before retry.' ELSE memo END WHERE id=:task AND current=:id",
+        "THEN '" + silent + "' ELSE memo END WHERE id=:task AND current=:id",
         run);
+}
+// The worker of a lost attempt is back, and nothing has replaced the attempt.
+// Continue where it was, including a question or a stop nobody could deliver.
+void revive(DB &db, Row &p) {
+  auto q = [&](const string &sql) { return db.query(sql, p); };
+  auto before = q("SELECT kind,created FROM events WHERE task=:id AND run=:run "
+                  "AND kind IN ('running','blocked','stopping') ORDER BY id DESC LIMIT 1");
+  p["before"] = before.empty() ? "running" : before.front().at("kind");
+  p["since"] = before.empty() ? "0" : before.front().at("created");
+  p["silent"] = silent;
+  q("UPDATE runs SET status='running',detail='',finished=NULL,"
+    "expires=CAST(strftime('%s','now') AS INTEGER)+60 WHERE id=:run");
+  q("UPDATE tasks SET memo=CASE WHEN memo!=:silent THEN memo WHEN :before='blocked' THEN "
+    "coalesce((SELECT body FROM messages WHERE task=:id AND created>=CAST(:since AS INTEGER) "
+    "ORDER BY id LIMIT 1),'') ELSE '' END, "
+    "status=CASE status WHEN 'lost' THEN :before ELSE 'stopping' END WHERE id=:id");
 }
 // A project with this file starts its own workers. See scripts/setup-oracle.sh.
 fs::path launcher(const string &project) { return home / "launch" / project; }
@@ -312,8 +330,13 @@ Rows claim(DB &db, Row &p, bool idle) {
   return jobs;
 }
 
-Rows supervise(DB &db, Row &p, const string &op) {
+Rows supervise(DB &db, Row &p, const string &op, const string &run_status) {
   auto q = [&](const string &sql) { return db.query(sql, p); };
+  // The reply to an accepted result got lost. Repeat the reply, change nothing.
+  if (run_status != "running" && run_status != "lost")
+    return {{{"status", run_status}}};
+  if (run_status == "lost")
+    revive(db, p);
   q("UPDATE workers SET seen=CAST(strftime('%s','now') AS INTEGER) "
     "WHERE name=(SELECT worker FROM runs WHERE id=:run) "
     "AND seen<=CAST(strftime('%s','now') AS INTEGER)-10");
@@ -416,6 +439,7 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   auto q = [&](const string &sql) { return db.query(sql, p); };
   bool mail = p.contains("token") && p["token"].starts_with("m-");
   bool supervision = op == "beat" || op == "finish";
+  string run_status;
   if (worker == "#mail")
     require(mail, "mailbox access denied");
   else if (!worker.empty())
@@ -430,12 +454,15 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   } else
     require(!supervision && op != "reply", "missing token");
   if (mail || supervision) {
-    auto match = q("SELECT t.id,r.id AS run,r.worker,t.private FROM runs r JOIN tasks t ON "
+    auto match = q("SELECT t.id,r.id AS run,r.worker,r.status AS run_status,t.private FROM runs r JOIN tasks t ON "
                    "t.current=r.id WHERE t.project=:project AND r." +
                    string(mail ? "mail" : "token") +
-                   "=:token AND r.status='running' AND r.expires>CAST(strftime('%s','now') AS INTEGER)");
+                   "=:token AND (" +
+                   (op == "finish" ? "1" : op == "beat" ? "r.status='lost' OR " : "") +
+                   (op == "finish" ? "" : "r.status='running' AND r.expires>CAST(strftime('%s','now') AS INTEGER)") + ")");
     require(!match.empty() && (mail || p["worker"] == match[0]["worker"]),
-            "invalid or expired run");
+            superseded);
+    run_status = match[0]["run_status"];
     auto id = match[0]["id"];
     if (mail) {
       require(p["all"] != "1", "access denied");
@@ -533,7 +560,7 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   if (op == "claim")
     return claim(db, p, read_only);
   if (supervision)
-    return supervise(db, p, op);
+    return supervise(db, p, op, run_status);
   number(p.at("id"));
   auto task = q(view + "WHERE t.project=:project AND t.id=:id" +
                 (mail ? string(" AND (t.private=0 OR t.current=:run)") : ""));
@@ -616,6 +643,9 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   }
   bool live = !q("SELECT 1 FROM runs WHERE task=:id AND status='running'").empty();
   if (op == "stop") {
+    // Giving up on a lost job. Its worker is told if it ever comes back.
+    if (status == "lost")
+      return q("UPDATE tasks SET status='stopped' WHERE id=:id RETURNING id,status");
     require(status == "queued" || live, "assignment is not active");
     return q("UPDATE tasks SET memo=CASE status WHEN 'blocked' THEN '' ELSE memo END,"
              "explicit=CASE status WHEN 'blocked' THEN 0 ELSE explicit END,"
@@ -805,8 +835,15 @@ Rows Client::ask(string op, Row p) const {
     p["token"] = token;
     p["worker"] = worker;
   }
-  if (host.empty())
-    return dispatch(std::move(p));
+  if (host.empty()) {
+    try {
+      return dispatch(std::move(p));
+    } catch (const std::runtime_error &e) {
+      if (e.what() == superseded)
+        throw Superseded(superseded);
+      throw;
+    }
+  }
   return exchange_ssh(host, op, json(p) + "\n");
 }
 } // namespace hq

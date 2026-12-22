@@ -27,6 +27,15 @@ using Rows = std::vector<Row>;
 using std::to_string;
 inline constexpr size_t log_batch = 128 * 1024;
 [[noreturn]] inline void fail(const string &msg) { throw std::runtime_error(msg); }
+// The coordinator cannot be reached right now. Ask again later.
+struct Offline : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+// The coordinator answered that this attempt is over, for example after a retry.
+struct Superseded : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+inline const string superseded = "invalid or expired run";
 inline void require(bool valid, const string &msg) {
   if (!valid)
     fail(msg);

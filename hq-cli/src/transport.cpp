@@ -95,13 +95,29 @@ public:
 
 Rows exchange_ssh(const string &host, const string &op, const string &request) {
   thread_local std::unique_ptr<Channel> channel;
-  if (!channel || channel->host != host)
-    channel = std::make_unique<Channel>(host);
+  if (channel && channel->host != host)
+    channel.reset();
   try {
-    auto response = channel->exchange(request);
-    if (response.front() == '{')
-      fail(parse(response).at("error"));
-    auto rows = parse_rows(response);
+    // Only an error the coordinator wrote itself is an answer. Anything else,
+    // garbage included, says nothing about the job.
+    Row refused;
+    Rows rows;
+    try {
+      if (!channel)
+        channel = std::make_unique<Channel>(host);
+      auto response = channel->exchange(request);
+      if (response.front() == '{')
+        refused = {{"error", parse(response).at("error")}};
+      else
+        rows = parse_rows(response);
+    } catch (const std::exception &e) {
+      throw Offline(e.what());
+    }
+    if (!refused.empty()) {
+      if (refused["error"] == superseded)
+        throw Superseded(superseded);
+      fail(refused["error"]);
+    }
     if (op == "claim") {
       require(rows.size() <= 1, "invalid claim response");
       if (!rows.empty()) {
@@ -116,7 +132,8 @@ Rows exchange_ssh(const string &host, const string &op, const string &request) {
       require(rows.size() == 1 && rows[0].contains("status"), "invalid run response");
     return rows;
   } catch (...) {
-    // The previous operation may already have committed. Never replay it.
+    // The operation may already have committed, so it is never replayed here.
+    // Heartbeats, log chunks and results are safe to repeat, and callers do.
     channel.reset();
     throw;
   }

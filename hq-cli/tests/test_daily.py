@@ -113,6 +113,10 @@ for line in sys.stdin.buffer:
         child.stdin.write(line); child.stdin.flush(); child.stdout.readline()
         os._exit(255)
     child.stdin.write(line); child.stdin.flush()
+    if json.loads(line).get('chunk') and (d/'lose-chunk').exists():
+        child.stdout.readline()
+        (d/'lose-chunk').unlink()
+        os._exit(255)
     sys.stdout.buffer.write(child.stdout.readline()); sys.stdout.buffer.flush()
 child.stdin.close()
 child.wait()
@@ -414,7 +418,6 @@ class Daily(Base):
 
     # 1 and 3: the network
 
-    @unfixed
     def test_01_network_drop_keeps_job(self):
         self.hq("assign", "x", "--agent", "claude")
         self.remote(BUSY)
@@ -429,7 +432,6 @@ class Daily(Base):
             self.flag("go")
             self.assert_delivered_once()
 
-    @unfixed
     def test_01_minute_long_outage_and_sleep(self):
         # One job loses its network, the other's PC sleeps. Longer than the 60 second lease.
         workers = {}
@@ -454,6 +456,100 @@ class Daily(Base):
             for n in (1, 2):
                 self.assert_delivered_once(n, agents=2)
 
+    def outage(self, expire=True):
+        """Cut the network. By default for so long that HQ gives up on the job."""
+        self.flag("down")
+        self.wait("the failure", lambda: self.logged("refused"))
+        if expire:
+            self.sql("UPDATE runs SET expires=0 WHERE status='running'")
+            self.assertEqual(self.show()["status"], "lost")
+
+    def test_01_finished_during_outage(self):
+        self.hq("assign", "x", "--agent", "claude")
+        self.remote("print('early', flush=True)\n" + BUSY + "print('late', flush=True)")
+        pid = self.busy()
+        self.outage()
+        self.flag("go")
+        self.wait("the agent to end", lambda: not self.alive(pid))
+        self.wait("the kept result", lambda: list(self.laptop.glob("runs/*/result")))
+        self.assertIn("result", self.git("ls-tree", "--name-only", next(
+            b for b in self.git("branch", "--format=%(refname:short)").split() if b.startswith("hq/"))))
+        (self.tmp / "down").unlink()
+        self.assert_delivered_once()
+        self.assertEqual(self.run_cmd(HQ, "logs", "1"), "early\nready\nlate\n")
+        self.wait("the cleanup", lambda: not list(self.laptop.glob("runs/*/result")))
+
+    def test_01_log_chunk_without_reply(self):
+        # The chunk was saved but its reply was lost, and the log grew meanwhile.
+        self.hq("assign", "x", "--agent", "claude")
+        self.flag("lose-chunk")
+        self.remote("""import itertools
+for i in itertools.count():
+    print(i, flush=True)
+    if (d/'go').exists() and i > 50: break
+    time.sleep(.02)
+open('result', 'w').write('work'); log('starts', 0)
+""")
+        self.wait("the lost reply", lambda: not (self.tmp / "lose-chunk").exists())
+        time.sleep(1)
+        self.flag("go")
+        self.assert_delivered_once()
+        lines = self.run_cmd(HQ, "logs", "1").split()
+        self.assertEqual(lines, [str(i) for i in range(len(lines))])
+
+    def test_01_stop_during_outage(self):
+        # Asked before HQ gave up on the job, and after.
+        for n, given_up in enumerate((False, True), 1):
+            self.hq("assign", "x", "--agent", "claude")
+            if n == 1:
+                self.remote(BUSY)
+            pid = self.wait("the agent", lambda n=n: len(p := self.logged("starts")) == n and p[-1])
+            self.flag("refused")
+            self.flag("down")
+            self.wait("the failure", lambda: self.logged("refused"))
+            if not given_up:
+                self.hq("stop", n)
+            self.sql("UPDATE runs SET expires=0 WHERE status='running'")
+            self.assertEqual(self.show(n)["status"], "lost")
+            if given_up:
+                self.hq("stop", n)
+            self.assertTrue(self.alive(pid))
+            (self.tmp / "down").unlink()
+            self.wait("the stop", lambda pid=pid: not self.alive(pid))
+            self.wait("the result", lambda n=n: self.show(n)["run_status"] == "stopped")
+            self.assertEqual(self.show(n)["status"], "stopped")
+            self.assert_saved(n)
+
+    def test_01_retry_replaces_a_lost_job(self):
+        self.hq("assign", "x", "--agent", "claude")
+        self.remote(BUSY)
+        old = self.busy()
+        branch = self.show()["branch"]
+        self.outage()
+        self.hq("retry", 1)
+        (self.tmp / "down").unlink()
+        self.wait("the old agent to stop", lambda: not self.alive(old))
+        self.wait("the new agent", lambda: len(self.logged("starts")) == 2)
+        self.wait("the old work", lambda: "work" == subprocess.run(
+            ["git", "show", f"{branch}:result"], cwd=self.repo, capture_output=True, text=True,
+            check=False).stdout)
+        self.flag("go")
+        self.assertEqual(self.ended()["status"], "review")
+        self.assertNotEqual(self.show()["branch"], branch)
+        self.assert_saved()
+
+    def test_01_question_survives_outage(self):
+        self.hq("assign", "x", "--agent", "claude")
+        self.remote("subprocess.run([os.environ['HQ_BIN'], 'block', 'May I?'], check=True)\n" + BUSY)
+        self.flag("go")
+        self.wait("the question", lambda: self.show()["status"] == "blocked")
+        self.outage()
+        (self.tmp / "down").unlink()
+        self.wait("the question again", lambda: self.show()["status"] == "blocked")
+        self.assertEqual(self.show()["memo"], "May I?")
+        self.hq("resume", 1, "yes")
+        self.assert_delivered_once()
+
     def lose_finish(self):
         """Oracle becomes unreachable just as the result is sent, and gives up on the job."""
         self.hq("assign", "x", "--agent", "claude")
@@ -465,14 +561,12 @@ class Daily(Base):
         self.assertEqual(self.show()["status"], "lost")
         return worker
 
-    @unfixed
     def test_03_unreachable_at_finish_delivers_later(self):
         self.lose_finish()
         (self.tmp / "down").unlink()
         with self.finding:
             self.assert_delivered_once()
 
-    @unfixed
     def test_03_kept_result_survives_worker_restart(self):
         worker = self.lose_finish()
         worker.kill()

@@ -316,9 +316,23 @@ int run(Args input) {
     }
     // Agent callers must not return success while waiting for the worker to observe the block.
     if (agent && op == "block") {
+      auto grace = std::chrono::steady_clock::now();
       for (;;) {
         std::this_thread::sleep_for(200ms);
-        auto state = c.ask("show").at(0).at("status");
+        string state;
+        try {
+          state = c.ask("show").at(0).at("status");
+        } catch (const Offline &) {
+          // The question is saved. After an outage the worker reports in first.
+          grace = std::chrono::steady_clock::now() + 60s;
+          std::this_thread::sleep_for(2s);
+          continue;
+        } catch (const Superseded &) {
+          if (std::chrono::steady_clock::now() >= grace)
+            throw;
+          std::this_thread::sleep_for(1s);
+          continue;
+        }
         if (state == "running")
           break;
         require(state == "blocked", "assignment interrupted before approval");

@@ -169,9 +169,11 @@ struct Attempt {
   std::atomic_bool blocked = false;
   std::mutex control;
   std::unique_ptr<Process> child;
-  bool uncertain = false;
-  std::atomic_bool timed_out = false, disconnected = false;
-  size_t offset = 0;
+  // Offline: the coordinator cannot be reached and the agent works on alone.
+  std::atomic_bool timed_out = false, replaced = false, offline = false;
+  // Bytes from offset that were sent without seeing an answer.
+  size_t offset = 0, unanswered = 0;
+  string memo;
   Outcome state = Outcome::Failed;
   string detail;
   std::unique_ptr<Turns> turns;
@@ -180,6 +182,13 @@ struct Attempt {
         tree(dir / "work"), log(dir / "output") {
     lease.token = job.at("token");
     lease.worker = c.claim.at("worker");
+  }
+  void note(const string &text) const {
+    std::cerr << "worker: job " + job.at("id") + ": " + text + "\n" << std::flush;
+  }
+  void lost_contact(const std::exception &e) {
+    if (!offline.exchange(true))
+      note(string("coordinator unreachable, the job continues: ") + e.what());
   }
   string beat(Row data = {}) {
     auto status = lease.ask("beat", std::move(data)).at(0).at("status");
@@ -197,7 +206,9 @@ struct Attempt {
       return;
     string buf(log_batch, 0);
     auto deadline = Clock::now() + 200ms;
-    while (offset < end && f.read(buf.data(), buf.size()).gcount()) {
+    // The coordinator may have saved a chunk whose reply was lost. It accepts
+    // the same bytes again, but not a different chunk at the same offset.
+    while (offset < end && f.read(buf.data(), unanswered ? unanswered : buf.size()).gcount()) {
       size_t n = f.gcount();
       // Keep a partial credential for the next read, even across upload calls.
       for (auto key : {"mail", "token"}) {
@@ -206,7 +217,7 @@ struct Attempt {
         for (size_t pos = 0; (pos = buf.find(secret, pos)) != string::npos &&
              pos + secret.size() <= n; pos += secret.size())
           buf.replace(pos, secret.size(), secret.size(), '*');
-        if (!drain || offset + n < end) {
+        if (!unanswered && (!drain || offset + n < end)) {
           for (auto len = std::min(n, secret.size()-1); len; --len)
             if (!buf.compare(n-len, len, secret, 0, len)) {
               n -= len;
@@ -216,10 +227,9 @@ struct Attempt {
       }
       if (!n)
         break;
-      // The server may commit before the connection fails. Never resend on unwind.
-      uncertain = true;
+      unanswered = n;
       beat({{"offset", to_string(offset)}, {"chunk", hex(buf.substr(0, n))}});
-      uncertain = false;
+      unanswered = 0;
       offset += n;
       if (n < size_t(f.gcount())) {
         f.clear();
@@ -229,12 +239,30 @@ struct Attempt {
         break;
     }
   }
+  // Logs of a running job can wait for the connection.
+  void stream(bool drain) {
+    if (offline)
+      return;
+    try {
+      upload(drain);
+    } catch (const Offline &e) {
+      lost_contact(e);
+    }
+  }
   bool stop() const { return cancelled || quitting; }
   // Only ordered control replies may change pause state. Upload replies
   // can arrive out of order and must never clear a human hold.
   bool refresh() {
     std::lock_guard lock(control);
-    auto status = beat();
+    string status;
+    try {
+      status = beat();
+    } catch (const Offline &e) {
+      lost_contact(e);
+      return !blocked; // the last instruction still holds
+    }
+    if (offline.exchange(false))
+      note("coordinator reachable again");
     bool pause = status == "blocked";
     if (pause != blocked && !stop()) {
       if (child)
@@ -249,11 +277,14 @@ struct Attempt {
     }
     return status == "running";
   }
-  bool ready() {
+  // An agent only starts on a fresh answer: a retry may have replaced this
+  // attempt. Saving finished work needs no permission from the coordinator.
+  bool ready(bool fresh = false) {
     while (!stop()) {
-      if (refresh())
+      bool running = refresh(), wait = fresh && offline;
+      if (running && !wait)
         return !stop();
-      if (!blocked)
+      if (!blocked && !wait)
         return false;
       std::this_thread::sleep_for(500ms);
     }
@@ -368,7 +399,7 @@ struct Attempt {
         }
       }
       if (Clock::now() >= next) {
-        upload(false);
+        stream(false);
         if (tty) {
           auto view = screen(label);
           if (view.dead && !fs::exists(dir / "done"))
@@ -420,7 +451,7 @@ struct Attempt {
       return git(path, {"status", "--porcelain", "--untracked-files=all"}).empty();
     };
     require(clean(tree), "new worktree dirty");
-    if (!ready())
+    if (!ready(true))
       return;
     auto args = cfg.cmd;
     for (auto &a : args)
@@ -431,7 +462,7 @@ struct Attempt {
     if (!cfg.finish.empty())
       turns = std::make_unique<Turns>(cfg.finish, dir, job["prompt"]);
     int rc = command(args, cfg.interactive, log);
-    upload();
+    stream(true);
     if (turns) {
       turns->poll();
       if (!stop() && !(detail = turns->failure()).empty())
@@ -522,10 +553,9 @@ struct Attempt {
   }
   // The agent's last message becomes the memo, word for word, unless it wrote one.
   void report() {
-    if (!turns || !turns->done || disconnected ||
-        turns->message.find_first_not_of(" \t\r\n") == string::npos)
+    if (memo.find_first_not_of(" \t\r\n") == string::npos)
       return;
-    auto body = turns->message;
+    auto body = memo;
     if (body.size() > 60000) {
       size_t end = 60000;
       while (end && (body[end] & 0xC0) == 0x80)
@@ -533,10 +563,12 @@ struct Attempt {
       body = body.substr(0, end) + "\n[HQ: message truncated]";
     }
     try {
-      std::ofstream(dir / "memo", std::ios::binary) << turns->message;
+      std::ofstream(dir / "memo", std::ios::binary) << memo;
       Client mail{cfg.mailbox, lease.project, job["mail"], {}};
       if (mail.ask("show").at(0).at("memo").empty())
         mail.ask("memo", {{"body", body}});
+    } catch (const Offline &) {
+      throw;
     } catch (const std::exception &e) {
       detail += string(", memo not sent (") + e.what() + "), see the memo file";
     }
@@ -564,8 +596,9 @@ struct Attempt {
         }
         try {
           refresh();
-        } catch (...) {
-          disconnected = true;
+        } catch (const std::exception &e) {
+          note(e.what());
+          replaced = true;
           cancelled = true;
           return;
         }
@@ -578,32 +611,114 @@ struct Attempt {
       } guard(cancelled);
       execute();
     } catch (const std::exception &e) {
-      if (uncertain) {
-        preserve("lost");
-        throw;
-      }
       detail = detail.empty() ? e.what() : detail + ": " + e.what();
     }
     monitor.request_stop();
     monitor.join();
-    if (timed_out || disconnected) {
+    if (timed_out || replaced) {
       state = Outcome::Failed;
       detail = timed_out ? "job timeout after " + to_string(cfg.timeout) + " seconds"
-                         : "heartbeat failed, inspect worktree before retry";
+                         : "the coordinator ended this attempt";
     } else if (stop()) {
       state = Outcome::Stopped;
       detail = "worker interrupted or stop requested";
     }
     if (state == Outcome::Failed || state == Outcome::Stopped)
       preserve(status_name(state));
-    report();
-    upload();
     detail += " on " + lease.worker + " in " + dir.string();
     if (turns && !turns->reopen().empty())
       detail += ", reopen in work/ with: " + turns->reopen();
-    lease.ask("finish", {{"status", status_name(state)}, {"detail", detail}});
+    if (turns && turns->done && !replaced)
+      memo = turns->message;
+    if (!lease.host.empty() && !replaced)
+      keep();
+    deliver(status_name(state), true);
+  }
+  // The result as a file, so that it survives an outage and a worker restart.
+  fs::path kept() const { return dir / "result"; }
+  void keep() const {
+    Row row{{"state", status_name(state)}, {"detail", detail}, {"memo", memo},
+            {"offset", to_string(offset)}, {"unanswered", to_string(unanswered)},
+            {"project", lease.project}, {"worker", lease.worker}};
+    for (auto key : {"id", "run", "session", "mail", "token"})
+      row[key] = job.at(key);
+    auto tmp = dir / "result.tmp";
+    std::ofstream file(tmp, std::ios::binary);
+    file << json(row);
+    file.close();
+    require(bool(file), "cannot save the result");
+    fs::rename(tmp, kept());
+  }
+  // Safe to repeat from any point. While offline, wait for the connection.
+  void deliver(const string &outcome, bool patient) {
+    bool reported = false;
+    auto pause = 500ms;
+    for (;;) {
+      try {
+        if (!reported) {
+          if (!replaced)
+            beat(); // renews a lost lease, which the memo needs
+          report();
+          upload();
+          reported = true;
+        }
+        lease.ask("finish", {{"status", outcome}, {"detail", detail}});
+        fs::remove(kept());
+        return;
+      } catch (const Offline &e) {
+        if (!patient || quitting) {
+          note(string("result kept, the next worker start delivers it: ") + e.what());
+          return;
+        }
+        lost_contact(e);
+      } catch (const Superseded &) {
+        fs::remove(kept());
+        throw;
+      }
+      for (auto waited = 0ms; waited < pause && !quitting; waited += 100ms)
+        std::this_thread::sleep_for(100ms);
+      pause = std::min(pause * 2, 5000ms);
+    }
   }
 };
+// Results an earlier worker with this name could not deliver.
+std::vector<Row> kept_results(const Config &cfg) {
+  std::vector<Row> found;
+  if (cfg.client.host.empty() || !fs::is_directory(home / "runs"))
+    return found;
+  for (auto &run : fs::directory_iterator(home / "runs")) {
+    std::ifstream file(run.path() / "result", std::ios::binary);
+    if (!file)
+      continue;
+    try {
+      auto row = parse(string(std::istreambuf_iterator<char>(file), {}));
+      if (row.at("project") == cfg.client.project && row.at("worker") == cfg.claim.at("worker") &&
+          run.path().filename() == row.at("session"))
+        found.push_back(std::move(row));
+    } catch (const std::exception &e) {
+      std::cerr << "worker: unreadable result in " << run.path() << ": " << e.what() << '\n';
+    }
+  }
+  return found;
+}
+void deliver_kept(const Config &cfg, const std::vector<Row> &results, bool patient) {
+  for (const auto &row : results) {
+    if (quitting)
+      return;
+    Attempt old(cfg, row);
+    try {
+      old.detail = row.at("detail");
+      old.memo = row.at("memo");
+      old.offset = std::stoull(row.at("offset"));
+      old.unanswered = std::stoull(row.at("unanswered"));
+      old.deliver(row.at("state"), patient);
+    } catch (const Superseded &) {
+      old.note("result not needed any more, the work stays on its branch");
+    } catch (const std::exception &e) {
+      old.note(string("cannot deliver the kept result: ") + e.what());
+    }
+  }
+}
 } // namespace
 void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue) {
   // Repository hooks and signing prompts must not block a rescue commit.
@@ -741,7 +856,10 @@ void worker(Client c, Options o) {
   // claim or a probe that could not reserve a GPU.
   std::mutex probes;
   Clock::time_point next_probe{};
+  // Look before new jobs start, so that only leftovers are found.
   std::vector<std::jthread> pool;
+  if (auto results = kept_results(cfg); !results.empty())
+    pool.emplace_back([&cfg, results, patient = !once && !drain] { deliver_kept(cfg, results, patient); });
   for (int i = 0; i < slots; ++i)
     pool.emplace_back([&] {
       int idle = 0;
