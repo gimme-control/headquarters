@@ -1,0 +1,94 @@
+"""Turn an agent's event stream on stdin into a readable log on stdout.
+
+    agent-log.py MEMO RESUME
+
+MEMO gets the agent's final message. RESUME gets the session ID, for agents that pick
+their own. Output that is not an event is passed on, and is the memo of an agent that
+sends no events. oracle-job.sh and laptop-job.sh use it.
+"""
+import json, re, sys
+memo, resume = sys.argv[1:]
+result = last = known = None
+raw = ""
+
+
+def say(text, lead="", lines=None):
+    rows = str(text).strip().splitlines()
+    for row in rows[:lines]:
+        print(lead + (row[:200] if lines else row))
+    if lines and len(rows) > lines:
+        print(f"{lead}({len(rows) - lines} more lines)")
+
+
+def used(tool, given):
+    detail = next((given[k] for k in ("command", "file_path", "filePath", "pattern", "url", "query", "description")
+                   if given.get(k)), "")
+    say(tool + " " + str(detail), "> ", 1)
+
+
+def remember(session):
+    global known
+    if session != known:
+        known = session
+        with open(resume, "a") as f:
+            f.write("session=" + session + "\n")
+
+
+def event(e):
+    global result, last
+    kind, item, part = e.get("type"), e.get("item") or {}, e.get("part") or {}
+    if re.fullmatch("ses_[0-9A-Za-z]{8,64}", str(e.get("sessionID"))):  # OpenCode, in every event
+        remember(e["sessionID"])
+    if kind == "thread.started" and re.fullmatch("[0-9A-Fa-f-]{32,64}", e["thread_id"]):
+        remember(e["thread_id"])
+    elif kind == "text":
+        last = part["text"]
+        say(last)
+    elif kind == "tool_use":
+        used(part["tool"], part["state"]["input"])
+        say(part["state"].get("output") or "", "  ", 3)
+    elif kind in ("assistant", "user"):
+        content = e["message"]["content"]
+        for part in content if isinstance(content, list) else []:
+            if part["type"] == "text" and kind == "assistant":
+                last = part["text"]
+                say(last)
+            elif part["type"] == "tool_use":
+                used(part["name"], part["input"])
+            elif part["type"] == "tool_result":
+                got = part.get("content") or ""
+                say(got if isinstance(got, str) else "\n".join(p.get("text", "") for p in got), "  ", 3)
+    elif kind == "result":
+        result = e.get("result")
+        if result != last:
+            say(result or e.get("subtype"))
+    elif kind == "item.started" and item["type"] == "command_execution":
+        say(item["command"], "> ", 1)
+    elif kind == "item.completed" and item["type"] == "command_execution":
+        say(item.get("aggregated_output") or "", "  ", 3)
+    elif kind == "item.completed" and item["type"] == "agent_message":
+        last = item["text"]
+        say(last)
+    elif kind == "item.completed" and item["type"] == "file_change":
+        say("changed " + " ".join(c["path"] for c in item["changes"]), "> ", 1)
+    elif kind in ("turn.failed", "error"):
+        say((e.get("error") or e)["message"])
+
+
+sys.stdout.reconfigure(errors="replace", line_buffering=True)
+for line in sys.stdin.buffer:
+    text = line.decode("utf-8", "replace")
+    try:
+        e = json.loads(text)
+        if not isinstance(e, dict) or "type" not in e:
+            raise ValueError
+    except ValueError:
+        raw = (raw + text)[-60000:]
+        print(text, end="")
+        continue
+    try:
+        event(e)
+    except (KeyError, TypeError, AttributeError):
+        pass  # an event this version does not know
+with open(memo, "wb") as f:
+    f.write(str(result or last or raw).encode("utf-8", "replace")[-60000:].decode("utf-8", "ignore").encode())

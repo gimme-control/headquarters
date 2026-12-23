@@ -1,6 +1,9 @@
-// Reopen the conversation of an Oracle job.
+// Reopen the conversation of an unattended job.
 //
-// `orc attach ID` runs `orc _oracle open PROJECT ID LABEL [--stop]` on Oracle
+// For a job on this computer, `orc attach ID` stops the run if it is still going, lets
+// scripts/laptop-job.sh open the session in the job's worktree and commits the changes.
+//
+// For a server job it runs `orc _oracle open PROJECT ID LABEL [--stop]` on Oracle
 // over the SSH login from `orc login`. There orc
 // holds the run's lock, lets scripts/oracle-job.sh open the session with
 // the job's own restrictions, and saves the changes like a finished job's.
@@ -32,11 +35,12 @@ struct Session {
   string id, label;
   Client local;
   fs::path dir, copy;
-  Row resume;
+  string worker = "oracle";
+  Row resume{};
 
   Row task() {
     auto t = local.ask("show", {{"id", id}}).at(0);
-    require(t["session"] == label && t["worker"] == "oracle", "job " + id + " now has another run. See orc show " + id);
+    require(t["session"] == label && t["worker"] == worker, "job " + id + " now has another run. See orc show " + id);
     return t;
   }
   // Also tells the thread, because the connection may be gone.
@@ -66,13 +70,25 @@ struct Session {
     exec({"sudo", "-n", "systemctl", "stop", units});
     return idle(units, 100);
   }
-  // Checked before stopping a run and again before opening it.
-  void check(const Row &t) {
+  void load() {
     resume.clear();
     std::ifstream file(dir / "resume.env");
     for (string line; std::getline(file, line);)
       if (auto at = line.find('='); at != string::npos)
         resume[line.substr(0, at)] = line.substr(at + 1); // the last one counts
+  }
+  void stop_run() {
+    require(!resume["session"].empty(), "the agent has not started a session yet. Try again in a moment");
+    std::cout << "Stopping the unattended run..." << std::endl;
+    local.ask("stop", {{"id", id}});
+    for (int i = 0; task()["run_status"] == "running"; ++i) {
+      require(i < 240 && !dropped, "the run did not stop in time. See orc show " + id);
+      std::this_thread::sleep_for(500ms);
+    }
+  }
+  // Checked before stopping a run and again before opening it.
+  void check(const Row &t) {
+    load();
     const string branch = ". Its saved work is on branch " + t.at("branch");
     require(!resume["script"].empty() && resume["agent"] == t.at("agent"),
             "this run started before Orc could reopen Oracle jobs" + branch);
@@ -122,13 +138,7 @@ struct Session {
     if (t["run_status"] == "running") {
       require(stop, "job " + id + " is running. Run orc attach " + id + " again");
       check(t);
-      require(!resume["session"].empty(), "the agent has not started a session yet. Try again in a moment");
-      std::cout << "Stopping the unattended run..." << std::endl;
-      local.ask("stop", {{"id", id}});
-      for (int i = 0; task()["run_status"] == "running"; ++i) {
-        require(i < 240 && !dropped, "the run did not stop in time. See orc show " + id);
-        std::this_thread::sleep_for(500ms);
-      }
+      stop_run();
     }
     require(idle("orc-job-" + label + "-*", 60), "the agent is still shutting down. Try again in a moment");
     // We hold the lock, so an open session is left over from a helper that died.
@@ -152,6 +162,64 @@ struct Session {
   }
 };
 
+// A closed terminal or dropped connection must still save the work.
+void outlive_terminal() {
+  struct sigaction action {};
+  action.sa_handler = [](int) { dropped = 1; };
+  for (int signal : {SIGHUP, SIGTERM, SIGINT})
+    sigaction(signal, &action, nullptr);
+  signal(SIGPIPE, SIG_IGN);
+}
+bool agreed(const string &id, const string &machine) {
+  std::cout << "Job " << id << " is running unattended on " << machine << ". Attaching stops that run and reopens the same\n"
+            << "conversation for you. It does not go on by itself afterwards.\n"
+            << "To only watch: orc watch " << id << "\nStop it and open the session? [y/N] " << std::flush;
+  string answer;
+  std::getline(std::cin, answer);
+  if (answer == "y" || answer == "Y" || answer == "yes")
+    return true;
+  std::cout << "Nothing changed.\n";
+  return false;
+}
+
+int attach_laptop(const Client &c, Row t, bool yes) {
+  const string id = t["id"], label = name(t["session"]), branch = t["branch"];
+  Session s{id, label, c, home / "runs" / label, {}, t["worker"]};
+  const auto tree = s.dir / "work";
+  require(fs::is_directory(s.dir), "job " + id + " ran on another computer, " + s.worker + ". Run orc attach " + id + " there");
+  require(fs::exists(tree / ".git"), "the files of this run were cleaned up. Its saved work is on branch " + branch);
+  require(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO), "attach needs a terminal");
+  if (t["run_status"] == "running" && !yes && !agreed(id, "this computer"))
+    return 1;
+  outlive_terminal();
+  Lock lock(label);
+  require(lock.held, "this run is already open in another session, or is being cleaned up");
+  s.load();
+  if (s.task()["run_status"] == "running")
+    s.stop_run();
+  t = s.task();
+  require(t["run_status"] != "running" && t["status"] != "queued", "job " + id + " was started again");
+  s.load(); // the agent may have picked its session just before the end
+  require(!s.resume["script"].empty() && !s.resume["session"].empty(),
+          "this run has no conversation to reopen. Its saved work is on branch " + branch);
+  const auto before = git(tree, {"rev-parse", "HEAD"});
+  std::cout << "Leave the session as usual, for example with /exit. Orc then saves your changes to " << branch << "."
+            << std::endl;
+  terminal({"bash", s.resume["script"], "_open", tree, t["agent"], s.resume["session"], t["model"]});
+  try {
+    commit_work(tree, branch, "Orc session for assignment " + id, true);
+    fs::last_write_time(s.dir / "resume.env", fs::file_time_type::clock::now());
+  } catch (const std::exception &e) {
+    return s.result("Changes from the session were NOT saved to " + branch + ": " + e.what() + "\nThey are still in " +
+                    tree.string() + ". `orc attach " + id + "` tries again.", false);
+  }
+  if (git(tree, {"rev-parse", "HEAD"}) == before) {
+    std::cout << "No new changes to save. " << branch << " has everything.\n";
+    return 0;
+  }
+  return s.result("Changes from the session were saved to " + branch + ".");
+}
+
 int attach_oracle(const Client &c, Row t, bool yes) {
   const string id = t["id"];
   require(!t["session"].empty(), "no live run");
@@ -159,17 +227,8 @@ int attach_oracle(const Client &c, Row t, bool yes) {
   require(!login.empty(), "not logged in");
   require(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO), "attach needs a terminal");
   const bool running = t["run_status"] == "running";
-  if (running && !yes) {
-    std::cout << "Job " << id << " is running unattended on Oracle. Attaching stops that run and reopens the same\n"
-              << "conversation for you. It does not go on by itself afterwards.\n"
-              << "To only watch: orc watch " << id << "\nStop it and open the session? [y/N] " << std::flush;
-    string answer;
-    std::getline(std::cin, answer);
-    if (answer != "y" && answer != "Y" && answer != "yes") {
-      std::cout << "Nothing changed.\n";
-      return 1;
-    }
-  }
+  if (running && !yes && !agreed(id, "Oracle"))
+    return 1;
   // Every word is a checked name or number, so the remote shell has nothing to interpret.
   Args cmd{"ssh", "-t", "-oServerAliveInterval=15", "--", login, ".local/bin/orc", "_oracle", "open",
            name(c.project), id, name(t["session"])};
@@ -183,6 +242,10 @@ int attach_oracle(const Client &c, Row t, bool yes) {
 }
 } // namespace
 
+// Jobs that `orc attach` stops and reopens. Other workers' jobs have a terminal, or nothing.
+bool reopens(const Row &t) {
+  return t.at("worker") == "oracle" || (t.at("worker").starts_with("laptop-") && t.at("interactive") != "1");
+}
 bool session_open(const string &label) {
   Lock lock(label);
   return lock.fd >= 0 && !lock.held;
@@ -191,6 +254,8 @@ bool session_open(const string &label) {
 int attach(const Client &c, const Row &t, bool yes, bool watch) {
   if (t.at("worker") == "oracle" && !watch)
     return attach_oracle(c, t, yes);
+  if (reopens(t) && !watch)
+    return attach_laptop(c, t, yes);
   require(t.at("run_status") == "running", "no live run");
   require(t.at("interactive") == "1", "headless run");
   auto label = name(t.at("session"));
@@ -214,13 +279,8 @@ int oracle(Args input) {
   home = project_home(project);
   require(fs::is_directory(home), "this server does not have project " + project);
   Session s{id, label, {"", project, "", ""}, home / "runs" / label,
-            fs::path(env("ORACLE_AGENT_HOME", "/var/lib/orc-agent")) / "jobs" / label, {}};
-  // A dropped connection must still save the work.
-  struct sigaction action {};
-  action.sa_handler = [](int) { dropped = 1; };
-  for (int signal : {SIGHUP, SIGTERM, SIGINT})
-    sigaction(signal, &action, nullptr);
-  signal(SIGPIPE, SIG_IGN);
+            fs::path(env("ORACLE_AGENT_HOME", "/var/lib/orc-agent")) / "jobs" / label};
+  outlive_terminal();
   s.task();
   return s.open(stop);
 }

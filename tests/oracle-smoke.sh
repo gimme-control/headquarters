@@ -21,11 +21,12 @@ git remote add origin "$base/origin.git"
 python3 - "$root/scripts/oracle-job.sh" "$base/job" <<'PY'
 import pathlib,sys
 s = pathlib.Path(sys.argv[1]).read_text()
-before="codex) cmd=(codex exec --json --sandbox workspace-write --color never -) ;;"
+before="codex) cmd=(codex exec --json --sandbox workspace-write --color never "${model[@]}" -) ;;"
 after="""codex) cmd=(bash -ec 'test -z "${ORC_MAIL:-}"; test ! -r /home/ubuntu/.ssh/authorized_keys; test ! -w ../..; cat >/dev/null; echo checked > smoke.txt; echo passed') ;;"""
 assert before in s
 pathlib.Path(sys.argv[2]).write_text(s.replace(before,after).replace('use "$label" orc-job','use "$label" orc-smoke'))
 PY
+cp "$root/scripts/agent-log.py" "$base/"
 mkdir -p "$ORC_HOME/launch"
 ln -s /bin/true "$ORC_HOME/launch/smoke"
 "$orc" assign --agent codex "local smoke"

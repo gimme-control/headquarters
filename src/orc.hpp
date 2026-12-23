@@ -163,4 +163,5 @@ string unmerged(const Row &task);
 int attach(const Client &, const Row &task, bool yes, bool watch);
 int oracle(Args);
 bool session_open(const string &label);
+bool reopens(const Row &t);
 } // namespace orc

@@ -512,7 +512,7 @@ std::vector<std::pair<string, string>> next_steps(const Row &t) {
     s.push_back({"orc watch " + id, "watch it live"});
     if (get(t, "interactive") == "1")
       s.push_back({"orc attach " + id, "join its terminal"});
-    else if (get(t, "worker") == "oracle")
+    else if (reopens(t))
       s.push_back({"orc attach " + id, "stop it and take over the conversation"});
     s.push_back({"orc stop " + id, "stop it"});
   } else if (status == "blocked" && live) {
@@ -524,7 +524,7 @@ std::vector<std::pair<string, string>> next_steps(const Row &t) {
     s.push_back({"orc diff " + id, "read its changes"});
     s.push_back({"orc merge " + id, "merge them into your branch"});
     s.push_back({"orc output " + id, "see what it did"});
-    if (get(t, "worker") == "oracle")
+    if (reopens(t))
       s.push_back({"orc attach " + id, "reopen the conversation"});
     s.push_back({"orc close " + id, "finish without merging"});
     s.push_back({"orc retry " + id, "run it again"});
@@ -536,7 +536,7 @@ std::vector<std::pair<string, string>> next_steps(const Row &t) {
     s.push_back({"orc show " + id, "check again in a few seconds"});
   } else {
     s.push_back({"orc output " + id, "see why it ended"});
-    if (get(t, "worker") == "oracle")
+    if (reopens(t))
       s.push_back({"orc attach " + id, "reopen the conversation and save its files"});
     s.push_back({"orc runs " + id, "every attempt"});
     s.push_back({"orc retry " + id, "try again"});
@@ -1517,12 +1517,12 @@ const std::vector<Command> &commands() {
        "  --tail BYTES   only the last BYTES bytes, 1 to 1048576",
        "orc output 12 --follow"},
       {"watch", "Look", "ID", "Watch an agent live without touching it", "orc watch ID",
-       "Shows a laptop job's terminal read-only, and follows the log of any other job.", "orc watch 12"},
-      {"attach", "Look", "ID", "Take over an agent's terminal", "orc attach ID [--yes]",
-       "On the laptop, press Ctrl-b then d to leave the job running.\n"
-       "On the server, this stops an unattended run, reopens its conversation with its files and saves your\n"
-       "changes to the job's branch when you leave.\n"
-       "  --yes   stop a running server job without asking",
+       "Follows what the agent says and runs.", "orc watch 12"},
+      {"attach", "Look", "ID", "Take over an agent's conversation", "orc attach ID [--yes]",
+       "Stops the run if it is still going, reopens its conversation with its files and saves your\n"
+       "changes to the job's branch when you leave. Works the same on the server and on this computer.\n"
+       "A job of your own --interactive worker opens live instead. Leave it running with Ctrl-b then d.\n"
+       "  --yes   stop a running job without asking",
        "orc attach 12"},
       {"reply", "Decide", "ID TEXT", "Answer an agent that is waiting for you", "orc reply ID TEXT",
        "If the job is not waiting, this only saves a note on it. The agent is not told.\n"

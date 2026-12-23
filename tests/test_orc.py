@@ -1589,6 +1589,125 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
         self.assertEqual(self.origin("show", job["branch"] + ":edited"), "by job")
         self.assertEqual(self.origin("show", job["branch"] + ":extra"), "by hand")
 
+    def fake_laptop(self):
+        """The agents of fake_oracle, run by laptop-job.sh as you."""
+        self.fake_oracle()
+        (self.home / "launch/demo").unlink()
+        tools = self.home.parent / "tools"
+        claude = tools / "claude"
+        claude.write_text(claude.read_text().replace("assert not [k for k in os.environ if k.startswith('ORC_')]", ""))
+        (tools / "opencode").write_text(f"""#!{PY}
+import json,sys
+a=sys.argv[1:]
+assert a[:4]==['run','--format','json','--standalone'] and a[-2]=='--' and a[-1].startswith('edit')
+def emit(type,**part): print(json.dumps(dict(type=type,sessionID='ses_d5d91bfa2ffewWPp3gYeTNFNNf',part=part)),flush=True)
+emit('step_start')
+emit('tool_use',tool='bash',state=dict(input=dict(command='make'),output='ok'))
+emit('text',text='opencode memo')
+""")
+        (tools / "opencode").chmod(0o700)
+        script = Path(__file__).resolve().parent.parent / "scripts/laptop-job.sh"
+        self.job_worker = [Orc, "worker", "--name", "laptop-claude", "--agent", "claude,codex,opencode", "--drain",
+                           "--", "bash", str(script)]
+
+    def laptop_file(self, name):
+        return self.git("show", self.show()["branch"] + ":" + name)
+
+    def test_laptop_reports_and_reopens(self):
+        self.fake_laptop()
+        for agent in ("claude", "codex", "opencode"):
+            self.orc("assign", "edit", "--agent", agent)
+        self.run_cmd(*self.job_worker)
+        jobs = [self.show(n) for n in (1, 2, 3)]
+        self.assertEqual([j["memo"] for j in jobs], ["All done", "codex memo", "opencode memo"])
+        self.assertEqual([j["status"] for j in jobs], ["review", "completed", "completed"])
+        self.assertIn("Reading files\n> Bash ls -la\n  1\n", self.run_cmd(Orc, "logs", "1"))
+        self.assertIn("> bash make\n  ok\nopencode memo\n", self.run_cmd(Orc, "logs", "3"))
+        record = (self.home / "runs" / jobs[2]["session"] / "resume.env").read_text()
+        self.assertTrue(record.endswith("session=ses_d5d91bfa2ffewWPp3gYeTNFNNf\n"), record)
+        self.assertIn("orc attach 1", self.run_cmd(Orc, "show", "1"))
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
+        self.assertEqual(code, 0, out)
+        self.assertIn("saved to " + jobs[0]["branch"], out)
+        self.assertEqual((self.laptop_file("edited"), self.laptop_file("extra")), ("by job", "by hand"))
+        self.assertIn("were saved to", self.orc("thread", 1)[-1]["body"])
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
+        self.assertEqual(code, 0, out)
+        self.assertIn("No new changes", out)
+
+    def start_laptop_job(self):
+        self.orc("assign", "wait for go", "--agent", "claude")
+        worker = subprocess.Popen(self.job_worker, env=self.env, cwd=self.repo)
+        self.addCleanup(lambda: worker.poll() is None and worker.kill())
+        self.until(lambda: self.show()["session"] and
+                   (self.home / "runs" / self.show()["session"] / "work/edited").exists())
+        return worker
+
+    def test_laptop_attach_takes_over_a_running_job(self):
+        self.fake_laptop()
+        worker = self.start_laptop_job()
+        code, out = self.on_terminal("attach", 1, say=[("[y/N]", "n")])
+        self.assertEqual((code, self.show()["status"]), (1, "running"), out)
+        self.assertIn("on this computer", out)
+        code, out = self.on_terminal("attach", 1, say=[("[y/N]", "y"), ("RESUMED", "extra"), ("WROTE extra", "exit")])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(worker.wait(30), 0)
+        self.assertEqual(self.show()["status"], "stopped")
+        self.assertEqual((self.laptop_file("edited"), self.laptop_file("extra")), ("by job", "by hand"))
+
+    def test_laptop_ends_what_the_agent_started(self):
+        note = self.home.parent / "child"
+        code = (f"import subprocess,time,pathlib; p=subprocess.Popen(['sleep','300'],start_new_session=True); "
+                f"pathlib.Path({str(note)!r}).write_text(str(p.pid)); time.sleep(300 if %r else 0)")
+
+        def gone():
+            try:
+                return Path(f"/proc/{note.read_text()}/stat").read_text().split()[2] == "Z"
+            except FileNotFoundError:
+                return True
+        bystander = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        self.addCleanup(bystander.wait)
+        self.addCleanup(bystander.kill)
+        for n, waits in ((1, True), (2, False)):
+            note.unlink(missing_ok=True)
+            self.orc("assign", "x")
+            worker = subprocess.Popen([Orc, "worker", "--name", "laptop-x", "--once", "--", PY, "-c", code % waits], env=self.env, cwd=self.repo)
+            self.addCleanup(lambda w=worker: w.poll() is None and w.kill())
+            if waits:
+                self.until(lambda: note.exists() and note.read_text())
+                self.assertFalse(gone())
+                self.orc("stop", n)
+            worker.wait(30)
+            self.assertEqual(self.show(n)["status"], "stopped" if waits else "completed")
+            self.assertTrue(gone())
+        self.assertIsNone(bystander.poll())
+
+    def test_laptop_closed_terminal_still_saves(self):
+        self.fake_laptop()
+        self.orc("assign", "edit", "--agent", "claude")
+        self.run_cmd(*self.job_worker)
+        self.on_terminal("attach", 1, say=[("RESUMED", "extra")], hangup=True)
+        self.until(lambda: any("saved to" in m["body"] for m in self.orc("thread", 1)))
+        self.assertEqual(self.laptop_file("extra"), "by hand")
+
+    def test_laptop_attach_failures(self):
+        self.fake_laptop()
+        self.orc("assign", "edit", "--agent", "claude")
+        self.run_cmd(*self.job_worker)
+        run = self.home / "runs" / self.show()["session"]
+        self.assertIn("needs a terminal", self.run_cmd("sh", "-c", f"'{Orc}' attach 1 2>&1 || true"))
+        import fcntl
+        fd = os.open(run, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertIn("already open", self.on_terminal("attach", 1)[1])
+        os.close(fd)
+        record = (run / "resume.env").read_text()
+        (run / "resume.env").unlink()
+        self.assertIn("no conversation", self.on_terminal("attach", 1)[1])
+        (run / "resume.env").write_text(record)
+        run.rename(run.parent / "moved")
+        self.assertIn("another computer, laptop-claude", self.on_terminal("attach", 1)[1])
+
     def test_oracle_dropped_connection_still_saves(self):
         self.fake_oracle()
         self.orc("assign", "edit")

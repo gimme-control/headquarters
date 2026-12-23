@@ -127,73 +127,6 @@ git bundle create -q - "refs/heads/$ORC_BRANCH" | as_agent copy "$copy" bash -c 
   rm "$1/.bundle"' _ "$copy" "$ORC_BRANCH"
 printf 'checkout_seconds=%s\n' "$((SECONDS-started))" >&2
 
-# Turns the agent's event stream into the readable log, the memo and the session
-# ID that Codex picks. Output that is not an event is passed on, and is the memo
-# of an agent that sends no events.
-filter='
-import json, re, sys
-memo, resume = sys.argv[1:]
-result = last = None
-raw = ""
-def say(text, lead="", lines=None):
-    rows = str(text).strip().splitlines()
-    for row in rows[:lines]:
-        print(lead + (row[:200] if lines else row))
-    if lines and len(rows) > lines:
-        print(f"{lead}({len(rows) - lines} more lines)")
-def event(e):
-    global result, last
-    kind, item = e.get("type"), e.get("item") or {}
-    if kind == "thread.started" and re.fullmatch("[0-9A-Fa-f-]{32,64}", e["thread_id"]):
-        with open(resume, "a") as f:
-            f.write("session=" + e["thread_id"] + "\n")
-    elif kind in ("assistant", "user"):
-        content = e["message"]["content"]
-        for part in content if isinstance(content, list) else []:
-            if part["type"] == "text" and kind == "assistant":
-                last = part["text"]
-                say(last)
-            elif part["type"] == "tool_use":
-                used = part["input"]
-                detail = next((used[k] for k in ("command", "file_path", "pattern", "url", "query", "description")
-                               if used.get(k)), "")
-                say(part["name"] + " " + str(detail), "> ", 1)
-            elif part["type"] == "tool_result":
-                got = part.get("content") or ""
-                say(got if isinstance(got, str) else "\n".join(p.get("text", "") for p in got), "  ", 3)
-    elif kind == "result":
-        result = e.get("result")
-        if result != last:
-            say(result or e.get("subtype"))
-    elif kind == "item.started" and item["type"] == "command_execution":
-        say(item["command"], "> ", 1)
-    elif kind == "item.completed" and item["type"] == "command_execution":
-        say(item.get("aggregated_output") or "", "  ", 3)
-    elif kind == "item.completed" and item["type"] == "agent_message":
-        last = item["text"]
-        say(last)
-    elif kind == "item.completed" and item["type"] == "file_change":
-        say("changed " + " ".join(c["path"] for c in item["changes"]), "> ", 1)
-    elif kind in ("turn.failed", "error"):
-        say((e.get("error") or e)["message"])
-sys.stdout.reconfigure(errors="replace", line_buffering=True)
-for line in sys.stdin.buffer:
-    text = line.decode("utf-8", "replace")
-    try:
-        e = json.loads(text)
-        if not isinstance(e, dict) or "type" not in e:
-            raise ValueError
-    except ValueError:
-        raw = (raw + text)[-60000:]
-        print(text, end="")
-        continue
-    try:
-        event(e)
-    except (KeyError, TypeError, AttributeError):
-        pass  # an event this version does not know
-with open(memo, "wb") as f:
-    f.write(str(result or last or raw).encode("utf-8", "replace")[-60000:])
-'
 rc=0
 # Both print problems on stderr. Stdout carries the events.
 as_agent run "$copy/work" "${cmd[@]}" <<<"$ORC_PROMPT
@@ -203,7 +136,7 @@ You are running unattended in a fresh Git clone. Nobody can answer questions or
 approve actions. If something is refused, do not work around it, say so. Orc
 commits your file changes when you exit, so do not commit or push. Your final message is
 saved as the memo: plain text, what you did, the evidence, and any open question." \
-  | python3 -c "$filter" "$out/memo" "$out/resume.env" || rc=$?
+  | python3 "${self%/*}/agent-log.py" "$out/memo" "$out/resume.env" || rc=$?
 
 memo=$(iconv -c -f utf-8 -t utf-8 "$out/memo" || true)
 [[ -z ${memo//[[:space:]]/} ]] || "$ORC_BIN" memo -- "$memo"

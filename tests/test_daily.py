@@ -740,7 +740,13 @@ open('result', 'w').write('work'); log('starts', 0)
         self.orc("assign", "do x", "--machine", "laptop", "--model", OTHER_MODEL)
         self.wait("the agent", lambda: self.logged("calls"))
         argv = self.logged("calls")[0]["argv"]
-        self.assertEqual(argv[-4:], ["--model", OTHER_MODEL, "--", "do x"])
+        self.assertEqual(argv[-2:], ["--model", OTHER_MODEL])
+        self.assertIn("do x", self.logged("calls")[0]["prompt"])
+        self.assertIn("-p", argv)  # so it never asks whether to trust the folder
+        job = self.ended()
+        self.assertEqual(job["interactive"], "0")
+        # This login may only act as a worker, so the memo stays in its file.
+        self.assertTrue((self.user / ".local/state/orc/runs" / job["session"] / "memo").read_text().strip())
 
     def test_07_model_for_other_agents(self):
         self.flag("act", "")

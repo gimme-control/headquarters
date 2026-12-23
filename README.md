@@ -38,7 +38,7 @@ orc merge 12                         # take it
 | `orc diff ID` | What the job changed |
 | `orc output ID` | What the agent printed |
 | `orc watch ID` | Watch it live |
-| `orc attach ID` | Take over its terminal |
+| `orc attach ID` | Take over its conversation |
 
 | Decide | |
 | --- | --- |

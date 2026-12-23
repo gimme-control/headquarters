@@ -26,7 +26,7 @@ different repositories cannot share a name.
 
 * Upgrade: install the new orc on your computer, then repeat `orc login` with the same server.
 * New server address: `orc login` with the new address moves all your projects to it.
-* `orc init --laptop` also installs a service on this computer for each of Claude, Codex and OpenCode it has. Use it with `--machine laptop`. It waits if that computer is off.
+* `orc init --laptop` also installs a service on this computer for each of Claude, Codex and OpenCode it has. Use it with `--machine laptop`. It waits if that computer is off. Run it again after an upgrade.
 * `orc init --local` ignores the server and runs jobs here.
 * The login is your own SSH access, and orc uses it for everything. Anyone who can run orc as you can use that server as you.
 
@@ -39,7 +39,7 @@ How a job runs on the server:
 * Jobs can't use the mailbox commands (`block`, `reply`) there. The log shows what the agent says and runs as it happens.
 * A copy stays `ORACLE_RESUME_HOURS` (default 72) after its last use. Set it with a systemd drop-in for the worker unit. The next job then removes the copy with the same checks as `maintenance.py clean`: its files must equal a commit on the job's branch, and it must hold no other commits, stashes, nested repositories or ignored files that are not caches. Otherwise it stays, whatever its age.
 
-## Watch or reopen a server job
+## Watch or reopen a job
 
 ```bash
 orc watch 42          # follow it live without touching it
@@ -47,9 +47,13 @@ orc attach 42         # reopen the same conversation, with its files
 orc attach 42 --yes   # do not ask before stopping a running job
 ```
 
-`watch` works for every job. It shows a laptop terminal read-only and follows the
-log of anything else. A server job's log lists what the agent says and runs while
-it works.
+`watch` follows the log, which lists what the agent says and runs while it works.
+
+Jobs on a laptop run unattended too, as you and with your agent's own settings. What an
+agent would ask is refused. Claude runs in its auto mode, so it can still build and test.
+`attach` there works like on the server and saves to the job's `orc/*` branch in your
+repository. Run it on the computer that ran the job. Claude may then ask whether you
+trust the repository, once.
 
 `attach` on a running server job asks first, stops the unattended run, then opens
 the conversation as `orc-agent` with the job's restrictions. Finished, failed and
@@ -135,6 +139,8 @@ Data commands accept `--json` and emit arrays of objects with string values. Emp
 
 ## How interactive jobs finish
 
+This is for workers you start yourself with `--interactive`. `orc init --laptop` does not use it.
+
 Claude, Codex and OpenCode wait for more input when their turn ends. For an `--interactive` worker Orc learns from the agent itself that it has finished, asks it to exit, saves its last message as the memo (unless the agent wrote one), commits and moves the job to review or completed.
 
 | Agent | Finish signal, for this session only |
@@ -145,7 +151,7 @@ Claude, Codex and OpenCode wait for more input when their turn ends. For an `--i
 
 A session stays open while someone is attached, while the job is blocked, while the agent waits for an answer or permission, and while its background agents, commands or scheduled wakeups are active. A background server that never exits therefore keeps the job open until you stop it.
 
-* `--detach-grace SECONDS` or `ORC_DETACH_GRACE`, default 120: how long a finished session stays open after the last person detaches. `laptop-service.sh` writes the variable into the services.
+* `--detach-grace SECONDS` or `ORC_DETACH_GRACE`, default 120: how long a finished session stays open after the last person detaches.
 * `--finish auto|off|claude|codex|opencode`, default auto: auto goes by the program's file name. Name the agent if the file is called something else. The program must be the agent itself, not a wrapper that rejects extra arguments.
 * A last message that ends in a question mark puts the job in review with "ended with a question", never in completed, and blocks `--auto-merge`. This is a guess from the text. It misses questions followed by more text.
 * A job that is stopped, interrupted, timed out or failed has its nonignored changes committed to the job branch with "INCOMPLETE work" in the commit message and the job detail. Repository hooks and signing are skipped for that commit. If it cannot be made, the detail says so and the worktree keeps the files.
@@ -157,7 +163,7 @@ A session stays open while someone is attached, while the job is blocked, while 
 * Each attempt creates a unique branch and `$ORC_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `runs ID` and `logs ID --run RUN` for history.
 * Only enable `--auto-merge --check PROGRAM --check-arg ARG` on an explicitly authorized local worker. Repeat --check-arg as needed. Use a dedicated, exclusively managed target checkout. Orc checks the candidate in its worktree, verifies cleanliness and commit identities, renews the lease and allows only a fast-forward from the pinned base. A missing or failed check, conflict, changed candidate or moved target leaves work for review. Consider deployment triggers before enabling integration. Orc never deploys, and pushes only `orc/*` branches from workers started with `--push`.
 * For a remote result, inspect the branch on the worker. For example, use `git bundle create /tmp/result.bundle refs/heads/BRANCH`, transfer securely and run `git fetch /path/to/result.bundle refs/heads/BRANCH` in the target clone. Inspect FETCH_HEAD and test the exact intended result. Uncommitted work and ignored artifacts need separate transfer. After human review or manual integration, record the decision with `resolve ID TEXT`. Resolve only updates the coordinator.
-* Stop requests end the supervised process group or dedicated tmux server. SIGINT and SIGTERM stop the worker. A crash can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. A lost job whose worker is still alive resumes by itself, see Transport. Otherwise inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry retains the base policy, thread and run history. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
+* Stop requests end the supervised process group or dedicated tmux server. When a laptop job of `orc init --laptop` stops or finishes, everything else it started ends too, such as a server left in the background. SIGINT and SIGTERM stop the worker. A crash can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. A lost job whose worker is still alive resumes by itself, see Transport. Otherwise inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry retains the base policy, thread and run history. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
 * Check storage and archive completed work using the maintenance tool.
 
 ## Desktop apps (MCP)

@@ -7,9 +7,8 @@ die() { echo "Orc laptop workers: $*" >&2; exit 1; }
 repo=$(realpath "${1:?repository}")
 project=${2:?project}
 connect=${3:+--connect $3}
-# Seconds a finished session stays open after the last person detached.
-grace=${ORC_DETACH_GRACE:-120}
-[[ $grace =~ ^[0-9]{1,5}$ ]] || die "ORC_DETACH_GRACE must be whole seconds"
+job=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/laptop-job.sh
+[[ -f $job && $job =~ ^/[a-zA-Z0-9_./-]+$ ]] || die "cannot run jobs with $job"
 [[ $project =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $connect =~ ^[a-zA-Z0-9_.@\ -]*$ ]] || die "invalid project or server"
 [[ $repo != *$'\n'* && $HOME =~ ^/[a-zA-Z0-9_./-]+$ ]] || die "this path is not supported: $repo"
 [[ $(git -C "$repo" config --local --get orc.project) == "$project" ]] || die "$repo is not registered as $project"
@@ -24,7 +23,7 @@ if (( ! ${#agents[@]} )); then
   done
 fi
 (( ${#agents[@]} )) || die "install at least one of claude, codex or opencode"
-for prog in tmux systemctl orc "${agents[@]}"; do
+for prog in python3 systemctl orc "${agents[@]}"; do
   command -v "$prog" >/dev/null || die "$prog is not installed"
 done
 tags=""
@@ -33,12 +32,6 @@ if command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q '^GPU
 fi
 for role in "${agents[@]}"; do
   unit="orc-$project-$role.service"
-  program=$(command -v "$role")
-  if [[ $role == opencode ]]; then
-    program+=" mini --prompt={prompt}"
-  else
-    program+=" -- {prompt}"
-  fi
   cat > "$dir/$unit.new" <<EOF
 [Unit]
 Description=Orc $project laptop $role polling worker
@@ -50,9 +43,8 @@ Environment=PATH=$PATH
 Environment=ORC_MIN_DISK_MIB=2048 ORC_MIN_FREE_MIB=1024
 Environment=ORC_MAX_LOAD=$(nproc)
 Environment=TERM=xterm-256color
-Environment=ORC_DETACH_GRACE=$grace
 UMask=0077
-ExecStart=$bin worker --project $project $connect --name laptop-$role --agent $role --interactive $tags --concurrency 3 --machine-slots 9 --gpu-slots 1 -- $program
+ExecStart=$bin worker --project $project $connect --name laptop-$role --agent $role $tags --concurrency 3 --machine-slots 9 --gpu-slots 1 -- /usr/bin/env bash $job
 Restart=always
 RestartSec=10
 TimeoutStopSec=60

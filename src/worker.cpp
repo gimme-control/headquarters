@@ -36,6 +36,27 @@ struct Reservation {
   }
 };
 
+// End what a job started in a process group of its own, as agents do for their commands.
+// Everything a job starts inherits its mailbox key, which no other process has.
+void end_leftovers(const string &key) {
+  const string mark = '\0' + ("ORC_MAIL=" + key) + '\0';
+  bool found = !key.empty();
+  for (int round = 0; found && round < 20; ++round) { // again, because one may have just started another
+    found = false;
+    std::error_code ec;
+    for (auto entry = fs::directory_iterator("/proc", ec); !ec && entry != fs::directory_iterator(); entry.increment(ec)) {
+      const auto pid = entry->path().filename().string();
+      if (pid.find_first_not_of("0123456789") != string::npos || pid == to_string(getpid()))
+        continue;
+      std::ifstream file(entry->path() / "environ", std::ios::binary); // empty for a zombie or another user's
+      if (('\0' + string(std::istreambuf_iterator<char>(file), {})).find(mark) != string::npos)
+        found |= !kill(std::stoi(pid), SIGKILL);
+    }
+    if (found)
+      std::this_thread::sleep_for(20ms);
+  }
+}
+
 bool resources_available(int memory, int disk, int load) {
   if (disk && fs::space(home).available / 1048576 < unsigned(disk))
     return false;
@@ -338,8 +359,12 @@ struct Attempt {
           std::lock_guard lock(run.control);
           run.child.reset();
         }
-        if (label.empty())
+        if (label.empty()) {
+          // On Oracle, oracle-job.sh needs its own helper to outlive this and stop the agent.
+          if (run.lease.worker.starts_with("laptop-"))
+            end_leftovers(run.job["mail"]);
           return;
+        }
         try {
           // Let the pane supervisor reap even a stopped foreground job.
           std::ofstream(run.dir / "stop").put('1');
@@ -628,6 +653,8 @@ struct Attempt {
       detail += ", reopen in work/ with: " + turns->reopen();
     if (turns && turns->done && !replaced)
       memo = turns->message;
+    if (std::ifstream left(dir / "memo", std::ios::binary); left && !turns && !replaced)
+      memo.assign(std::istreambuf_iterator<char>(left), {}); // from laptop-job.sh
     if (!lease.host.empty() && !replaced)
       keep();
     deliver(status_name(state), true);
