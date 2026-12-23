@@ -81,6 +81,10 @@ No server? Skip `login`. `orc init` then runs the agents you have on this comput
 
 More in [docs/operations.md](docs/operations.md).
 
+## Inbox
+
+[`contrib/orcmail`](contrib/orcmail) is an optional terminal inbox: read reports, reply, diff, merge and attach with one key each.
+
 ## How it works
 
 - One SQLite database holds jobs, messages and output. Nothing is lost when an agent exits.

@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""orcmail: read and answer your agents like mail.
+
+It only runs orc commands. The one thing it reads by itself is orc's list of your
+project folders, because orc has no command for that.
+"""
+import curses
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import queue
+import re
+import select
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import textwrap
+import threading
+import time
+import unicodedata
+import uuid
+
+HOME = Path.home()
+ORC = shutil.which("orc") or str(HOME/".local/bin/orc")
+STATE = Path(os.environ.get("ORC_HOME") or HOME/".local/state/orc")
+MAIL = Path(os.environ.get("ORCMAIL_HOME") or HOME/".local/state/orcmail")
+LINE = "-------- write above this line, nothing below is sent --------"
+EVERY = 15  # seconds between refreshes
+NEEDS = {"blocked": 0, "review": 1, "failed": 2, "lost": 3}
+BUSY = {"running", "stopping", "queued"}
+WORDS = {"blocked": "question", "completed": "done"}
+
+
+# Text. Everything an agent wrote goes through clean() before it reaches the terminal.
+
+def clean(text):
+    out = []
+    for c in str(text).replace("\r\n", "\n").expandtabs(4):
+        if c == "\n" or c.isprintable():
+            out.append(c)
+    return "".join(out)
+
+
+def width(text):
+    if text.isascii():
+        return len(text)
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def fit(text, room):
+    """Cut to ROOM columns."""
+    if width(text) <= room:
+        return text
+    out, used = [], 0
+    for c in text:
+        used += width(c)
+        if used > room - 1:
+            break
+        out.append(c)
+    return "".join(out) + "…" if room > 0 else ""
+
+
+def pad(text, room):
+    text = fit(text, room)
+    return text + " "*(room - width(text))
+
+
+def wrap(text, room):
+    """Lines of at most ROOM columns, as (text, is_heading)."""
+    room = max(room, 4)
+    for raw in clean(text).split("\n"):
+        head = re.match(r"#{1,6} +(.*)", raw)
+        raw = re.sub(r"\*\*(\S(?:.*?\S)?)\*\*", r"\1", head[1] if head else raw.rstrip())
+        lead = re.match(r"\s*(?:[-*•] |\d+[.)] )?", raw)[0][:room//2]
+        first, rest = lead, raw[len(lead):]
+        while width(first + rest) > room:
+            cut, used = 0, width(first)
+            for i, c in enumerate(rest):
+                used += width(c)
+                if used > room:
+                    break
+                cut = i + 1
+            space = rest.rfind(" ", 0, cut + 1)
+            if space > 0:
+                cut = space
+            yield first + rest[:cut].rstrip(), bool(head)
+            rest, first = rest[cut:].lstrip(), " "*len(lead)
+        yield first + rest, bool(head)
+
+
+def ago(stamp):
+    s = max(0, time.time() - int(stamp or 0))
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= size:
+            return f"{int(s//size)}{unit}"
+    return "now"
+
+
+def title(job):
+    return next((l.strip() for l in clean(job.get("prompt", "")).split("\n") if l.strip()), "(empty)")
+
+
+def report(job):
+    """What the agent wrote. Without a memo of its own, orc puts the result line there."""
+    memo = clean(job.get("memo", "")).strip()
+    return "" if memo == clean(job.get("detail", "")).strip() else memo
+
+
+def above(text):
+    return text.split(LINE)[0].strip()
+
+
+# Files of our own, readable by nobody else.
+
+def save(name, data):
+    MAIL.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=MAIL)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, MAIL/name)
+
+
+def load(name):
+    try:
+        data = json.loads((MAIL/name).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+# orc. Always a list of arguments, never a shell.
+
+class Failed(Exception):
+    pass
+
+
+def orc(repo, *args, timeout=60):
+    try:
+        p = subprocess.run([ORC, *args], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Failed("orc took too long to answer")
+    except OSError as e:
+        raise Failed(f"cannot run orc in {repo}: {e.strerror}")
+    if p.returncode:
+        text = clean((p.stderr or p.stdout).decode(errors="replace")).strip()
+        raise Failed(re.sub(r"^orc: ", "", text) or "orc failed")
+    return p.stdout.decode(errors="replace")
+
+
+def rows(repo, *args):
+    try:
+        return json.loads(orc(repo, "--json", *args))
+    except ValueError:
+        raise Failed("orc sent something unreadable")
+
+
+def projects():
+    found = {}
+    for file in sorted((STATE/"checkouts").glob("*.json")):
+        try:
+            repo = json.loads(file.read_text())["repo"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_][\w.-]*", file.stem) and os.path.isdir(repo):
+            found[file.stem] = repo
+    return found
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+
+
+def where(job):
+    """--machine for more work in the same place."""
+    if job.get("worker") == "oracle":
+        return "oracle"
+    return next((t[1:] for t in job.get("tags", "").split(",") if t.startswith("@")), "")
+
+
+def continue_from(repo, job):
+    """The commit a follow-up starts from: the job's branch, or HEAD if it has nothing new."""
+    branch = job.get("branch", "")
+    if not re.fullmatch(r"orc/[\w.-]+", branch):
+        return ""
+    if job.get("worker") == "oracle":
+        try:
+            orc(repo, "diff", job["id"], "--stat")  # gets the newest branch from the server
+        except Failed:
+            if job["status"] != "completed":
+                raise
+    if git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch).returncode:
+        return ""
+    return "" if not git(repo, "merge-base", "--is-ancestor", branch, "HEAD").returncode else branch
+
+
+def follow_up(text, job, base):
+    def part(name, body):
+        body = body.encode()[:16000].decode(errors="ignore")
+        return f"\n\n{name}:\n{body}" if body else ""
+    start = "Its changes are already in the commit you start from." if base else ""
+    return (f"{text}\n\n---\nThis continues earlier job {job['id']}. {start}".rstrip()
+            + part("The earlier task", clean(job.get("prompt", "")).strip()) + part("The earlier report", report(job)))
+
+
+KEYS = [("enter", "read"), ("d", "diff"), ("o", "output"), ("r", "reply"), ("m", "merge"), ("e", "close"),
+        ("a", "attach"), ("s", "stop"), ("n", "new"), ("q", "quit")]
+
+
+class App:
+    def __init__(self):
+        self.projects = projects()
+        cache = load("cache.json")
+        self.jobs = {p: j for p, j in cache.get("jobs", {}).items() if p in self.projects}
+        self.seen = load("seen.json")
+        self.drafts = load("drafts.json")
+        self.stamp = cache.get("time", 0)
+        self.errors, self.details = {}, {}
+        self.loading, self.last = 0, 0
+        self.sel, self.place, self.touched = None, 0, False
+        self.top, self.reading, self.scroll = 0, None, 0
+        self.fresh = None  # a job we just started, to put the cursor on
+        self.message, self.ask, self.busy = "", None, ""
+        self.inbox = queue.SimpleQueue()
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_w, False)
+        self.arrange()
+
+    # Work in the background, so a slow network never blocks a key
+
+    def background(self, work, done):
+        def go():
+            try:
+                result, error = work(), None
+            except Failed as e:
+                result, error = None, str(e)
+            except Exception as e:
+                result, error = None, f"{type(e).__name__}: {e}"
+            self.inbox.put((done, result, error))
+            try:
+                os.write(self.wake_w, b"x")
+            except OSError:
+                pass  # the pipe is full, so a wakeup is already on its way
+        threading.Thread(target=go, daemon=True).start()
+
+    def refresh(self):
+        self.last = time.time()
+        if self.loading:
+            return
+        self.projects = projects()
+        self.jobs = {p: j for p, j in self.jobs.items() if p in self.projects}
+        for project, repo in self.projects.items():
+            self.loading += 1
+            self.background(lambda p=project, r=repo: rows(r, "log", "--project", p),
+                            lambda result, error, p=project: self.loaded(p, result, error))
+
+    def loaded(self, project, result, error):
+        self.loading -= 1
+        self.errors.pop(project, None)
+        if error:
+            self.errors[project] = error
+        else:
+            before = {j["id"]: j["status"] for j in self.jobs.get(project, [])}
+            new = [j for j in result if str(j.get("id", "")).isdigit()]
+            if any(j["status"] in NEEDS and before.get(j["id"], "running") in BUSY for j in new) and self.stamp:
+                curses.beep()
+            for j in new:
+                if before.get(j["id"]) != j["status"]:
+                    self.details.pop((project, j["id"]), None)
+            self.jobs[project] = new
+            self.stamp = time.time()
+        self.arrange()
+        if not self.loading and not self.errors:
+            save("cache.json", {"jobs": self.jobs, "time": self.stamp})
+
+    # The list
+
+    def arrange(self):
+        groups = {"Needs you": [], "Working": [], "Done": []}
+        for project, jobs in self.jobs.items():
+            for j in jobs:
+                j["project"] = project
+                groups["Needs you" if j["status"] in NEEDS else "Working" if j["status"] in BUSY else "Done"].append(j)
+        self.list = []
+        for name, jobs in groups.items():
+            jobs.sort(key=lambda j: (NEEDS.get(j["status"], 9), -int(j.get("created") or 0), -int(j["id"])))
+            if jobs:
+                self.list += [name, *jobs]
+        self.order = [self.key(j) for j in self.list if isinstance(j, dict)]
+        self.needs = len(groups["Needs you"])
+        self.working = len(groups["Working"])
+        if self.fresh in self.order:
+            self.sel, self.fresh = self.fresh, None
+        elif not self.touched and self.order:
+            self.sel = self.order[0]  # projects answer one by one, so stay on top until a key is pressed
+        elif self.sel not in self.order:
+            self.sel = self.order[min(self.place, len(self.order)-1)] if self.order else None
+        self.place = self.order.index(self.sel) if self.sel else 0
+
+    @staticmethod
+    def key(job):
+        return job["project"], job["id"]
+
+    def job(self):
+        return next((j for j in self.list if isinstance(j, dict) and self.key(j) == self.sel), None)
+
+    def mark(self, job):
+        return f"{job.get('run')}:{job['status']}"
+
+    def unread(self, job):
+        return job["status"] not in BUSY and self.seen.get("/".join(self.key(job))) != self.mark(job)
+
+    def move(self, step):
+        if self.order:
+            self.place = max(0, min(len(self.order)-1, self.place + step))
+            self.sel = self.order[self.place]
+
+    def read(self):
+        job = self.job()
+        if not job:
+            return
+        self.reading, self.scroll = self.sel, 0
+        self.seen["/".join(self.sel)] = self.mark(job)
+        save("seen.json", self.seen)
+        if self.sel not in self.details:
+            key, repo = self.sel, self.projects[job["project"]]
+            self.details[key] = {}
+            at = ("--project", job["project"])
+            def got(name):
+                return lambda result, error: self.details.get(key, {}).__setitem__(name, result if error is None else None)
+            self.background(lambda: rows(repo, "thread", job["id"], *at), got("thread"))
+            self.background(lambda: rows(repo, "runs", job["id"], *at), got("runs"))
+            if job.get("branch") and job["status"] not in BUSY:
+                self.background(lambda: orc(repo, "diff", job["id"], "--stat", *at).strip().split("\n")[-1].strip(), got("stat"))
+
+    # Drawing
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                self.scr.addstr(y, x, fit(text, w - x), attr)
+            except curses.error:
+                pass  # the last cell of the screen
+
+    def draw(self):
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+        self.foot(h, w)
+        room = h - 2 - self.footer
+        if self.reading and self.job():
+            self.draw_job(room, w)
+        else:
+            self.reading = None
+            self.draw_list(room, w)
+        self.scr.refresh()
+
+    def bar(self, w, left, right):
+        self.put(0, 1, left, curses.A_BOLD)
+        if width(left) + width(right) + 5 <= w:
+            self.put(0, w - width(right) - 2, right, self.dim)
+
+    def draw_list(self, room, w):
+        counts = [f"{self.needs} need{'s' if self.needs == 1 else ''} you"] if self.needs else []
+        counts += [f"{self.working} working"] if self.working else []
+        counts += ["offline" if self.errors else "checking" if self.loading else ""]
+        self.bar(w, "orcmail", "  ".join(c for c in counts if c))
+        if not self.order:
+            text = "Checking..." if self.loading else "No jobs yet. Press n to give an agent one."
+            if not self.projects:
+                text = "No projects yet. Run orc init in one."
+            self.put(2, 3, text, self.dim)
+            return
+        # Headings take a line, and one above them
+        lines, here = [], 0
+        for item in self.list:
+            if isinstance(item, str):
+                lines += [None] * bool(lines) + [item]
+            else:
+                if self.key(item) == self.sel:
+                    here = len(lines)
+                lines.append(item)
+        self.top = max(0, min(self.top, here - 1), here - room + 1)
+        if self.place == 0 and here < room:
+            self.top = 0
+        many = len(self.projects) > 1
+        pw = min(14, max(width(p) for p in self.projects)) if many else 0
+        for y, item in enumerate(lines[self.top:self.top + max(room, 0)], 2):
+            if isinstance(item, str):
+                self.put(y, 1, item, self.accent)
+            elif item:
+                self.draw_row(y, w, item, pw)
+
+    def draw_row(self, y, w, j, pw):
+        status = WORDS.get(j["status"], j["status"])
+        color = {"blocked": self.yellow, "failed": self.red, "lost": self.red, "running": self.green}.get(j["status"], self.dim)
+        new, chosen = self.unread(j), self.key(j) == self.sel
+        right = f"{j.get('agent', '')[:8]:<8} {ago(j.get('created')):>4} " if w >= 60 else ""
+        left = f" {'●' if new else ' '} " + (pad(j["project"], pw) + "  " if pw and w >= 60 else "") + f"{j['id']:>3}  "
+        middle = pad(title(j), w - width(left) - 10 - width(right))
+        bold = curses.A_BOLD if new else 0
+        if chosen:
+            self.put(y, 0, pad(left + middle + f" {status:<9}" + right, w), curses.A_REVERSE | bold)
+            return
+        self.put(y, 0, left, bold)
+        self.put(y, width(left), middle, bold if new or j["status"] != "completed" else self.dim)
+        at = width(left) + width(middle)
+        self.put(y, at + 1, status, color)
+        self.put(y, at + 10, right, self.dim)
+
+    def draw_job(self, room, w):
+        j = self.job()
+        self.bar(w, f"{j['project']}  {j['id']}", WORDS.get(j["status"], j["status"]))
+        margin = 1 if w < 60 else 3
+        lines = list(self.page(j, min(w - 2*margin, 100)))
+        self.length = len(lines)
+        self.scroll = max(0, min(self.scroll, len(lines) - room))
+        self.room = room
+        for y, (text, attr) in enumerate(lines[self.scroll:self.scroll + max(room, 0)], 2):
+            self.put(y, margin, text, attr)
+
+    def page(self, j, w):
+        more = self.details.get(self.key(j), {})
+        for text, _ in wrap(title(j), w):
+            yield text, curses.A_BOLD
+        run = (more.get("runs") or [{}])[-1]
+        took = ""
+        if run.get("finished") and run.get("started"):
+            seconds = int(run["finished"]) - int(run["started"])
+            took = f"took {seconds}s" if seconds < 60 else f"took {seconds//60}m"
+            took += f", finished {ago(run['finished'])}"
+            took += "" if took.endswith("now") else " ago"
+        who = j.get("agent", "") + (f" on {j['worker']}" if j.get("worker") else "")
+        yield fit("  ".join(clean(x) for x in (who, took, more.get("stat") or "") if x), w), self.dim
+        def section(name, text):
+            yield "", 0
+            yield name, self.accent
+            for line, head in wrap(text, w):
+                yield line, curses.A_BOLD if head else 0
+        if j["status"] not in BUSY or report(j):
+            yield from section("Report", report(j) or "The agent wrote no report. Press d for its changes, o for its output.")
+        if j["status"] in ("failed", "lost", "stopped") and j.get("detail"):
+            yield from section("What happened", j["detail"])
+        for m in more.get("thread") or []:
+            you, body = m.get("sender") == "human", clean(m.get("body", "")).strip()
+            if you or body != report(j):
+                yield from section("You" if you else j.get("agent") or "Agent", body)
+        rest = clean(j.get("prompt", "")).strip()
+        if "\n" in rest or width(rest) > w:
+            yield from section("Your task", rest)
+
+    def foot(self, h, w):
+        if self.ask:
+            lines = [(self.ask[0] + "  y / n", self.yellow | curses.A_BOLD)]
+        elif self.busy or self.message:
+            lines = [(t, self.yellow) for t, _ in wrap(self.busy or self.message, w - 2)][:max(1, h//2)]
+        elif self.errors:
+            project, text = next(iter(self.errors.items()))
+            lines = [(fit(f"{project}: {text.splitlines()[0]}. Showing the list from {ago(self.stamp)}"
+                          + ("" if ago(self.stamp) == "now" else " ago") + ".", w - 2), self.red)]
+        else:
+            keys = [(k, "back" if k == "q" and self.reading else v) for k, v in KEYS if not (k == "enter" and self.reading)]
+            text = "   ".join(f"{k} {v}" for k, v in keys)
+            lines = [(text, self.dim)]
+        self.footer = len(lines)
+        for y, (text, attr) in enumerate(lines, h - len(lines)):
+            self.put(y, 1, text, attr)
+
+    # Doing things
+
+    def outside(self, run):
+        """Give the terminal to another program, then take it back."""
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            return run()
+        except OSError as e:
+            self.message = f"cannot start it: {e}"
+        finally:
+            curses.reset_prog_mode()
+            curses.flushinp()
+            self.scr.clear()
+            self.last = 0
+
+    def orc_args(self, op, job, *more):
+        return [ORC, op, job["id"], "--project", job["project"], *more]
+
+    def diff(self, job):
+        # Stay open for a short diff too. git and delta would leave at once.
+        env = dict(os.environ, LESS="-R", DELTA_PAGER="less -R")
+        def run():
+            if subprocess.run(self.orc_args("diff", job), cwd=self.projects[job["project"]], env=env).returncode:
+                input("\nPress Enter to go back ")
+        self.outside(run)
+
+    def output(self, job):
+        def work():
+            # On a terminal orc turns a recording into the text that stayed on screen.
+            ours, theirs = pty.openpty()
+            fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 120, 0, 0))
+            p = subprocess.Popen(self.orc_args("output", job), cwd=self.projects[job["project"]], stdin=subprocess.DEVNULL,
+                                 stdout=theirs, stderr=theirs)
+            os.close(theirs)
+            data = bytearray()
+            try:
+                while chunk := os.read(ours, 65536):
+                    data += chunk
+            except OSError:
+                pass  # the other end closed
+            os.close(ours)
+            p.wait()
+            text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)", "", data.decode(errors="replace"))
+            return clean(text) or "No output.\n"
+        def show(text, error):
+            self.busy = ""
+            if error:
+                self.message = error
+            else:
+                self.outside(lambda: subprocess.run(["less", "+G"], input=text.encode(), env=dict(os.environ, LESS="-R")))
+        self.busy = "Getting the output..."
+        self.background(work, show)
+
+    def attach(self, job):
+        def run():
+            subprocess.run(self.orc_args("attach", job), cwd=self.projects[job["project"]])
+            input("\nPress Enter to go back to orcmail ")
+        self.outside(run)
+
+    def act(self, doing, work, after=None):
+        def done(result, error):
+            self.busy = ""
+            self.message = error or result
+            if not error and after:
+                after()
+            self.last = 0
+        self.busy = doing
+        self.background(work, done)
+
+    def confirm(self, question, yes):
+        self.ask = (question, yes)
+
+    def merge(self, job):
+        repo = self.projects[job["project"]]
+        into = git(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "a detached HEAD"
+        self.confirm(f"Merge job {job['id']} into {clean(into)}?", lambda: self.act(
+            "Merging...", lambda: clean(orc(repo, "merge", job["id"], "--project", job["project"], timeout=300)).strip(), self.leave))
+
+    def close(self, job):
+        self.confirm(f"Close job {job['id']} without merging? Its branch stays.", lambda: self.act(
+            "Closing...", lambda: clean(orc(self.projects[job["project"]], "close", job["id"], "--project", job["project"])).strip(), self.leave))
+
+    def stop(self, job):
+        self.confirm(f"Stop job {job['id']}?", lambda: self.act(
+            "Stopping...", lambda: clean(orc(self.projects[job["project"]], "stop", job["id"], "--project", job["project"])).strip()))
+
+    def leave(self):
+        self.reading = None
+
+    def write(self, draft, start, below):
+        """Open your editor. Returns what is above the line. Unsent text comes back the next time."""
+        kept = self.drafts.get(draft, {}).get("text", "")
+        folder = tempfile.mkdtemp(prefix="orcmail-")
+        file = Path(folder)/"message.md"
+        file.write_text(f"{start}{kept}\n\n{LINE}\n{below}\n")
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or git(".", "config", "core.editor").stdout.strip() or next(
+            (e for e in ("nvim", "vim", "nano", "vi") if shutil.which(e)), "vi")
+        cmd = shlex.split(editor)
+        if os.path.basename(cmd[0]) in ("vi", "vim", "nvim", "nano"):
+            cmd.append(f"+{start.count(chr(10)) + 1}")
+        try:
+            done = self.outside(lambda: subprocess.run([*cmd, str(file)]).returncode)
+            text = above(file.read_text(errors="replace"))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        return text if done == 0 else ""
+
+    def send(self, draft, text, doing, work):
+        """Keep the text until orc has it. The same text keeps its request ID, so trying again cannot start two jobs."""
+        old = self.drafts.get(draft, {})
+        request = old["request"] if old.get("text") == text else str(uuid.uuid4())
+        self.drafts[draft] = {"text": text, "request": request}
+        save("drafts.json", self.drafts)
+        def done(result, error):
+            self.busy = ""
+            if error:
+                self.message = f"Not sent: {error}\nYour text is kept. Do the same again to retry."
+                return
+            self.drafts.pop(draft, None)
+            save("drafts.json", self.drafts)
+            self.message = result
+            self.last = 0
+        self.busy = doing
+        self.background(lambda: work(request), done)
+
+    def started(self, repo, project, agent, machine, base, request, prompt):
+        args = ["run", "--project", project, "--request-id", request]
+        for flag, value in (("--agent", agent), ("--machine", machine), ("--base", base)):
+            args += [flag, value] if value else []
+        job = rows(repo, *args, "--", prompt)[0]["id"]
+        self.fresh = project, job
+        return job
+
+    def reply(self, job):
+        repo, project, n = self.projects[job["project"]], job["project"], job["id"]
+        said = [m for m in (self.details.get(self.sel, {}).get("thread") or [])]
+        quote = report(job) or "(no report)"
+        if job["status"] == "blocked":
+            quote = "\n\n".join(clean(m.get("body", "")) for m in said) or quote
+        draft = f"{project}/{n}"
+        text = self.write(draft, "", f"Job {n}: {title(job)}\n\n{quote}")
+        if not text:
+            self.message = "Nothing sent."
+        elif job["status"] == "blocked":
+            self.send(draft, text, "Sending...", lambda _: orc(repo, "reply", n, "--project", project, "--", text)
+                      and f"Sent. Job {n} continues with your answer.")
+        elif job["status"] in BUSY:
+            self.send(draft, text, "Saving...", lambda _: orc(repo, "reply", n, "--project", project, "--", text)
+                      and f"Saved as a note. The agent is not told while it works. Press a to talk to it.")
+        else:
+            def work(request):
+                base = continue_from(repo, job)
+                new = self.started(repo, project, job.get("agent"), where(job), base, request, follow_up(text, job, base))
+                return f"Started job {new}, which continues job {n}." + (f" Merging {new} takes both." if base else "")
+            self.send(draft, text, "Starting a follow-up...", work)
+
+    def new(self):
+        if not self.projects:
+            self.message = "Run orc init in a project first."
+            return
+        job = self.job()
+        project = job["project"] if job else next(iter(self.projects))
+        text = self.write("new", f"Project: {project}\nAgent:   claude\nMachine: \n\n",
+                          "Agent: claude or codex. Machine: oracle, laptop, or empty for the usual one.\n"
+                          f"Projects: {', '.join(self.projects)}\nThe job starts from your last commit.")
+        fields, lines = {}, text.split("\n")
+        while lines and (m := re.match(r"(Project|Agent|Machine):\s*(\S*)\s*$", lines[0])):
+            fields[m[1]] = m[2]
+            lines.pop(0)
+        prompt = "\n".join(lines).strip()
+        project = fields.get("Project") or project
+        if not prompt:
+            self.message = "Nothing sent."
+        elif project not in self.projects:
+            self.drafts["new"] = {"text": prompt, "request": str(uuid.uuid4())}
+            save("drafts.json", self.drafts)
+            self.message = f"There is no project {clean(project)}. Your text is kept, press n again."
+        else:
+            self.send("new", prompt, "Starting...", lambda request: "Started job " + self.started(
+                self.projects[project], project, fields.get("Agent", ""), fields.get("Machine", ""), "", request, prompt) + ".")
+
+    # Keys
+
+    def press(self, c):
+        if self.ask:
+            question, yes = self.ask
+            if c in (ord("y"), ord("Y")):
+                self.ask = None
+                yes()
+            elif c != curses.KEY_RESIZE:
+                self.ask = None
+            return True
+        if c == curses.KEY_RESIZE:
+            return True
+        self.message, self.touched = "", True
+        half = max(1, self.scr.getmaxyx()[0]//2)
+        steps = {ord("j"): 1, curses.KEY_DOWN: 1, ord("k"): -1, curses.KEY_UP: -1, ord(" "): half, curses.KEY_NPAGE: half, 4: half,
+                 curses.KEY_PPAGE: -half, 21: -half, ord("G"): 10**6, curses.KEY_END: 10**6, ord("g"): -10**6, curses.KEY_HOME: -10**6}
+        if c in steps:
+            if self.reading:
+                self.scroll = max(0, self.scroll + steps[c])
+            else:
+                self.move(steps[c])
+        elif c in (ord("q"), 27, curses.KEY_LEFT, ord("h")):
+            if self.reading:
+                self.reading = None
+            elif c == ord("q"):
+                return False
+        elif c == ord("u"):
+            self.last = 0
+        elif self.busy:
+            pass  # one thing at a time
+        elif c == ord("n"):
+            self.new()
+        elif job := self.job():
+            if c in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")):
+                self.read()
+            elif action := {ord("d"): self.diff, ord("o"): self.output, ord("r"): self.reply, ord("m"): self.merge, ord("e"): self.close,
+                            ord("a"): self.attach, ord("s"): self.stop}.get(c):
+                action(job)
+        return True
+
+    def main(self, scr):
+        self.scr = scr
+        curses.curs_set(0)
+        curses.use_default_colors()
+        colors = curses.has_colors()
+        for n, color in enumerate((curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_GREEN), 1):
+            if colors:
+                curses.init_pair(n, color, -1)
+        self.accent, self.yellow, self.red, self.green = (curses.color_pair(n) for n in range(1, 5))
+        self.dim = curses.A_DIM
+        scr.nodelay(True)
+        while True:
+            if time.time() - self.last >= EVERY:
+                self.refresh()
+            self.draw()
+            ready, _, _ = select.select([0, self.wake_r], [], [], .3)
+            if self.wake_r in ready:
+                os.read(self.wake_r, 4096)
+            while not self.inbox.empty():
+                done, result, error = self.inbox.get()
+                done(result, error)
+            while (c := scr.getch()) != -1:
+                if not self.press(c):
+                    return
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        print("orcmail: read and answer your agents like mail. Run it without arguments.\n\n"
+              + "\n".join(f"  {k:<6} {v}" for k, v in KEYS) + "\n  u      check now")
+        sys.exit(0 if sys.argv[1] in ("-h", "--help") else 2)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("orcmail needs a terminal")
+    if not os.path.exists(ORC):
+        sys.exit("orcmail needs orc. Install it first.")
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(App().main)
+    except KeyboardInterrupt:
+        pass
