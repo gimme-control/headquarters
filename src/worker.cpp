@@ -318,6 +318,7 @@ struct Attempt {
                      {"ORC_HOME", home},
                      {"ORC_ID", job["id"]},
                      {"ORC_AGENT", job["agent"]},
+                     {"ORC_MODEL", job["model"]},
                      {"ORC_BRANCH", job["branch"]},
                      {"ORC_PROJECT", lease.project},
                      {"ORC_MAIL", job["mail"]},
@@ -443,6 +444,14 @@ struct Attempt {
     if (!ready(true))
       return;
     auto args = cfg.cmd;
+    // The known agents all take --model. Other programs read ORC_MODEL.
+    const string program = fs::path(args.front()).filename();
+    if (!job["model"].empty() && (program == "claude" || program == "codex" || program == "opencode")) {
+      auto at = std::find_if(args.begin(), args.end(), [](const string &a) {
+        return a == "--" || a == "{prompt}" || a == "--prompt={prompt}";
+      });
+      args.insert(at, {"--model", job["model"]});
+    }
     for (auto &a : args)
       if (a == "{prompt}")
         a = job["prompt"];

@@ -591,6 +591,7 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
     state += ", waiting for your review";
   field("Status", state, status_sgr(status));
   field("Agent", clean(get(t, "agent"), false), "");
+  field("Model", clean(get(t, "model"), false), "");
   string machine = clean(machine_of(t), false);
   if (get(t, "worker").empty())
     machine = machine == "any" ? "first free worker" : "waiting for " + machine;
@@ -1474,10 +1475,12 @@ const std::vector<Command> &commands() {
        "  --local    do not use the server",
        "orc init"},
       {"run", "Start", "PROMPT", "Give an agent a job, in its own worktree and branch",
-       "orc run [--agent NAME] [--machine NAME] [--base COMMIT]\n"
+       "orc run [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT]\n"
        "        [--requires TAG,TAG] [--request-id KEY] [--private] PROMPT",
        "Uncommitted changes are not included. Put a prompt that starts with a dash after --.\n"
        "  --agent NAME       claude, codex, opencode or any agent a worker offers\n"
+       "  --model NAME       a model by the agent's own name for it, for example opus.\n"
+       "                     Without it the agent picks its default\n"
        "  --machine NAME     run on that machine, for example oracle or laptop\n"
        "  --base COMMIT      start from another commit or branch, not your current one\n"
        "  --requires TAGS    every tag must match the worker, for example gpu,cuda\n"

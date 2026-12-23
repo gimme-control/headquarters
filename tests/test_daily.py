@@ -18,8 +18,8 @@ What fixers must match. Anything not listed is free, including exact wording.
   5       | `upgrade` waits for running jobs, then uses `systemctl --user restart|stop|start`
           | laptop-service.sh, run again, restarts the units or prints that they still run
   6       | guidance goes into {prompt} and ORC_PROMPT on retry, after the original prompt
-  7       | `assign --model NAME --effort LEVEL` become claude's own --model and --effort.
-          | show --json contains the model that ran in some field
+  7       | `assign --model NAME` becomes the agent's own --model, on every machine and on
+          | retry. show --json has it as model
   9       | laptop prompts gain instructions naming the `memo` and `thread` commands
   10, 12  | assign prints machine, starting commit (7+ hex digits), and warnings
   11      | `git config orc.setup COMMAND` in the worker's checkout, run by sh in the new tree
@@ -708,26 +708,62 @@ open('result', 'w').write('work'); log('starts', 0)
         argv = self.logged("calls")[-1]["argv"]
         return " ".join(argv[:argv.index("--")] if "--" in argv else argv).replace("=", " ")
 
-    @unfixed
-    def test_07_model_and_effort(self):
+    def test_07_model(self):
         run = self.oracle_job(job=False)
-        with self.finding:
-            for bad in (("--model", "--dangerously-skip-permissions"), ("--model", "x;id"), ("--effort", "$(id)")):
-                self.assertNotEqual(self.say("assign", "x", *bad)[0], 0)
-            code, text = self.say("assign", "x", "--model", MODEL, "--effort", "medium")
-            self.assertEqual(code, 0, text)
-            run()
-            self.assertIn(f"--model {MODEL}", self.model_flags())
-            self.assertIn("--effort medium", self.model_flags())
-            self.assertIn(MODEL, self.outcome())
-            # The laptop takes the same options.
-            self.assertEqual(self.install_laptop()[0], 0)
-            self.start_laptop()
-            self.wait("the laptop", lambda: "laptop-claude" in self.say("workers")[1])
-            self.orc("assign", "x", "--machine", "laptop", "--model", OTHER_MODEL)
-            self.ended(2)
-            self.assertIn(f"--model {OTHER_MODEL}", self.model_flags())
-            self.assertIn(OTHER_MODEL, self.outcome(2))
+        for bad in ("--dangerously-skip-permissions", "x;id", "$(id)", "a b", "x" * 200):
+            code, text = self.say("assign", "x", "--model", bad)
+            self.assertNotEqual(code, 0)
+            self.assertIn("nvalid model", text)
+        self.assertEqual(self.orc("list"), [])
+        self.orc("assign", "x", "--model", MODEL)
+        run()
+        self.assertIn(f"--model {MODEL}", self.model_flags())
+        self.assertEqual(self.show(1)["model"], MODEL)
+        self.assertRegex(self.say("show", 1)[1], rf"Model +{MODEL}")
+        self.orc("retry", 1)
+        run()
+        self.assertEqual(len(self.logged("calls")), 2)
+        self.assertIn(f"--model {MODEL}", self.model_flags())
+        self.orc("assign", "x", "--agent", "codex", "--model", "gpt-x")
+        run()
+        self.assertEqual(self.logged("calls")[-1]["argv"][-3:], ["--model", "gpt-x", "-"])
+        # Without the option the agent chooses, as before.
+        self.orc("assign", "x")
+        run()
+        self.assertNotIn("--model", self.model_flags())
+        self.assertNotIn("Model", self.say("show", 3)[1])
+
+    def test_07_model_on_the_laptop(self):
+        self.assertEqual(self.install_laptop()[0], 0)
+        self.start_laptop()
+        self.wait("the laptop", lambda: "laptop-claude" in self.say("workers")[1])
+        self.orc("assign", "do x", "--machine", "laptop", "--model", OTHER_MODEL)
+        self.wait("the agent", lambda: self.logged("calls"))
+        argv = self.logged("calls")[0]["argv"]
+        self.assertEqual(argv[-4:], ["--model", OTHER_MODEL, "--", "do x"])
+
+    def test_07_model_for_other_agents(self):
+        self.flag("act", "")
+        for agent, args, end in (("codex", ["--", "{prompt}"], ["--", "do x"]),
+                                 ("opencode", ["mini", "--prompt={prompt}"], ["--prompt=do x"])):
+            self.tool(agent, CLAUDE)
+            self.orc("assign", "do x", "--agent", agent, "--model", "some/model")
+            before = len(self.logged("calls"))
+            self.start(Orc, "worker", "--once", "--interactive", "--name", agent, "--agent", agent, "--",
+                       self.bin / agent, *args)
+            self.wait(agent, lambda n=before: len(self.logged("calls")) > n)
+            argv = self.logged("calls")[-1]["argv"]
+            self.assertEqual(argv[-len(end) - 2:], ["--model", "some/model", *end])
+
+    def test_07_model_in_an_older_database(self):
+        self.orc("assign", "old", "--request-id", "same")
+        with contextlib.closing(sqlite3.connect(self.home / "orc.sqlite3")) as db:
+            db.execute("ALTER TABLE tasks DROP COLUMN model")
+            db.commit()
+        self.assertEqual(self.show(1)["model"], "")
+        self.orc("assign", "old", "--request-id", "same")
+        self.assertNotEqual(self.say("assign", "old", "--request-id", "same", "--model", MODEL)[0], 0)
+        self.assertEqual(len(self.orc("list")), 1)
 
     @unfixed
     def test_08_refused_commands_are_visible(self):

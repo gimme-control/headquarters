@@ -141,7 +141,7 @@ struct Session {
     else {
       std::cout << "Leave the session as usual, for example with /exit. Orc then saves your changes to " << t["branch"]
                 << "." << std::endl;
-      terminal({"bash", resume["script"], "_open", label, t["agent"], resume["session"]});
+      terminal({"bash", resume["script"], "_open", label, t["agent"], resume["session"], t["model"]});
     }
     const bool closed = close_session();
     fs::last_write_time(dir / "resume.env", fs::file_time_type::clock::now()); // the copy is kept from its last use

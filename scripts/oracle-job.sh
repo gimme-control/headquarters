@@ -70,13 +70,15 @@ _watch)
     sleep 1
   done
   exit 0 ;;
-_open) # LABEL AGENT SESSION: `orc attach` continues the conversation on this terminal.
+_open) # LABEL AGENT SESSION [MODEL]: `orc attach` continues the conversation on this terminal.
   use "$2" orc-open
   terminal=${TERM:-xterm}
   [[ $terminal =~ ^[A-Za-z0-9._+-]{1,64}$ ]] || terminal=xterm
+  model=()
+  if [[ -n ${5:-} ]]; then model=(--model "$5"); fi
   case $3 in
-    claude) as_agent run "$copy/work" claude --resume "$4" --strict-mcp-config ;;
-    codex) as_agent run "$copy/work" codex resume "$4" ;;
+    claude) as_agent run "$copy/work" claude --resume "$4" --strict-mcp-config "${model[@]}" ;;
+    codex) as_agent run "$copy/work" codex resume "${model[@]}" "$4" ;;
     *) exit 2 ;;
   esac
   exit ;;
@@ -99,13 +101,15 @@ if [[ -f ${self%/*}/maintenance.py ]]; then
 fi
 
 session=
+model=()
+if [[ -n ${ORC_MODEL:-} ]]; then model=(--model "$ORC_MODEL"); fi
 case $ORC_AGENT in
   claude)
     session=$(cat /proc/sys/kernel/random/uuid)
     # File edits are accepted. Anything that would ask is refused.
     cmd=(claude -p --permission-mode acceptEdits --permission-prompts none --strict-mcp-config
-      --session-id "$session" --output-format stream-json --verbose) ;;
-  codex) cmd=(codex exec --json --sandbox workspace-write --color never -) ;;
+      --session-id "$session" --output-format stream-json --verbose "${model[@]}") ;;
+  codex) cmd=(codex exec --json --sandbox workspace-write --color never "${model[@]}" -) ;;
   *) echo "Unknown agent $ORC_AGENT" >&2; exit 2 ;;
 esac
 # For `orc attach`. Orc's own file, so an agent cannot change what gets run. Written

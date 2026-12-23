@@ -48,7 +48,8 @@ orc merge 12                         # take it
 
 `orc help COMMAND` explains one command. `orc help --all` adds the rest.
 
-`run` takes `--agent claude` or `--agent codex`, and `--machine NAME` to choose where.
+`run` takes `--agent claude` or `--agent codex`, `--model NAME` such as `opus`, and
+`--machine NAME` to choose where. The model is passed to the agent as you type it.
 A job starts from your current commit, so commit your changes first. You do not have to
 push it anywhere. `merge` works or changes
 nothing, and never pushes.

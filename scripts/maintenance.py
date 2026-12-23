@@ -45,6 +45,9 @@ def repair_version(copy, binary, directory):
         if ref.execute("pragma user_version").fetchone() != (3,):
             raise ValueError("reference binary must use schema 3")
         expected = layout(ref)
+    # Copies from before --model lack this column. It is always added on its own.
+    if not copy.execute("SELECT 1 FROM pragma_table_info('tasks') WHERE name='model'").fetchone():
+        copy.execute("ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''")
     actual = layout(copy)
     # Optional performance indexes were introduced after the original v3.
     for index in ("task_history","queued_tasks","inbox_order","recent_failures"):

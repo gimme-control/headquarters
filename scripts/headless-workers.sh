@@ -15,10 +15,12 @@ if [[ ${1:-} == _job ]]; then
 ---
 You are working unattended. Orc commits your changes after exit. Do not push.
 Return a short final memo with your findings, evidence and open questions."
+  model=()
+  if [[ -n ${ORC_MODEL:-} ]]; then model=(--model "$ORC_MODEL"); fi
   case "$2" in
     claude) cmd=(claude -p --permission-mode acceptEdits --permission-prompts none
-                   --strict-mcp-config -- "$prompt") ;;
-    codex) cmd=(codex exec --sandbox workspace-write --color never -- "$prompt") ;;
+                   --strict-mcp-config "${model[@]}" -- "$prompt") ;;
+    codex) cmd=(codex exec --sandbox workspace-write --color never "${model[@]}" -- "$prompt") ;;
     *) exit 2 ;;
   esac
   rc=0

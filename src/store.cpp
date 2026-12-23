@@ -139,6 +139,9 @@ void migrate(DB &db) {
     )SQL");
   else
     require(v == "3", "unsupported database version " + v);
+  // Older v3 programs ignore this column, so going back to one stays safe.
+  if (db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name='model'").empty())
+    db.script("ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''");
   db.script(R"SQL(
     CREATE INDEX IF NOT EXISTS task_history ON tasks(project,id);
     CREATE INDEX IF NOT EXISTS queued_tasks ON tasks(project,id) WHERE status='queued';
@@ -159,7 +162,8 @@ DB &database() {
     // migration decisions are made after BEGIN IMMEDIATE in migrate().
     if (d->query("SELECT 1 FROM pragma_user_version WHERE user_version=3 AND "
                  "(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN "
-                 "('task_history','queued_tasks','inbox_order','recent_failures'))=4").empty())
+                 "('task_history','queued_tasks','inbox_order','recent_failures'))=4 AND "
+                 "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='model')").empty())
       migrate(*d);
     return d;
   }();
@@ -200,8 +204,16 @@ void commit(const string &s) {
               s.find_first_not_of("0123456789abcdef") == string::npos,
           "invalid commit");
 }
+// Passed on to the agent's own --model, so it must not look like another option.
+// Whether the model exists is for the agent to say.
+void model(const string &s) {
+  require(s.empty() || (s.size() <= 128 && std::isalnum(static_cast<unsigned char>(s.front())) &&
+                        s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                                            "._:/@[]-") == string::npos),
+          "invalid model: " + s);
+}
 const string view =
-    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,
+    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,t.model,
  r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status
  FROM tasks t LEFT JOIN runs r ON r.id=t.current )SQL";
 const string silent = "No contact with the worker. The job may still be running there and "
@@ -303,7 +315,7 @@ Rows claim(DB &db, Row &p, bool idle) {
     return {};
   p["cooling"] = cooling(db, p.at("project"), p.at("worker"));
   p.try_emplace("gpu_busy", "0");
-  auto jobs = q(R"SQL(SELECT id,prompt,base,agent,tags,policy FROM tasks INDEXED BY queued_tasks
+  auto jobs = q(R"SQL(SELECT id,prompt,base,agent,tags,policy,model FROM tasks INDEXED BY queued_tasks
  WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||agent||',')>0
  AND instr(','||:cooling||',',','||agent||',')=0
  AND (:gpu_busy!='1' OR (instr(','||tags||',',',gpu,')=0 AND instr(','||tags||',',',cuda,')=0))
@@ -384,6 +396,7 @@ Rows assign(DB &db, Row &p, const string &project) {
     p["agent"] = "claude";
   name(p.at("agent"));
   tags(p.at("tags"));
+  model(p["model"]);
   if (own) {
     require(p["agent"] == "claude" || p["agent"] == "codex",
             "Oracle runs claude or codex, name a machine for other agents");
@@ -403,7 +416,7 @@ Rows assign(DB &db, Row &p, const string &project) {
   if (!p["request_id"].empty()) {
     name(p["request_id"]);
     auto old = q(R"SQL(SELECT t.id,t.status,
-      t.policy=:policy AND t.prompt=:prompt AND t.agent=:agent AND t.tags=:tags AND t.private=:private
+      t.policy=:policy AND t.prompt=:prompt AND t.agent=:agent AND t.tags=:tags AND t.private=:private AND t.model=:model
         AND r.original_base=:base AS same
       FROM requests r JOIN tasks t ON t.id=r.task
       WHERE r.project=:project AND r.request_id=:request_id)SQL");
@@ -414,8 +427,8 @@ Rows assign(DB &db, Row &p, const string &project) {
       return old;
     }
   }
-  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted) "
-           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base) RETURNING id,status");
+  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted,model) "
+           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base,:model) RETURNING id,status");
   if (!p["request_id"].empty()) {
     p["id"] = created.front().at("id");
     q("INSERT INTO requests VALUES(:project,:request_id,:id,:base)");

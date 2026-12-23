@@ -257,6 +257,7 @@ int run(Args input) {
   };
   if (op == "assign") {
     p["agent"] = o.get("--agent", "default");
+    p["model"] = o.get("--model");
     p["machine"] = o.get("--machine");
     p["request_id"] = o.get("--request-id");
     p["tags"] = o.get("--requires");
