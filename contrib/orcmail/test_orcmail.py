@@ -128,14 +128,14 @@ class Screen(unittest.TestCase):
         self.job("Look around", '"$ORC_BIN" memo "Nothing odd"', other)
         self.sh(ORC, "run", "Still waiting")
         self.open()
-        s = self.see("Needs you", "Working", "Done", "Fix the parser", "Look around", "Still waiting", "1 needs you")
+        s = self.see("Inbox", "Working", "Done", "Fix the parser", "Look around", "Still waiting", "● online", gone=("need you", "needs you", "1 working"))
         self.assertLess(s.index("Fix the parser"), s.index("Still waiting"))
         self.assertLess(s.index("Still waiting"), s.index("Look around"))
         self.keys("Enter")
         s = self.see("All fixed", "Fix the parser", "with care", "1 file changed")
         self.assertEqual(s.count("All fixed"), 1)
         self.keys("q")
-        self.see("Needs you")
+        self.see("Inbox")
         self.keys("q")
         self.see("LEFT 0")
         self.assertEqual((self.tmp/"err").read_text(), "")
@@ -150,13 +150,16 @@ class Screen(unittest.TestCase):
     def test_opens_at_once_from_the_last_list_when_the_server_is_away(self):
         self.job("Remember me", "echo x > made")
         self.open()
-        self.see("Remember me", "1 needs you")
+        self.see("Remember me", "● online")
         self.keys("q")
         self.see("LEFT 0")
         self.tmux("kill-server")
         (self.tmp/"down").touch()
         self.open()
-        self.see("Remember me", "No route to host")
+        self.see("Remember me", "No route to host", "● offline", gone=("● online",))
+        (self.tmp/"down").unlink()
+        self.keys("u")
+        self.see("● online", gone=("No route to host", "● offline"))
 
     def test_small_and_odd_windows(self):
         self.job("雪"*80, "echo x > made")
@@ -166,7 +169,7 @@ class Screen(unittest.TestCase):
             self.tmux("resize-window", "-t", "m", "-x", w, "-y", h)
             time.sleep(.4)
             self.keys("Enter", "q", "j", "k")
-        self.see("Needs you", "雪")
+        self.see("Inbox", "雪")
 
     def test_long_list_scrolls(self):
         for n in range(1, 31):
@@ -198,7 +201,7 @@ class Screen(unittest.TestCase):
         self.keys("m")
         self.see("into main?")
         self.keys("y")
-        self.see("Merged job 1", gone=("Needs you",))
+        self.see("Merged job 1", gone=("Inbox",))
         self.assertTrue((self.repo/"made").exists())
 
     def test_failed_merge_is_explained(self):
@@ -220,7 +223,7 @@ class Screen(unittest.TestCase):
         self.keys("e")
         self.see("Close")
         self.keys("y")
-        self.see("Closed job 1", gone=("Needs you",))
+        self.see("Closed job 1", gone=("Inbox",))
         self.assertEqual(self.rows("show", 1)[0]["status"], "completed")
 
     def test_answer_an_agent_that_waits(self):
@@ -296,25 +299,25 @@ class Screen(unittest.TestCase):
         self.keys("d")
         self.see("+hello-made")
         self.keys("q")
-        self.see("Needs you")
+        self.see("Inbox")
         self.keys("o")
         self.see("said-this")
         self.keys("q")
-        self.see("Needs you")
+        self.see("Inbox")
 
     def test_what_changed_while_open_shows_up(self):
         self.open()
         self.see("No jobs yet")
         self.job("Fresh", "echo x > made")
         self.keys("u")
-        self.see("Fresh", "Needs you")
+        self.see("Fresh", "Inbox")
 
     # Speed and privacy
 
     def test_fast_and_private(self):
         self.job("Add it", "echo x > made")
         self.open()
-        self.see("Add it", "1 needs you")
+        self.see("Add it", "Inbox")
         self.keys("q")
         self.see("LEFT 0")
         self.tmux("kill-server")

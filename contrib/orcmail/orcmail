@@ -221,6 +221,7 @@ class App:
         self.drafts = load("drafts.json")
         self.stamp = cache.get("time", 0)
         self.errors, self.details = {}, {}
+        self.online = None  # not known until orc answers
         self.loading, self.last = 0, 0
         self.sel, self.place, self.touched = None, 0, False
         self.top, self.reading, self.scroll = 0, None, 0
@@ -274,6 +275,8 @@ class App:
                     self.details.pop((project, j["id"]), None)
             self.jobs[project] = new
             self.stamp = time.time()
+        if not error or len(self.errors) >= len(self.projects):
+            self.online = not error
         self.arrange()
         if not self.loading and not self.errors:
             save("cache.json", {"jobs": self.jobs, "time": self.stamp})
@@ -281,19 +284,17 @@ class App:
     # The list
 
     def arrange(self):
-        groups = {"Needs you": [], "Working": [], "Done": []}
+        groups = {"Inbox": [], "Working": [], "Done": []}
         for project, jobs in self.jobs.items():
             for j in jobs:
                 j["project"] = project
-                groups["Needs you" if j["status"] in NEEDS else "Working" if j["status"] in BUSY else "Done"].append(j)
+                groups["Inbox" if j["status"] in NEEDS else "Working" if j["status"] in BUSY else "Done"].append(j)
         self.list = []
         for name, jobs in groups.items():
             jobs.sort(key=lambda j: (NEEDS.get(j["status"], 9), -int(j.get("created") or 0), -int(j["id"])))
             if jobs:
                 self.list += [name, *jobs]
         self.order = [self.key(j) for j in self.list if isinstance(j, dict)]
-        self.needs = len(groups["Needs you"])
-        self.working = len(groups["Working"])
         if self.fresh in self.order:
             self.sel, self.fresh = self.fresh, None
         elif not self.touched and self.order:
@@ -366,10 +367,7 @@ class App:
             self.put(0, w - width(right) - 2, right, self.dim)
 
     def draw_list(self, room, w):
-        counts = [f"{self.needs} need{'s' if self.needs == 1 else ''} you"] if self.needs else []
-        counts += [f"{self.working} working"] if self.working else []
-        counts += ["offline" if self.errors else "checking" if self.loading else ""]
-        self.bar(w, "orcmail", "  ".join(c for c in counts if c))
+        self.bar(w, "orcmail", "")
         if not self.order:
             text = "Checking..." if self.loading else "No jobs yet. Press n to give an agent one."
             if not self.projects:
@@ -468,8 +466,12 @@ class App:
             text = "   ".join(f"{k} {v}" for k, v in keys)
             lines = [(text, self.dim)]
         self.footer = len(lines)
+        light = "" if self.online is None else "● online" if self.online else "● offline"
         for y, (text, attr) in enumerate(lines, h - len(lines)):
-            self.put(y, 1, text, attr)
+            last = light and y == h - 1 and w >= 30
+            self.put(y, 1, fit(text, w - width(light) - 4) if last else text, attr)
+            if last:
+                self.put(y, w - width(light) - 1, light, self.green if self.online else self.red)
 
     # Doing things
 
