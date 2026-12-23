@@ -103,7 +103,9 @@ def ago(stamp):
 
 
 def title(job):
-    return next((l.strip() for l in clean(job.get("prompt", "")).split("\n") if l.strip()), "(empty)")
+    """The first sentence of the task."""
+    line = next((l.strip() for l in clean(job.get("prompt", "")).split("\n") if l.strip()), "(empty)")
+    return line.split(". ")[0]
 
 
 def report(job):
@@ -449,7 +451,7 @@ class App:
             if you or body != report(j):
                 yield from section("You" if you else j.get("agent") or "Agent", body)
         rest = clean(j.get("prompt", "")).strip()
-        if "\n" in rest or width(rest) > w:
+        if rest != title(j):
             yield from section("Your task", rest)
 
     def foot(self, h, w):

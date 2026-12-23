@@ -45,6 +45,13 @@ class Text(unittest.TestCase):
         self.assertEqual(orcmail.report(dict(memo="Done", detail="kept")), "Done")
 
 
+class Title(unittest.TestCase):
+    def test_title_is_the_first_sentence(self):
+        for prompt, title in (("\n Fix it. Then test.\nMore", "Fix it"), ("Use v1.2 here", "Use v1.2 here"),
+                              ("Just this.", "Just this."), ("", "(empty)")):
+            self.assertEqual(orcmail.title(dict(prompt=prompt)), title)
+
+
 class Screen(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="orcmail-")
