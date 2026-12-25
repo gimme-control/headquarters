@@ -44,7 +44,7 @@ Environment=ORC_MIN_DISK_MIB=2048 ORC_MIN_FREE_MIB=1024
 Environment=ORC_MAX_LOAD=$(nproc)
 Environment=TERM=xterm-256color
 UMask=0077
-ExecStart=$bin worker --project $project $connect --name laptop-$role --agent $role $tags --concurrency 3 --machine-slots 9 --gpu-slots 1 -- /usr/bin/env bash $job
+ExecStart=$bin worker --project $project $connect --name laptop-$role --chats --agent $role $tags --concurrency 3 --machine-slots 9 --gpu-slots 1 -- /usr/bin/env bash $job
 Restart=always
 RestartSec=10
 TimeoutStopSec=60

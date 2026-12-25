@@ -58,7 +58,7 @@ Environment=ORACLE_UNIT=%n
 Environment=ORC_HOME=$state ORC_MACHINE_SLOTS=2
 Environment=ORC_JOB_TIMEOUT=7200 ORC_MIN_DISK_MIB=2048 ORC_MIN_FREE_MIB=768
 UMask=0077
-ExecStart=$orc worker --project $project --name oracle --agent claude,codex --concurrency 2 --drain --push -- bash $scripts/oracle-job.sh
+ExecStart=$orc worker --project $project --name oracle --chats --agent claude,codex --concurrency 2 --drain --push -- bash $scripts/oracle-job.sh
 KillMode=mixed
 TimeoutStopSec=20
 EOF

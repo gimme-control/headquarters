@@ -15,6 +15,35 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT/"scripts/maintenance.py"
 
 
+class CleanupPolicy(unittest.TestCase):
+    def test_invalid_cache_marker_does_not_authorize_removal(self):
+        import runpy
+
+        maintenance = runpy.run_path(str(TOOL))
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            folder = tree/"results"
+            folder.mkdir()
+            (folder/"model.pt").write_bytes(b"important")
+            tag = folder/"CACHEDIR.TAG"
+            tag.write_text("not a cache")
+            with self.assertRaises(maintenance["Keep"]):
+                maintenance["check_status"]("!! results/\0", tree)
+            tag.write_text("Signature: 8a477f597d28d172789f06886806bc55\n# cache")
+            maintenance["check_status"]("!! results/\0", tree)
+
+    def test_current_lost_attempt_is_not_finished(self):
+        import runpy
+
+        maintenance = runpy.run_path(str(TOOL))
+        state = ("lost", {"status": "lost", "finished": "1"})
+        for copy in (False, True):
+            with self.assertRaises(maintenance["Keep"]):
+                maintenance["check_final"](state, 1, copy)
+        # After a retry, the original attempt can be archived.
+        self.assertEqual(maintenance["check_final"](("completed", state[1]), 1), "completed")
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="orc test ")
@@ -134,6 +163,23 @@ class Laptop(Base):
         (tree/"cache.d/CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55")
         self.clean("--apply")
         self.assertFalse(tree.exists())
+
+    def test_attached_checkout_stays_until_the_session_closes(self):
+        import fcntl
+
+        tree = self.job("true")
+        # Attach locks the run directory even when its child is between processes.
+        fd = os.open(tree.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("open in orc attach", self.clean("--apply"))
+            self.assertTrue(tree.exists())
+            self.assertEqual(self.branches(), ["orc/"+tree.parent.name])
+        finally:
+            os.close(fd)
+        self.clean("--apply")
+        self.assertFalse(tree.exists())
+        self.assertEqual(self.branches(), [])
 
     def test_active_and_recent_jobs_stay(self):
         tree = self.job("true")

@@ -28,6 +28,13 @@ saved as the memo: plain text, what you did, the evidence, and any open question
 session=
 model=()
 if [[ -n ${ORC_MODEL:-} ]]; then model=(--model "$ORC_MODEL"); fi
+if [[ ${ORC_CHAT:-0} == 1 ]]; then
+  case $ORC_AGENT in
+    claude|codex) exec "$ORC_AGENT" "${model[@]}" ;;
+    opencode) exec opencode mini "${model[@]}" ;;
+    *) echo "Unknown agent $ORC_AGENT" >&2; exit 2 ;;
+  esac
+fi
 case $ORC_AGENT in
   claude)
     session=$(cat /proc/sys/kernel/random/uuid)

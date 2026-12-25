@@ -59,9 +59,14 @@ inline string name(string s) {
           "invalid name: " + s);
   return s;
 }
+inline string project_name(const string &s) {
+  // Project names also become individual directory and route components.
+  require(s != "." && s != "..", "invalid name: " + s);
+  return name(s);
+}
 inline Row build_info() {
   return {{"version", ORC_VERSION}, {"revision", ORC_REVISION}, {"protocol", "1"},
-          {"features", "machine,github,drain,events,tail,request_id,status,history_limit"}};
+          {"features", "machine,github,drain,events,tail,request_id,status,history_limit,chat"}};
 }
 struct Options {
   Args args, cmd;

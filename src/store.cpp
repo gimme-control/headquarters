@@ -223,9 +223,11 @@ void expire(DB &db) {
   auto lost = db.query(
       "UPDATE runs SET status='lost',detail='" + silent + "',"
       "finished=CAST(strftime('%s','now') AS INTEGER) WHERE status='running' AND expires<=CAST(strftime('%s','now') AS INTEGER) RETURNING task,id");
+  // The task already holds the exact open question. Never reconstruct it
+  // from message timestamps, which only have one-second precision.
   for (const auto &run : lost)
     db.query(
-        "UPDATE tasks SET status='lost',memo=CASE WHEN status='blocked' OR memo='' "
+        "UPDATE tasks SET status='lost',memo=CASE WHEN memo='' "
         "THEN '" + silent + "' ELSE memo END WHERE id=:task AND current=:id",
         run);
 }
@@ -315,8 +317,10 @@ Rows claim(DB &db, Row &p, bool idle) {
     return {};
   p["cooling"] = cooling(db, p.at("project"), p.at("worker"));
   p.try_emplace("gpu_busy", "0");
+  p.try_emplace("chats", "0");
   auto jobs = q(R"SQL(SELECT id,prompt,base,agent,tags,policy,model FROM tasks INDEXED BY queued_tasks
  WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||agent||',')>0
+ AND (policy!='chat' OR :chats='1')
  AND instr(','||:cooling||',',','||agent||',')=0
  AND (:gpu_busy!='1' OR (instr(','||tags||',',',gpu,')=0 AND instr(','||tags||',',',cuda,')=0))
  AND NOT EXISTS(SELECT 1 FROM json_each('["'||replace(tags,',','","')||'"]')
@@ -326,6 +330,8 @@ Rows claim(DB &db, Row &p, bool idle) {
   if (jobs.empty())
     return {};
   auto &j = jobs.front();
+  if (j["policy"] == "chat")
+    p["interactive"] = "1";
   p["id"] = j["id"];
   p["base"] = j["base"];
   j["token"] = p["token"] = nonce();
@@ -375,8 +381,10 @@ Rows supervise(DB &db, Row &p, const string &op, const string &run_status) {
   auto s = p.at("status");
   require(s == "failed" || s == "completed" || s == "review" || s == "blocked" || s == "stopped",
           "invalid outcome");
-  q(R"SQL(UPDATE tasks SET status=CASE WHEN status='stopping' THEN 'stopped' WHEN status='blocked' THEN 'blocked' ELSE :status END,
- memo=CASE WHEN explicit=0 THEN :detail ELSE memo END WHERE id=:id)SQL");
+  q(R"SQL(UPDATE tasks SET status=CASE WHEN status='stopping' THEN 'stopped'
+ WHEN status='blocked' AND :status NOT IN ('failed','stopped') THEN 'blocked' ELSE :status END,
+ memo=CASE WHEN explicit=0 OR (status='blocked' AND :status IN ('failed','stopped'))
+ THEN :detail ELSE memo END WHERE id=:id)SQL");
   return q("UPDATE runs SET status=(SELECT status FROM tasks WHERE "
            "id=:id),detail=:detail,finished=CAST(strftime('%s','now') AS INTEGER) WHERE id=:run RETURNING status");
 }
@@ -391,7 +399,12 @@ Rows assign(DB &db, Row &p, const string &project) {
   bool own = fs::is_regular_file(launcher(project)) && (machine.empty() || machine == "oracle");
   if (own)
     machine = "oracle";
-  p["policy"] = "submitted";
+  const bool chat = p.at("op") == "chat";
+  p["policy"] = chat ? "chat" : "submitted";
+  if (chat) {
+    p["private"] = "1";
+    p["prompt"] = "Chat" + (p["model"].empty() ? string{} : " with " + p["model"]);
+  }
   if (!machine.empty() && p["agent"] == "default")
     p["agent"] = "claude";
   name(p.at("agent"));
@@ -493,7 +506,7 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
     return {{{"project", project}}};
   }
   require(!q("SELECT 1 FROM projects WHERE name=:project").empty(), "unknown project, run orc init");
-  if (op == "assign")
+  if (op == "assign" || op == "chat")
     return assign(db, p, project);
   if (op == "workers") {
     auto workers = q(R"SQL(WITH capacity AS (
@@ -511,7 +524,17 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
       auto deferred = cooling(db, project, w.at("name"));
       if (!deferred.empty()) {
         w["deferred_agents"] = deferred;
-        if (w.at("agent") == deferred) {
+        // The worker's list is in registration order. The database returns
+        // sorted providers and can include a provider no longer offered.
+        std::istringstream offered(w.at("agent"));
+        const string cooling_now = "," + deferred + ",";
+        bool all_deferred = true;
+        for (string agent; std::getline(offered, agent, ',');)
+          if (cooling_now.find("," + agent + ",") == string::npos) {
+            all_deferred = false;
+            break;
+          }
+        if (all_deferred) {
           w["free"] = "0";
           w["state"] = "provider backoff";
         }
@@ -584,12 +607,18 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
       sql += desc ? " AND id<:cursor" : " AND id>:cursor";
     return q(sql + (desc ? " ORDER BY id DESC" : " ORDER BY id") + page);
   }
-  if (op == "runs")
+  if (op == "runs") {
+    // The human show view needs a single attempt, even after many retries.
+    const string selected = p["run"].empty() ? "" : " AND id=:run";
     return q("SELECT id,worker,branch,session,status,actual_base,started,finished,detail FROM runs WHERE "
-             "task=:id ORDER BY id" +
-             page);
+             "task=:id" + selected + " ORDER BY id" + page);
+  }
   if (op == "logs") {
-    number(p.at("after"), 0);
+    const auto &after = p.at("after");
+    long long cursor_id;
+    const auto end = after.data() + after.size();
+    auto [ptr, ec] = std::from_chars(after.data(), end, cursor_id);
+    require(ec == std::errc{} && ptr == end && cursor_id >= 0, "invalid number: " + after);
     if (p["run"].empty())
       p["run"] = task[0]["run"];
     require(!q("SELECT 1 FROM runs WHERE task=:id AND id=:run").empty(), "run not found");
@@ -619,12 +648,25 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
     return q("SELECT id,run,CASE typeof(chunk) WHEN 'blob' THEN lower(hex(chunk)) ELSE chunk END chunk "
              "FROM logs WHERE run=:run AND id>:after ORDER BY id LIMIT 32");
   }
+  // Closing a live chat stops its terminal. Never turn a stale merge acknowledgement into a stop.
+  if (op == "resolve" && task.front()["policy"] == "chat" && p["run"].empty() &&
+      (status == "queued" || status == "running" || status == "blocked"))
+    op = "stop";
   if (op == "block" || op == "resume" || op == "resolve" || op == "send" || op == "memo" ||
       op == "reply") {
     require(p.at("body").find_first_not_of(" \t\r\n") != string::npos, "empty message");
+    if (mail) {
+      // Messages can be read by other jobs in the project.
+      auto &body = p.at("body");
+      const auto &secret = p.at("token");
+      for (size_t pos = 0; (pos = body.find(secret, pos)) != string::npos; pos += secret.size())
+        body.replace(pos, secret.size(), secret.size(), '*');
+    }
     p["sender"] = p["token"].empty() ? "human" : "run-" + p["run"];
     if (op == "resolve") {
       require(status == "review", "not in review");
+      require(p["run"].empty() || p["run"] == task.front().at("run"),
+              "this job has another attempt, review it separately");
       q("UPDATE tasks SET status='completed',memo=:body,explicit=1 WHERE id=:id");
     }
     if (op == "block") {
@@ -765,6 +807,7 @@ Rows parse_rows(const string &s) {
 }
 Rows dispatch(Row req, const string &restricted_worker) {
   require(req.at("v") == "1", "unsupported protocol");
+  project_name(req.at("project"));
   for (auto &[key, value] : req)
     require(value.size() <= (key == "chunk" ? 2 * log_batch : 65536), "field too large");
   require(req["tags"].size() <= 1024, "too many tags");
@@ -797,7 +840,7 @@ Rows dispatch(Row req, const string &restricted_worker) {
     auto result = handle(db, req, restricted_worker, read);
     db.script("COMMIT");
     committed = true;
-    if ((op == "assign" || op == "retry") && !result.front().contains("replayed") &&
+    if ((op == "assign" || op == "chat" || op == "retry") && !result.front().contains("replayed") &&
         !launch(req.at("project"))) {
       result.front()["warning"] = "launcher failed, assignment queued";
       // Never turn a committed assignment into a failed response.

@@ -17,6 +17,42 @@ if len(sys.argv) > 1 and sys.argv[1].startswith("--sshd="):
 
 
 class OrcTest(unittest.TestCase):
+    def test_chat_routing_and_replay(self):
+        options = ("chat", "--agent", "codex", "--model", "gpt-test", "--request-id", "chat1")
+        self.orc(*options)
+        self.assertEqual(self.orc(*options)[0]["replayed"], "1")
+        self.orc("chat", "--model", "--bad", ok=False)
+        self.orc("chat", "unwanted prompt", ok=False)
+        self.orc("run", "ordinary", "--agent", "codex")
+        self.assertEqual(self.claim_job("codex")["id"], "2")
+        self.assertEqual(self.show(2)["interactive"], "0")
+        self.assertEqual(self.show()["status"], "queued")
+        chat = self.rpc("claim", worker="laptop-codex", agent="codex", tags="", slots="1",
+                        interactive="0", chats="1")[0]
+        self.assertEqual((chat["policy"], chat["model"]), ("chat", "gpt-test"))
+        self.assertEqual(self.show()["interactive"], "1")
+        self.orc("close", 1)
+        self.assertEqual(self.show()["status"], "stopping")
+
+    def test_chat_machine_and_queue(self):
+        self.rpc("claim", worker="laptop-claude", agent="claude", tags="", slots="1",
+                 interactive="0", chats="1")
+        self.orc("chat", "--machine", "laptop")
+        self.assertEqual(self.rpc("claim", worker="oracle", agent="claude", tags="", slots="1",
+                                  interactive="0", chats="1"), [])
+        self.assertEqual(self.show()["tags"], "@laptop")
+        self.orc("close", 1)
+        self.assertEqual(self.show()["status"], "stopped")
+        self.orc("run", "test")
+        self.orc("close", 2, ok=False)
+        self.assertEqual(self.show(2)["status"], "queued")
+
+    def test_chat_capability_does_not_change_headless_jobs(self):
+        self.orc("run", "ordinary", "--agent", "claude")
+        self.worker("import os; assert os.environ['ORC_CHAT']=='0'", "--agent", "claude", "--chats")
+        self.assertEqual(self.show()["status"], "completed")
+        self.assertEqual(self.show()["interactive"], "0")
+
     def test_concurrent_bootstrap(self):
         import sqlite3, threading
         for i in range(8):
@@ -1132,6 +1168,279 @@ open('result','w').write('ok')
         return json.loads(
             self.run_cmd(Orc, "serve", *opts, stdin=json.dumps(req) + "\n")
         )
+
+    def claim_job(self, agent="default", worker="node"):
+        return self.rpc("claim", worker=worker, agent=agent, tags="", slots="1", interactive="0")[0]
+
+    def test_restore_revokes_live_and_lost_leases(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.orc("assign", "active")
+        self.orc("assign", "disconnected")
+        self.orc("assign", "queued")
+        first, second = self.claim_job(), self.claim_job(worker="second")
+        with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
+            db.execute("UPDATE runs SET expires=0 WHERE id=?", (second["run"],))
+        self.assertEqual(self.show(2)["status"], "lost")
+        tool = Path(__file__).resolve().parents[1] / "scripts/maintenance.py"
+        copy, restored = self.home.parent / "copy", self.home.parent / "restored"
+        self.run_cmd(PY, tool, "backup", copy)
+        self.run_cmd(PY, tool, "--home", restored, "restore", copy)
+        self.env["ORC_HOME"] = str(restored)
+        for job, worker in ((first, "node"), (second, "second")):
+            auth = dict(worker=worker, token=job["token"])
+            self.assertIn("error", self.rpc("beat", **auth))
+            self.assertIn("error", self.rpc("finish", **auth, status="completed", detail="late"))
+            self.assertIn("error", self.rpc("memo", token=job["mail"], body="late"))
+            self.assertEqual(self.show(job["id"])["status"], "lost")
+        self.assertEqual(self.claim_job()["id"], "3")
+        self.env["ORC_HOME"] = str(self.home)
+        self.assertEqual(self.rpc("beat", token=first["token"], worker="node")[0]["status"], "running")
+
+    def test_mailbox_secret_is_masked_in_shared_messages(self):
+        self.orc("assign", "one")
+        self.orc("assign", "two")
+        job = self.claim_job()
+        token = job["mail"]
+        for operation, task in (("memo", "1"), ("reply", "2")):
+            self.rpc(operation, id=task, token=token, body=f"{token} printed twice {token}")
+            body = self.orc("thread", task)[0]["body"]
+            self.assertNotIn(token, body)
+            self.assertIn("printed twice", body)
+        self.assertNotIn(token, self.orc("inbox")[0]["memo"])
+
+    def test_invalid_kept_chunk_size_is_rejected_before_delivery(self):
+        self.check_invalid_result(unanswered="131073")
+
+    def test_incomplete_saved_result_does_not_kill_worker(self):
+        self.check_invalid_result(token=None)
+
+    def check_invalid_result(self, **override):
+        opts = self.transport("for line in sys.stdin: print('[]', flush=True)")
+        # No claims, only recovery. Invalid state must not reach the coordinator.
+        self.env["ORC_MIN_DISK_MIB"] = "2147483647"
+        session = "orc-1-1-" + "a"*20
+        folder = self.home / "runs" / session
+        folder.mkdir(parents=True)
+        saved = folder / "result"
+        row = dict(session=session, worker="node", project="demo", id="1", run="1",
+                   mail="m-test", token="lease", memo="", detail="ok", state="review",
+                   offset="0", unanswered="0")
+        row.update(override)
+        saved.write_text(json.dumps({key: val for key, val in row.items() if val is not None}))
+        result = subprocess.run([Orc, "worker", "--once", *opts, "--", "true"], env=self.env,
+                                cwd=self.repo, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("invalid", result.stderr.lower())
+        self.assertFalse((self.home / "connections").exists())
+        self.assertTrue(saved.exists())
+
+    def test_reconnect_keeps_exact_question(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.orc("assign", "wait")
+        job = self.claim_job()
+        self.orc("send", 1, "earlier note")
+        self.rpc("block", token=job["mail"], body="Can I proceed?")
+        self.orc("send", 1, "later note")
+        # Three messages within one second. Neither surrounding note is the question.
+        with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET created=(SELECT created FROM events WHERE kind='blocked')")
+            db.execute("UPDATE runs SET expires=0")
+        for _ in range(2):
+            self.assertEqual(self.show()["status"], "lost")
+            self.assertEqual(self.rpc("beat", token=job["token"], worker="node")[0]["status"], "blocked")
+            self.assertEqual(self.show()["memo"], "Can I proceed?")
+            with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
+                db.execute("UPDATE runs SET expires=0")
+
+    def test_failed_block_keeps_history_and_reports_failure(self):
+        self.orc("assign", "wait")
+        job = self.claim_job()
+        self.rpc("block", token=job["mail"], body="May I?")
+        done = dict(token=job["token"], worker="node", status="failed", detail="job timeout")
+        for _ in range(2):
+            self.assertEqual(self.rpc("finish", **done)[0]["status"], "failed")
+        self.assertEqual(self.show()["status"], "failed")
+        self.assertEqual(self.show()["memo"], "job timeout")
+        self.assertEqual(self.orc("thread", 1)[0]["body"], "May I?")
+
+    def test_backoff_for_all_agents_in_any_order(self):
+        for agent in ("codex", "claude"):
+            self.orc("assign", "run", "--agent", agent)
+            job = self.claim_job("codex,claude")
+            self.rpc("finish", token=job["token"], worker="node", status="failed",
+                     detail="exit 1: provider rate limit, wait before retry")
+            row = self.orc("workers")[0]
+            self.assertEqual(row["free"], "1" if agent == "codex" else "0")
+        self.assertEqual(row["state"], "provider backoff")
+
+    def test_project_path_components_rejected(self):
+        for project in (".", ".."):
+            self.assertIn("error", self.rpc("init", project=project))
+            self.orc("context", "--project", project, ok=False)
+        self.orc("init", "", ok=False)
+
+    def test_explicit_project_cannot_mix_unrelated_repos(self):
+        other = self.repo.parent / "other"
+        self.git("init", "-qb", "main", other)
+        self.git("-C", other, "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                 "commit", "-q", "--allow-empty", "-m", "different root")
+        self.repo = other
+        self.orc("init", "second")
+        self.orc("assign", "wrong repo", "--project", "demo", ok=False)
+        self.orc("init", "--project", "demo", ok=False)
+        self.assertEqual(self.orc("context")[0]["project"], "second")
+        self.assertEqual(self.orc("list", "--project", "demo"), [])
+
+    def review_job(self):
+        self.orc("assign", "review this")
+        job = self.claim_job()
+        self.git("checkout", "-qb", job["branch"])
+        (self.repo / "result").write_text("from job")
+        self.git("add", "result")
+        self.git("commit", "-qm", "result")
+        self.git("checkout", "-q", "main")
+        self.rpc("finish", token=job["token"], worker="node", status="review", detail="ready")
+        return job
+
+    def test_merge_preserves_ignored_files(self):
+        self.review_job()
+        (self.repo / ".git/info/exclude").write_text("result\n")
+        result = self.repo / "result"
+        result.write_text("local data")
+        head = self.git("rev-parse", "HEAD")
+        self.run_cmd(Orc, "merge", "1", ok=False)
+        self.assertEqual(result.read_text(), "local data")
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.show()["status"], "review")
+
+    def test_merge_preserves_ignored_directory(self):
+        self.review_job()
+        (self.repo / ".git/info/exclude").write_text("result/\n")
+        directory = self.repo / "result"
+        directory.mkdir()
+        (directory / "keep").write_text("local data")
+        self.run_cmd(Orc, "merge", "1", ok=False)
+        self.assertEqual((directory / "keep").read_text(), "local data")
+        self.assertEqual(self.show()["status"], "review")
+
+    def test_merge_allows_unrelated_ignored_files_from_subdirectory(self):
+        self.review_job()
+        (self.repo / ".git/info/exclude").write_text("scratch/\n")
+        self.repo = self.repo / "scratch"
+        self.repo.mkdir()
+        (self.repo / "keep").write_text("local data")
+        self.run_cmd(Orc, "merge", "1")
+        self.assertEqual((self.repo / "keep").read_text(), "local data")
+        self.assertEqual((self.repo.parent / "result").read_text(), "from job")
+
+    def test_resolve_cannot_close_a_new_attempt_after_merge(self):
+        first = self.review_job()
+        self.orc("retry", 1)
+        second = self.claim_job()
+        self.rpc("finish", token=second["token"], worker="node", status="review", detail="ready")
+        self.assertIn("error", self.rpc("resolve", id="1", run=first["run"], body="stale"))
+        self.assertEqual(self.show()["status"], "review")
+        self.assertEqual(self.orc("thread", 1), [])
+        self.orc("resolve", 1, "accepted")
+        self.assertEqual(self.show()["status"], "completed")
+
+    def test_gc_preserves_log_offsets_of_reconnectable_run(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.orc("assign", "still working")
+        job = self.claim_job()
+        auth = dict(worker="node", token=job["token"])
+        self.rpc("beat", **auth, chunk="6162", offset="0")
+        with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
+            db.execute("UPDATE runs SET expires=0")
+        self.assertEqual(self.show()["status"], "lost")
+        with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
+            db.execute("UPDATE runs SET finished=1")
+        tool = Path(__file__).resolve().parents[1] / "scripts/maintenance.py"
+        self.run_cmd(PY, tool, "gc", "--unresolved-logs", "--archive", self.home.parent / "old")
+        self.assertEqual(self.rpc("beat", **auth, chunk="63", offset="2"), [{"status": "running"}])
+        self.assertEqual(self.run_cmd(Orc, "logs", "1"), "abc")
+
+    def test_show_finds_current_run_after_many_retries(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.orc("assign", "retry")
+        with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
+            db.executemany("INSERT INTO runs(task,worker,status) VALUES(1,'local','failed')",
+                           [()] * 1200)
+        job = self.claim_job()
+        self.assertEqual(job["run"], "1201")
+        self.assertIn("running for", self.run_cmd(Orc, "show", "1"))
+        self.assertEqual(len(self.orc("runs", 1)), 1201)
+
+    def test_log_cursor_after_large_rowid(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.orc("assign", "stream")
+        job = self.claim_job()
+        with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
+            db.executemany("INSERT INTO logs(id,run,chunk,offset) VALUES(?,?,?,?)",
+                           [(2**31+i, job["run"], b"x", i) for i in range(33)])
+        self.assertEqual(self.run_cmd(Orc, "logs", "1"), "x"*33)
+
+    def test_agent_log_preserves_valid_memo_after_malformed_events(self):
+        script = Path(__file__).resolve().parents[1] / "scripts/agent-log.py"
+        memo, session = self.home / "memo", self.home / "resume.env"
+        events = [
+            {"type": "thread.started", "thread_id": "a"*32},
+            {"type": "text", "part": {"text": "good\0answer"}},
+            {"type": "text", "part": {"text": {"unexpected": "object"}}},
+        ]
+        self.run_cmd(PY, script, memo, session, stdin="".join(json.dumps(e)+"\n" for e in events))
+        self.assertEqual(memo.read_bytes(), b"goodanswer")
+        self.assertEqual(session.read_text(), "session=" + "a"*32 + "\n")
+
+    def test_agent_log_raw_tail_is_bounded_utf8(self):
+        script = Path(__file__).resolve().parents[1] / "scripts/agent-log.py"
+        memo = self.home / "memo"
+        text = "first\n" + ("\u2603\n" * 18000) + "end"
+        subprocess.run([PY, script, memo, self.home / "resume.env"], input=text.encode(), env=self.env,
+                       cwd=self.repo, stdout=subprocess.DEVNULL, check=True, timeout=15)
+        self.assertEqual(memo.read_text(encoding="utf8"), text.encode()[-60000:].decode("utf8", "ignore"))
+
+    def test_merge_never_aborts_an_existing_merge(self):
+        self.review_job()
+        self.git("checkout", "-qb", "other")
+        self.git("commit", "-q", "--allow-empty", "-m", "empty")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "--no-ff", "--no-commit", "other")
+        before = self.git("rev-parse", "--verify", "MERGE_HEAD")
+        self.run_cmd(Orc, "merge", "1", ok=False)
+        self.assertEqual(self.git("rev-parse", "--verify", "MERGE_HEAD"), before)
+        self.assertEqual(self.show()["status"], "review")
+
+    def test_review_uses_job_branch_even_if_tag_has_same_name(self):
+        job = self.review_job()
+        self.git("tag", job["branch"], "HEAD")
+        self.assertIn("+from job", self.run_cmd(Orc, "diff", "1"))
+        self.run_cmd(Orc, "merge", "1")
+        self.assertEqual((self.repo / "result").read_text(), "from job")
+        self.assertEqual(self.show()["status"], "completed")
+
+    def test_merge_conflict_rolls_back_only_orc_merge(self):
+        self.review_job()
+        (self.repo / "result").write_text("my work")
+        self.git("add", "result")
+        self.git("commit", "-qm", "mine")
+        head = self.git("rev-parse", "HEAD")
+        self.run_cmd(Orc, "merge", "1", ok=False)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertFalse((self.repo / ".git/MERGE_HEAD").exists())
+        self.assertEqual((self.repo / "result").read_text(), "my work")
+        self.assertEqual(self.show()["status"], "review")
 
     def test_protocol(self):
         import sqlite3

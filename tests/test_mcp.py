@@ -71,6 +71,28 @@ class Client:
 
 
 class MCPTest(unittest.TestCase):
+    def test_stderr_is_drained_with_bounded_memory(self):
+        import runpy
+        import tracemalloc
+
+        adapter = runpy.run_path(SERVER)
+        client = adapter["Orc"](sys.executable, self.repo, self.home)
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(adapter["ToolError"], "^first failure"):
+                client.run("-c", "import sys; sys.stderr.write('first failure' + 'x'*8000000); sys.exit(1)")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 2_000_000)
+
+    def test_invalid_unicode_is_rejected_before_starting_orc(self):
+        import runpy
+
+        adapter = runpy.run_path(SERVER)
+        with self.assertRaises(adapter["ToolError"]):
+            adapter["validate"]("assign", {"prompt": "invalid\ud800"})
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="orc mcp ")
         self.addCleanup(tmp.cleanup)

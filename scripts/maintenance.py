@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, ExitStack
 
 
 def verify(db):
@@ -75,8 +75,10 @@ def snapshot(source, target, restore=False, repair=None):
                 if repair:
                     repair_version(dst, repair, Path(tmp))
                 if restore:
-                    # A restored lease must never authorize the old process.
+                    # Normal expiry permits a disconnected worker to reconnect.
+                    # A restored queue must not accept the original credentials.
                     with dst:
+                        dst.execute("UPDATE runs SET token=NULL, mail=NULL WHERE status IN ('running','lost')")
                         dst.execute("UPDATE runs SET expires=0 WHERE status='running'")
                         dst.execute("UPDATE workers SET seen=0")
                     dst.execute("PRAGMA journal_mode=WAL")
@@ -163,6 +165,8 @@ def check_final(state, days, copy=False, used=0):
     # A review needs the branch. The Oracle copy is only for reopening the job.
     if status == "review" and not copy:
         raise Keep("waiting for your review, merge or close it first")
+    if status == "lost" and run["status"] == "lost":
+        raise Keep("worker may reconnect, retry or stop the job first")
     if status not in ("completed", "failed", "stopped", "lost", "review") or run["status"] == "running":
         raise Keep(f"job is {status}")
     age = max(0, time.time() - max(used, int(run["finished"] or time.time())))/86400
@@ -172,12 +176,27 @@ def check_final(state, days, copy=False, used=0):
     return status
 
 
+CACHE_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
+def cache_directory(path):
+    if path.is_symlink():
+        return False
+    if (path/"CMakeCache.txt").is_file():
+        return True
+    tag = path/"CACHEDIR.TAG"
+    if tag.is_symlink() or not tag.is_file():
+        return False
+    with tag.open("rb") as f:
+        return f.read(len(CACHE_SIGNATURE)) == CACHE_SIGNATURE
+
+
 def check_status(output, tree=None):
     """Refuse on anything that is not committed, apart from caches."""
     def cache(name):
         path = Path(name)
         return path.suffix == ".pyc" or any(
-            p.name in CACHES or tree and ((tree/p/"CACHEDIR.TAG").is_file() or (tree/p/"CMakeCache.txt").is_file())
+            p.name in CACHES or tree and cache_directory(tree/p)
             for p in (path, *list(path.parents)[:-1]))
     entries = [e for e in output.split("\0") if e]
     if any(not e.startswith("!! ") for e in entries):
@@ -287,6 +306,16 @@ def check_copy(copy, repo):
     return int(size)
 
 
+def lock_run(run, stack):
+    """Share orc attach's directory lock through both inspection and removal."""
+    fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    stack.callback(os.close, fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Keep("open in orc attach")
+
+
 def clean(home, days, apply, binary, copies=False):
     """Remove finished checkouts, merged branches and old Oracle copies, or only
     the copies. Every commit stays reachable from a branch."""
@@ -354,22 +383,17 @@ def clean(home, days, apply, binary, copies=False):
             copies = True
     for label in filter(LABEL.fullmatch, names):
         run = home/"runs"/label
-        held = os.open(run, os.O_RDONLY) if run.is_dir() else None
         def copy_check():
-            try:  # `orc attach` locks the run folder while a copy is open
-                if held is not None:
-                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise Keep("open in orc attach")
+            if run.is_dir():
+                lock_run(run, locks)
             repo = next((r for r in repos if state(r, label)), None)
             record = run/"resume.env"  # attach renews its time
             why = check_final(repo and state(repo, label), days, True, record.exists() and record.stat().st_mtime)
             return why+", everything saved", check_copy(jobs/label, repo)
-        if not attempt(jobs/label, copy_check, lambda: call(
-                "sudo", "-n", "-u", "orc-agent", "rm", "-rf", "--one-file-system", "--", jobs/label)):
-            left.add(label)
-        if held is not None:
-            os.close(held)
+        with ExitStack() as locks:
+            if not attempt(jobs/label, copy_check, lambda: call(
+                    "sudo", "-n", "-u", "orc-agent", "rm", "-rf", "--one-file-system", "--", jobs/label)):
+                left.add(label)
 
     for repo, labels in {} if copies else repos.items():
         try:
@@ -387,16 +411,20 @@ def clean(home, days, apply, binary, copies=False):
                 continue
             def tree_check():
                 why = check_final(state(repo, label), days)
+                lock_run(tree.parent, locks)
                 check_tree(tree)
                 return why+", commits stay on their branch", disk(tree)
-            if tree and attempt(tree, tree_check, lambda: git(repo, "worktree", "remove", tree)):
-                removed.add(str(tree))
             def branch_check():
                 check_final(state(repo, label), days)
                 return "merged into "+check_branch(repo, ref, refs, removed), 0
-            # The old value makes deletion fail if the branch moved meanwhile.
-            if label in tips:
-                attempt("branch orc/"+label, branch_check, lambda: git(repo, "update-ref", "-d", ref, tips[label]))
+            with ExitStack() as locks:
+                if tree:
+                    if not attempt(tree, tree_check, lambda: git(repo, "worktree", "remove", tree)):
+                        continue
+                    removed.add(str(tree))
+                # The old value makes deletion fail if the branch moved meanwhile.
+                if label in tips:
+                    attempt("branch orc/"+label, branch_check, lambda: git(repo, "update-ref", "-d", ref, tips[label]))
     print(f"{'Freed' if apply else 'Would free'} {freed/2**20:.1f} MiB."
           + ("" if apply else " Nothing was removed."))
     if problems:
@@ -543,8 +571,11 @@ def main():
         eligible = """SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task
             WHERE t.status='completed' AND r.status!='running' AND r.finished<?"""
         if args.unresolved_logs:
+            # A disconnected worker resumes at its last acknowledged byte.
+            # Removing that prefix makes every future upload fail.
             eligible = """SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task
                 WHERE r.status IN ('completed','failed','lost','stopped','review')
+                  AND NOT (r.status='lost' AND t.current IS r.id AND r.token IS NOT NULL)
                   AND t.status IN ('completed','failed','lost','stopped','review') AND r.finished<?"""
         clause = " FROM logs WHERE run IN (" + eligible + ")"
         count, upper = con.execute("SELECT count(*),max(id)"+clause, (cutoff,)).fetchone()

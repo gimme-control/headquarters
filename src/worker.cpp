@@ -184,6 +184,7 @@ string status_name(Outcome s) {
 struct Attempt {
   const Config &cfg;
   Row job;
+  const bool chat;
   Client lease;
   fs::path dir, tree, log;
   std::atomic_bool cancelled = false;
@@ -199,8 +200,8 @@ struct Attempt {
   string detail;
   std::unique_ptr<Turns> turns;
   Attempt(const Config &c, Row row)
-      : cfg(c), job(std::move(row)), lease(c.client), dir(home / "runs" / job.at("session")),
-        tree(dir / "work"), log(dir / "output") {
+      : cfg(c), job(std::move(row)), chat(job["policy"] == "chat"), lease(c.client),
+        dir(home / "runs" / job.at("session")), tree(dir / "work"), log(dir / "output") {
     lease.token = job.at("token");
     lease.worker = c.claim.at("worker");
   }
@@ -288,7 +289,7 @@ struct Attempt {
     if (pause != blocked && !stop()) {
       if (child)
         child->pause(pause);
-      if (cfg.interactive) {
+      if (cfg.interactive || chat) {
         if (pause)
           require(bool(std::ofstream(dir / "paused")), "cannot pause terminal");
         else
@@ -312,7 +313,7 @@ struct Attempt {
     return false;
   }
   int command(Args args, bool tty, fs::path output) {
-    Capture capture(output, cfg.log_limit);
+    Capture capture(output, chat ? 0 : cfg.log_limit);
     int rc = supervise_command(args, tty, output, capture);
     capture.finish();
     capture.check();
@@ -339,12 +340,13 @@ struct Attempt {
                      {"ORC_HOME", home},
                      {"ORC_ID", job["id"]},
                      {"ORC_AGENT", job["agent"]},
+                     {"ORC_CHAT", chat ? "1" : "0"},
                      {"ORC_MODEL", job["model"]},
                      {"ORC_BRANCH", job["branch"]},
                      {"ORC_PROJECT", lease.project},
                      {"ORC_MAIL", job["mail"]},
                      {"ORC_CONNECT", cfg.mailbox},
-                     {"ORC_PROMPT", job["prompt"]},
+                     {"ORC_PROMPT", chat ? "" : job["prompt"]},
                      {"ORC_RUN", job["run"]}};
     auto argv = args;
     if (tty && turns)
@@ -388,9 +390,11 @@ struct Attempt {
                     tree, vars, dir / "tmux");
       require(start.wait() == 0, "tmux startup failed");
       session.label = label;
-      require(!exec(tmux(label, {"pipe-pane", "-t", "=" + label + ":0.0", "cat > \"$ORC_OUTPUT\""}))
-                   .code,
-              "tmux recording failed");
+      // A long-lived chat is watched via tmux. Do not archive every terminal redraw.
+      if (!chat)
+        require(!exec(tmux(label, {"pipe-pane", "-t", "=" + label + ":0.0", "cat > \"$ORC_OUTPUT\""}))
+                     .code,
+                "tmux recording failed");
       std::ofstream(dir / "ready").put('1');
     } else {
       std::lock_guard lock(control);
@@ -416,7 +420,7 @@ struct Attempt {
         std::ifstream(dir / "done") >> code;
         if (code >= 0) {
           // Let pipe-pane drain the last PTY bytes before destroying its server.
-          for (int i = 0; i < 100 && !stop(); ++i) {
+          for (int i = 0; !chat && i < 100 && !stop(); ++i) {
             if (checked(tmux(label, {"display-message", "-p", "#{pane_pipe}"})) == "0")
               break;
             std::this_thread::sleep_for(10ms);
@@ -448,7 +452,7 @@ struct Attempt {
             }
           }
         }
-        next = Clock::now() + 1s;
+        next = Clock::now() + (chat ? 5s : 1s);
       }
       std::this_thread::sleep_for(delay);
       delay = std::min(delay * 2, 100ms);
@@ -479,12 +483,12 @@ struct Attempt {
     }
     for (auto &a : args)
       if (a == "{prompt}")
-        a = job["prompt"];
+        a = chat ? "" : job["prompt"];
       else if (a == "--prompt={prompt}")
-        a = "--prompt=" + job["prompt"];
-    if (!cfg.finish.empty())
+        a = "--prompt=" + (chat ? "" : job["prompt"]);
+    if (!chat && !cfg.finish.empty())
       turns = std::make_unique<Turns>(cfg.finish, dir, job["prompt"]);
-    int rc = command(args, cfg.interactive, log);
+    int rc = command(args, cfg.interactive || chat, log);
     stream(true);
     if (turns) {
       turns->poll();
@@ -531,7 +535,7 @@ struct Attempt {
     }
     if (question)
       detail = "ended with a question, " + detail;
-    if (question || !cfg.merge || !ready())
+    if (chat || question || !cfg.merge || !ready())
       return;
     require(!cfg.check.empty(), "no check configured");
     require(clean(tree), "dirty candidate");
@@ -598,21 +602,22 @@ struct Attempt {
   }
   void run() {
     fs::create_directories(dir);
-    const auto deadline = Clock::now() + std::chrono::seconds(cfg.timeout);
+    const int timeout = chat ? 0 : cfg.timeout;
+    const auto deadline = Clock::now() + std::chrono::seconds(timeout);
     std::jthread monitor([&](std::stop_token token) {
       std::mutex mutex;
       std::unique_lock lock(mutex);
       std::condition_variable_any wake;
       while (!token.stop_requested()) {
         auto next = Clock::now() + (lease.host.empty() ? 1s : 4s);
-        wake.wait_until(lock, token, cfg.timeout ? std::min(deadline, next) : next, [] { return false; });
+        wake.wait_until(lock, token, timeout ? std::min(deadline, next) : next, [] { return false; });
         if (token.stop_requested())
           return;
         if (quitting) {
           cancelled = true;
           return;
         }
-        if (cfg.timeout && Clock::now() >= deadline) {
+        if (timeout && Clock::now() >= deadline) {
           timed_out = true;
           cancelled = true;
           return;
@@ -718,8 +723,12 @@ std::vector<Row> kept_results(const Config &cfg) {
     try {
       auto row = parse(string(std::istreambuf_iterator<char>(file), {}));
       if (row.at("project") == cfg.client.project && row.at("worker") == cfg.claim.at("worker") &&
-          run.path().filename() == row.at("session"))
+          run.path().filename() == row.at("session")) {
+        // Validate before constructing an Attempt on the delivery thread.
+        for (auto key : {"id", "run", "mail", "token"})
+          require(row.contains(key) && !row.at(key).empty(), "invalid saved result");
         found.push_back(std::move(row));
+      }
     } catch (const std::exception &e) {
       std::cerr << "worker: unreadable result in " << run.path() << ": " << e.what() << '\n';
     }
@@ -735,7 +744,8 @@ void deliver_kept(const Config &cfg, const std::vector<Row> &results, bool patie
       old.detail = row.at("detail");
       old.memo = row.at("memo");
       old.offset = std::stoull(row.at("offset"));
-      old.unanswered = std::stoull(row.at("unanswered"));
+      // This is passed directly to read() on a fixed-size upload buffer.
+      old.unanswered = size_t(number(row.at("unanswered"), 0, int(log_batch)));
       old.deliver(row.at("state"), patient);
     } catch (const Superseded &) {
       old.note("result not needed any more, the work stays on its branch");
@@ -857,6 +867,7 @@ void worker(Client c, Options o) {
                {"tags", o.get("--tags")},
                {"slots", to_string(slots)},
                {"interactive", cfg.interactive ? "1" : "0"},
+               {"chats", o.flag("--chats") ? "1" : "0"},
                {"host", o.get("--host")}};
   auto check = o.get("--check");
   if (!check.empty()) {

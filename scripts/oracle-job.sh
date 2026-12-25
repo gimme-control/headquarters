@@ -27,7 +27,8 @@ as_agent() { # STEP DIRECTORY PROGRAM ARGS...
   local how=(--wait --pipe)
   if [[ $step == run ]]; then writable=$agent_home; fi
   if [[ $step == run && -n ${terminal:-} ]]; then
-    how=(--pty -p RuntimeMaxSec=12h --setenv=TERM="$terminal" --setenv=LANG=C.UTF-8)
+    how=(--pty --setenv=TERM="$terminal" --setenv=LANG=C.UTF-8)
+    if [[ ${ORC_CHAT:-0} != 1 ]]; then how+=(-p RuntimeMaxSec=12h); fi
   fi
   # ORACLE_UNIT is the worker's own unit. Its end must also end the job.
   if [[ -n ${ORACLE_UNIT:-} ]]; then how+=(-p BindsTo="$ORACLE_UNIT" -p After="$ORACLE_UNIT"); fi
@@ -103,17 +104,20 @@ fi
 session=
 model=()
 if [[ -n ${ORC_MODEL:-} ]]; then model=(--model "$ORC_MODEL"); fi
-case $ORC_AGENT in
-  claude)
+case ${ORC_CHAT:-0}:$ORC_AGENT in
+  1:claude|1:codex)
+    terminal=${TERM:-xterm}
+    cmd=("$ORC_AGENT" "${model[@]}")
+    if [[ $ORC_AGENT == claude ]]; then cmd+=(--strict-mcp-config); fi ;;
+  0:claude)
     session=$(cat /proc/sys/kernel/random/uuid)
     # File edits are accepted. Anything that would ask is refused.
     cmd=(claude -p --permission-mode acceptEdits --permission-prompts none --strict-mcp-config
       --session-id "$session" --output-format stream-json --verbose "${model[@]}") ;;
-  codex) cmd=(codex exec --json --sandbox workspace-write --color never "${model[@]}" -) ;;
+  0:codex) cmd=(codex exec --json --sandbox workspace-write --color never "${model[@]}" -) ;;
   *) echo "Unknown agent $ORC_AGENT" >&2; exit 2 ;;
 esac
-# For `orc attach`. Orc's own file, so an agent cannot change what gets run. Written
-# before the copy exists, so a stopped job can be reopened too.
+# For attach and recovery. Only Orc writes this file.
 printf '%s\n' "script=$self" "agent=$ORC_AGENT" "session=$session" > "$out/resume.env"
 
 sudo -n -u orc-agent mkdir -m 700 -- "$copy"
@@ -128,18 +132,22 @@ git bundle create -q - "refs/heads/$ORC_BRANCH" | as_agent copy "$copy" bash -c 
 printf 'checkout_seconds=%s\n' "$((SECONDS-started))" >&2
 
 rc=0
-# Both print problems on stderr. Stdout carries the events.
-as_agent run "$copy/work" "${cmd[@]}" <<<"$ORC_PROMPT
+if [[ ${ORC_CHAT:-0} == 1 ]]; then
+  as_agent run "$copy/work" "${cmd[@]}" || rc=$?
+else
+  # Both print problems on stderr. Stdout carries the events.
+  as_agent run "$copy/work" "${cmd[@]}" <<<"$ORC_PROMPT
 
 ---
 You are running unattended in a fresh Git clone. Nobody can answer questions or
 approve actions. If something is refused, do not work around it, say so. Orc
 commits your file changes when you exit, so do not commit or push. Your final message is
 saved as the memo: plain text, what you did, the evidence, and any open question." \
-  | python3 "${self%/*}/agent-log.py" "$out/memo" "$out/resume.env" || rc=$?
+    | python3 "${self%/*}/agent-log.py" "$out/memo" "$out/resume.env" || rc=$?
 
-memo=$(iconv -c -f utf-8 -t utf-8 "$out/memo" || true)
-[[ -z ${memo//[[:space:]]/} ]] || "$ORC_BIN" memo -- "$memo"
+  memo=$(iconv -c -f utf-8 -t utf-8 "$out/memo" || true)
+  [[ -z ${memo//[[:space:]]/} ]] || "$ORC_BIN" memo -- "$memo"
+fi
 
 changes "$base" > "$out/patch"
 [[ ! -s $out/patch ]] || git apply --index --whitespace=nowarn "$out/patch"

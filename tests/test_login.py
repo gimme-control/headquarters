@@ -338,6 +338,24 @@ esac''')
         (self.tmp/"down").unlink()
         self.assertEqual(self.rows("log"), [])
 
+    def test_chat_uses_live_oracle_terminal(self):
+        self.ready()
+        self.assertIn("--chats", (self.server/"etc/orc-worker-My-App@.service").read_text())
+        self.rows("chat", "--model", "opus")
+        request = dict(v="1", op="claim", project="My-App", agent="claude", slots="2",
+                       worker="oracle", tags="", interactive="0", chats="1")
+        result = subprocess.run([self.server/".local/bin/orc", "serve", "--project", "My-App"],
+                                env=self.env(self.server), input=json.dumps(request)+"\n",
+                                text=True, capture_output=True, check=True)
+        label = json.loads(result.stdout)[0]["session"]
+        run = self.project()/"state/runs"/label
+        run.mkdir(parents=True)
+        (run/"ready").touch()
+        self.fake(self.server, "tmux", 'echo "$*"')
+        self.assertEqual(self.orc("watch", 1).strip(), f"-L {label} attach-session -t ={label} -r")
+        self.assertEqual(self.orc("attach", 1).strip(), f"-L {label} attach-session -t ={label}")
+        self.assertEqual(self.rows("show", 1)[0]["status"], "running")
+
     def test_attach_uses_the_login(self):
         self.ready()
         self.orc("run", "x")

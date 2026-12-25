@@ -52,6 +52,77 @@ class Title(unittest.TestCase):
             self.assertEqual(orcmail.title(dict(prompt=prompt)), title)
 
 
+class Controls(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock, patch
+        self.mock = Mock
+        with patch.object(orcmail, "projects", return_value={"a": "/a", "b": "/b"}), patch.object(orcmail, "load", return_value={}):
+            self.app = orcmail.App()
+        for fd in (self.app.wake_r, self.app.wake_w):
+            self.addCleanup(os.close, fd)
+        self.app.jobs = {p: [dict(id="1", status="running")] for p in self.app.projects}
+        self.app.arrange()
+        self.app.scr = Mock()
+        self.app.scr.getmaxyx.return_value = (24, 80)
+
+    def test_cycle_filter(self):
+        for expected in [[("a", "1")], [("b", "1")], [("a", "1"), ("b", "1")]]:
+            self.app.filter_project()
+            self.assertEqual(self.app.order, expected)
+            self.assertIn(self.app.sel, expected)
+
+    def test_create_chat_and_job(self):
+        from unittest.mock import patch
+        app = self.app
+        app.send = lambda draft, text, doing, work, *args, **kwargs: work("key")
+        for chat in (True, False):
+            app.write = self.mock(return_value="Project: b\nAgent: codex\nModel: gpt-test\nMachine: laptop\n\n" +
+                                  ("" if chat else "do it"))
+            with patch.object(orcmail, "rows", return_value=[{"id": "2"}]) as rows:
+                app.new(chat=chat)
+            args = rows.call_args.args
+            self.assertEqual(args[:2], ("/b", "chat" if chat else "run"))
+            for flag, value in [("--agent", "codex"), ("--machine", "laptop"), ("--model", "gpt-test")]:
+                self.assertEqual(args[args.index(flag)+1], value)
+            self.assertEqual("--" in args, not chat)
+
+    def test_chat_opens_after_submission_and_job_stays_in_list(self):
+        from unittest.mock import patch
+        app = self.app
+        app.background = lambda work, done: done(work(), None)
+        app.attach = self.mock()
+        app.project = "a"
+        with patch.object(orcmail, "save"), patch.object(orcmail, "rows", return_value=[{"id": "3"}]):
+            app.write = self.mock(return_value="Project: b\nAgent: claude\nModel: opus")
+            app.new(chat=True)
+            app.attach.assert_called_once_with(dict(id="3", project="b", policy="chat"))
+            self.assertEqual((app.project, app.fresh), ("b", ("b", "3")))
+            app.write = self.mock(return_value="Project: a\nAgent: claude\n\nFix this")
+            app.new()
+            self.assertEqual(app.attach.call_count, 1)
+
+    def test_retry_preserves_routing_and_request_id(self):
+        from unittest.mock import patch
+        app = self.app
+        form = "Project: b\nAgent: codex\nModel: gpt-test\nMachine: laptop\n\nTest"
+        app.write = self.mock(return_value=form)
+        app.background = lambda work, done: done(None, "offline")
+        with patch.object(orcmail, "save"):
+            app.new()
+            request = app.drafts["new"]["request"]
+            self.assertEqual(app.drafts["new"]["text"], form)
+            app.new()
+            self.assertEqual(app.drafts["new"]["request"], request)
+            self.assertEqual(app.write.call_args.args[1], "")
+
+    def test_watch_interrupt_returns_to_mail(self):
+        from unittest.mock import patch
+        self.app.outside = lambda run: run()
+        with patch.object(subprocess, "run", side_effect=KeyboardInterrupt) as run:
+            self.app.watch(self.app.job())
+        self.assertEqual(run.call_args.args[0][1:], ["watch", "1", "--project", "a"])
+
+
 class Screen(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="orcmail-")

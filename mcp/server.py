@@ -213,7 +213,11 @@ def validate(tool, args):
         elif kind == "string":
             if not isinstance(value, str) or not value.strip():
                 raise ToolError(f"{key} must be non-empty text")
-            if "\0" in value or len(value.encode("utf-8", "replace")) > MAX_TEXT:
+            try:
+                size = len(value.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise ToolError(f"{key} must be valid UTF-8 text") from None
+            if "\0" in value or size > MAX_TEXT:
                 raise ToolError(f"{key} is too long or contains a NUL character")
         elif not isinstance(value, list) or len(value) > spec["maxItems"]:
             raise ToolError(f"{key} must be a list of at most {spec['maxItems']} items")
@@ -276,8 +280,16 @@ class Orc:
             timed_out.set()
             child.kill()
 
-        errors = []
-        reader = threading.Thread(target=lambda: errors.append(child.stderr.read()))
+        # Keep the start of the diagnostic and drain the rest so a noisy
+        # subprocess cannot fill its pipe or consume unbounded memory.
+        errors = bytearray()
+
+        def drain_errors():
+            while data := child.stderr.read(65536):
+                if len(errors) < 65536:
+                    errors.extend(data[:65536 - len(errors)])
+
+        reader = threading.Thread(target=drain_errors)
         timer = threading.Timer(TIMEOUT, expire)
         reader.start()
         timer.start()
@@ -305,7 +317,7 @@ class Orc:
         if timed_out.is_set():
             raise ToolError(f"orc timed out after {TIMEOUT} seconds")
         if code:
-            message = clean(errors[0].decode("utf-8", "replace")).strip()
+            message = clean(errors.decode("utf-8", "replace")).strip()
             raise ToolError(message[:1000] or f"orc exited with {code}")
         out = b"".join(chunks)
         return (out if tail is None else out[-tail:]), total

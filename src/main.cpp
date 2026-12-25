@@ -63,6 +63,8 @@ void check_name(const string &project) {
   if (!std::getline(file, line))
     return;
   const auto other = parse(line).at("repo");
+  if (other == git(".", {"rev-parse", "--show-toplevel"}))
+    return;
   auto theirs = exec({"git", "-C", other, "rev-list", "--max-parents=0", "HEAD"});
   if (!theirs.code && theirs.out.find(first_commit()) == string::npos)
     fail("name taken: " + project);
@@ -137,6 +139,8 @@ int run(Args input) {
                 op == "list" || op == "inbox",
             "agent access denied");
   if (op == "serve") {
+    if (!c.project.empty())
+      project_name(c.project);
     auto w = o.get("--worker");
     if (!w.empty())
       name(w);
@@ -156,13 +160,12 @@ int run(Args input) {
   if (op == "init") {
     require(!exec({"git", "rev-parse", "--show-toplevel"}).code, "not a Git repository");
     require(!exec({"git", "rev-parse", "--verify", "HEAD"}).code, "no commit yet");
-    const bool chosen = !c.project.empty() || !o.args.empty();
     if (c.project.empty())
       c.project = o.args.empty() ? default_name() : o.pop();
     failure.id = c.project;
+    project_name(c.project);
     require(c.project.front() != '.' && c.project.find('@') == string::npos, "invalid name: " + c.project);
-    if (!chosen)
-      check_name(c.project);
+    check_name(c.project);
   }
   const bool from_repo = c.project.empty();
   if (from_repo) {
@@ -192,7 +195,10 @@ int run(Args input) {
     return 0;
   }
   require(!c.project.empty(), "this folder is not an Orc project");
-  name(c.project);
+  project_name(c.project);
+  const bool submit = op == "assign" || op == "chat";
+  if (!from_repo && (submit || op == "merge" || op == "diff" || op == "worker"))
+    check_name(c.project);
   failure.project = c.project;
   // `orc` on its own is the status summary followed by common commands.
   const bool home_view = op == "home";
@@ -255,15 +261,16 @@ int run(Args input) {
     o.cmd.clear();
     return v;
   };
-  if (op == "assign") {
-    p["agent"] = o.get("--agent", "default");
+  if (submit) {
+    p["agent"] = o.get("--agent", op == "chat" ? "claude" : "default");
     p["model"] = o.get("--model");
     p["machine"] = o.get("--machine");
     p["request_id"] = o.get("--request-id");
     p["tags"] = o.get("--requires");
     p["private"] = o.flag("--private") ? "1" : "0";
     const auto base = o.get("--base", "HEAD");
-    p["prompt"] = body();
+    if (op != "chat")
+      p["prompt"] = body();
     const auto found = exec({"git", "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"});
     require(!found.code, "invalid base: " + base);
     p["base"] = found.out.substr(0, found.out.find('\n'));
@@ -296,7 +303,7 @@ int run(Args input) {
   }
   o.done();
   require(o.cmd.empty(), "unexpected command");
-  if (op == "assign" && hosted(c))
+  if (submit && hosted(c))
     send_commit(c.project, p["base"]);
   if (op == "init" && hosted(c))
     host_project(c.project);
@@ -321,8 +328,32 @@ int run(Args input) {
     if (auto left = unmerged(c.ask("show", p).at(0)); !left.empty())
       view.note = left;
   }
-  if (op == "attach")
-    return attach(c, c.ask("show", p).at(0), yes, false);
+  if (op == "chat" && !machine) {
+    const auto created = c.ask("chat", p).at(0);
+    const auto id = to_string(number(created.at("id")));
+    std::cout << "Chat " << id << ". Reconnect with orc attach " << id << ". Detach with Ctrl-b d.\n";
+    if (created.contains("warning"))
+      std::cout << "Chat queued. No worker started yet.\n";
+    if (!view.note.empty())
+      std::cout << view.note << '\n';
+    std::cout.flush();
+    if (!st.tty)
+      return 0;
+    p = {{"id", id}};
+    op = "attach";
+  }
+  if (op == "attach") {
+    auto task = c.ask("show", p).at(0);
+    if (task["policy"] == "chat") {
+      // A polling worker may be asleep. Bound the wait if all slots are busy.
+      for (int i = 0; task["status"] == "queued" && i < 20; ++i) {
+        std::this_thread::sleep_for(i < 4 ? 250ms : 1s);
+        task = c.ask("show", p).at(0);
+      }
+      require(task["status"] != "queued", "chat queued, check orc workers and retry orc attach " + p["id"]);
+    }
+    return attach(c, task, yes, false);
+  }
   if (op == "watch") {
     // A live terminal, read-only. Other jobs have only their log to watch.
     const auto task = c.ask("show", p).at(0);

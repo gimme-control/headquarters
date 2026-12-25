@@ -40,7 +40,7 @@ string server() {
 bool hosted(const Client &c) { return !c.host.empty() && c.host == server(); }
 
 fs::path project_home(const string &project) {
-  return fs::path(env("HOME")) / ".local/state/orc-projects" / name(project) / "state";
+  return fs::path(env("HOME")) / ".local/state/orc-projects" / project_name(project) / "state";
 }
 
 int login(const string &host) {

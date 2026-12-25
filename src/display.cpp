@@ -555,11 +555,13 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
   if (v.client && !v.agent && !get(t, "run").empty()) {
     try {
       for (int skip = 0; skip < 1200; skip += 12) {
-        auto page = v.client->ask("runs", {{"id", get(t, "id")}, {"skip", to_string(skip)}});
+        auto page = v.client->ask("runs", {{"id", get(t, "id")}, {"run", get(t, "run")},
+                                           {"skip", to_string(skip)}});
         for (const auto &r : page)
           if (get(r, "id") == get(t, "run"))
             run = r;
-        if (page.size() < 12)
+        // Older coordinators ignore the run filter and still need paging.
+        if (!run.empty() || page.size() < 12)
           break;
       }
     } catch (const std::exception &) {
@@ -799,7 +801,8 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
     try {
       std::set<string> seen;
       Row q{{"limit", "12"}};
-      for (int page = 0; page < 4; ++page) {
+      const bool active = count("running") || count("stopping") || count("queued");
+      for (int page = 0; active && page < 4; ++page) {
         auto got = v.client->ask("list", q);
         bool fresh = false;
         for (const auto &r : got)
@@ -811,7 +814,8 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
           break;
         q["cursor"] = get(got.back(), "id");
       }
-      inbox = v.client->ask("inbox", {{"limit", "12"}});
+      if (count("blocked") || count("review"))
+        inbox = v.client->ask("inbox", {{"limit", "12"}});
     } catch (const std::exception &) {
       // The counts below still come from the status row.
     }
@@ -999,7 +1003,7 @@ void render_ack(std::ostream &out, const Style &st, const View &v, const Rows &r
     out << "Job " << id << " continues with your answer.\n";
   else if (op == "resolve")
   {
-    out << "Closed job " << id << ".\n";
+    out << (get(first, "status") == "stopping" ? "Stopping chat " : "Closed job ") << id << ".\n";
     if (!v.note.empty())
       out << clean(v.note, false) << ".\n";
   }
@@ -1474,6 +1478,11 @@ const std::vector<Command> &commands() {
        "  --laptop   run jobs on this computer too, not only on the server\n"
        "  --local    do not use the server",
        "orc init"},
+      {"chat", "Start", "", "Open a persistent agent terminal",
+       "orc chat [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT] [--request-id KEY]",
+       "Starts on a worker with --chats. Detach with Ctrl-b d, return with orc attach ID.\n"
+       "Exit the agent to save work normally. orc close ID interrupts a live chat. --json only queues.",
+       "orc chat --agent claude --model opus --machine laptop"},
       {"run", "Start", "PROMPT", "Give an agent a job, in its own worktree and branch",
        "orc run [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT]\n"
        "        [--requires TAG,TAG] [--request-id KEY] [--private] PROMPT",
@@ -1521,7 +1530,7 @@ const std::vector<Command> &commands() {
       {"attach", "Look", "ID", "Take over an agent's conversation", "orc attach ID [--yes]",
        "Stops the run if it is still going, reopens its conversation with its files and saves your\n"
        "changes to the job's branch when you leave. Works the same on the server and on this computer.\n"
-       "A job of your own --interactive worker opens live instead. Leave it running with Ctrl-b then d.\n"
+       "Chats and --interactive runs open live. Leave it running with Ctrl-b then d.\n"
        "  --yes   stop a running job without asking",
        "orc attach 12"},
       {"reply", "Decide", "ID TEXT", "Answer an agent that is waiting for you", "orc reply ID TEXT",
@@ -1533,7 +1542,7 @@ const std::vector<Command> &commands() {
        "It does not push.",
        "orc merge 12"},
       {"close", "Decide", "ID [TEXT]", "Finish with a job without merging it", "orc close ID [TEXT]",
-       "The branch stays. TEXT is saved as the reason.", "orc close 12 \"Solved differently\""},
+       "For review, the branch stays and TEXT is saved. For a live chat this interrupts the agent.", "orc close 12 \"Solved differently\""},
       {"thread", "More", "ID", "Messages between you and a job", "orc thread ID [--limit N]",
        "With --limit, the newest N messages, oldest first.", "orc thread 12"},
       {"runs", "More", "ID", "Every attempt of a job", "orc runs ID [--verbose]",
@@ -1552,10 +1561,11 @@ const std::vector<Command> &commands() {
       {"capabilities", "More", "", "What the server supports", "orc capabilities", "", "orc capabilities"},
       {"worker", "Services", "-- PROGRAM", "Run jobs on this machine, usually as a service",
        "orc worker [--name NAME] [--agent NAMES] [--tags TAGS] [--concurrency N] [--once]\n"
-       "          [--interactive] [--host SSH_ALIAS] [--drain] [--push] [--timeout SECONDS]\n"
+       "          [--interactive] [--chats] [--host SSH_ALIAS] [--drain] [--push] [--timeout SECONDS]\n"
        "          [--log-bytes N] [--machine-slots N] [--gpu-slots N]\n"
        "          [--connect USER@SERVER] [--auto-merge --check PROGRAM] -- PROGRAM ARGS...",
-       "An argument that is exactly {prompt} becomes the job's prompt.",
+       "An argument that is exactly {prompt} becomes the job's prompt.\n"
+       "  --chats   accept persistent chats too. The program must support ORC_CHAT=1.",
        "orc worker --name laptop --agent sim -- python3 experiment.py {prompt}"},
       {"serve", "Services", "", "Server end of an SSH connection",
        "orc serve [--worker NAME | --mailbox] [--project NAME]",

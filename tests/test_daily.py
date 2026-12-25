@@ -417,6 +417,20 @@ class Daily(Base):
 
     # 1 and 3: the network
 
+    def test_oracle_chat_runs_inside_agent_copy(self):
+        self.oracle_job(job=False)
+        self.tool("codex", """assert sys.argv[1:] == ['--model', 'example']
+assert os.isatty(0) and 'ORC_MAIL' not in os.environ
+assert Path.cwd().parent.parent == d/'agents/jobs'
+Path('answer').write_text('saved')
+""")
+        self.orc("chat", "--agent", "codex", "--model", "example")
+        self.run_cmd(*self.oracle_worker[:-4], "--chats", "--", "bash", SCRIPTS / "oracle-job.sh")
+        task = self.show()
+        self.assertEqual(task["interactive"], "1")
+        self.assertEqual(task["status"], "review", task)
+        self.assertEqual(self.git("show", task["branch"] + ":answer"), "saved")
+
     def test_01_network_drop_keeps_job(self):
         self.orc("assign", "x", "--agent", "claude")
         self.remote(BUSY)
@@ -938,7 +952,6 @@ final = 'answered ' + input()
             self.orc("resume", 1, "yes")
             self.assertEqual(self.ended()["status"], "completed")
 
-    @unfixed
     def test_19_ended_job_is_never_blocked(self):
         self.orc("assign", "x")
         job = self.rpc("claim", worker="w", agent="default", slots="1", interactive="0", tags="")[0]

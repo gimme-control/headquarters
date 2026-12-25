@@ -8,21 +8,55 @@ bool here(const string &branch) {
 }
 // Jobs on this computer share this clone. The server keeps the branches of its own, and
 // orc attach can add to them after we already have a copy.
-string branch_of(const Client &c, const Row &t) {
+string tip_of(const Client &c, const Row &t) {
   const auto &branch = t.at("branch");
   require(!branch.empty(), "job has no branch");
   require(branch.starts_with("orc/"), "invalid branch");
   if (!here(branch) || (hosted(c) && t.at("worker") == "oracle"))
     fetch_branch(c, branch);
-  return branch;
+  // A tag may have the same short name. Review and merge the exact branch tip.
+  return git(".", {"rev-parse", "--verify", "refs/heads/" + branch + "^{commit}"});
 }
 bool contains(const string &commit) {
   return !exec({"git", "merge-base", "--is-ancestor", commit, "HEAD"}).code;
 }
+// Non-fast-forward merges can overwrite ignored files even with
+// --no-overwrite-ignore. Check just the incoming additions, including
+// renames and paths blocked by a local file in place of a directory.
+void protect_local_files(const string &candidate) {
+  const auto root = git(".", {"rev-parse", "--show-toplevel"});
+  std::istringstream added(git(root, {"diff", "--no-renames", "--diff-filter=A", "--name-only",
+                                    "-z", "HEAD..." + candidate, "--"}));
+  const Args list{"--literal-pathspecs", "ls-files", "--others", "--directory", "--no-empty-directory", "--"};
+  auto paths = list;
+  auto check = [&] {
+    if (paths.size() == list.size())
+      return;
+    auto files = git(root, paths);
+    require(files.empty(), "merge would overwrite local files: " + files.substr(0, 500));
+    paths = list;
+  };
+  for (string file; std::getline(added, file, '\0');) {
+    fs::path path;
+    for (const auto &part : fs::path(file)) {
+      path /= part;
+      auto status = fs::symlink_status(fs::path(root) / path);
+      if (!fs::exists(status))
+        break;
+      if (!fs::is_directory(status) || path == file) {
+        paths.push_back(path.generic_string());
+        if (paths.size() >= 64)
+          check();
+        break;
+      }
+    }
+  }
+  check();
+}
 } // namespace
 
 int diff(const Client &c, const Row &t, bool stat) {
-  const auto branch = branch_of(c, t);
+  const auto candidate = tip_of(c, t);
   if (t.at("run_status") == "running")
     std::cerr << "Job " << t.at("id") << " is still working. This shows only what it has committed.\n";
   const auto &base = t.at("base");
@@ -30,7 +64,7 @@ int diff(const Client &c, const Row &t, bool stat) {
   Args cmd{"git", "diff"};
   if (stat)
     cmd.push_back("--stat");
-  cmd.push_back(base + "..." + branch);
+  cmd.push_back(base + "..." + candidate);
   cmd.push_back("--");
   return terminal(cmd);
 }
@@ -39,27 +73,36 @@ int diff(const Client &c, const Row &t, bool stat) {
 string merge(const Client &c, const Row &t, const string &title) {
   const auto &id = t.at("id");
   require(t.at("status") == "review", "not in review");
-  const auto branch = branch_of(c, t);
+  const auto candidate = tip_of(c, t);
   const auto target = git(".", {"symbolic-ref", "--short", "HEAD"});
-  if (!contains(branch)) {
+  const auto merge_head = git(".", {"rev-parse", "--git-path", "MERGE_HEAD"});
+  require(!fs::exists(merge_head), "another merge is in progress");
+  if (!contains(candidate)) {
     require(git(".", {"status", "--porcelain", "--untracked-files=no"}).empty(), "commit or stash your own changes first");
-    auto done = exec({"git", "merge", "--no-ff", "-q", "-m", "Merge job " + id + ": " + title, branch});
+    protect_local_files(candidate);
+    auto done = exec({"git", "merge", "--no-ff", "--no-overwrite-ignore", "-q", "-m",
+                      "Merge job " + id + ": " + title, candidate});
     if (done.code) {
       auto files = exec({"git", "diff", "--name-only", "--diff-filter=U"}).out;
-      exec({"git", "merge", "--abort"});
+      if (fs::exists(merge_head)) {
+        require(git(".", {"rev-parse", "--verify", "MERGE_HEAD"}) == candidate &&
+                    !exec({"git", "merge", "--abort"}).code,
+                "could not roll back the merge, inspect git status");
+      }
       std::replace(files.begin(), files.end(), '\n', ' ');
       fail("merge stopped, nothing changed: " + (files.empty() ? done.out + done.error : "conflicts in " + files));
     }
+    require(contains(candidate), "merge incomplete, inspect git status");
   }
   const auto commit = git(".", {"rev-parse", "--short", "HEAD"});
-  c.ask("resolve", {{"id", id}, {"body", "Merged into " + target + " as " + commit}});
+  c.ask("resolve", {{"id", id}, {"run", t.at("run")}, {"body", "Merged into " + target + " as " + commit}});
   return "Merged job " + id + " into " + target + " (" + commit + ").";
 }
 
 // Empty when nothing would be forgotten by closing the job.
 string unmerged(const Row &t) {
   const auto &branch = t.at("branch");
-  if (branch.empty() || !here(branch) || contains(branch))
+  if (branch.empty() || !here(branch) || contains("refs/heads/" + branch))
     return "";
   return "Its changes are not merged. They stay on " + branch;
 }

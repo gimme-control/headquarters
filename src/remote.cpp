@@ -244,7 +244,7 @@ int attach_oracle(const Client &c, Row t, bool yes) {
 
 // Jobs that `orc attach` stops and reopens. Other workers' jobs have a terminal, or nothing.
 bool reopens(const Row &t) {
-  return t.at("worker") == "oracle" || (t.at("worker").starts_with("laptop-") && t.at("interactive") != "1");
+  return t.at("interactive") != "1" && (t.at("worker") == "oracle" || t.at("worker").starts_with("laptop-"));
 }
 bool session_open(const string &label) {
   Lock lock(label);
@@ -252,20 +252,45 @@ bool session_open(const string &label) {
 }
 
 int attach(const Client &c, const Row &t, bool yes, bool watch) {
-  if (t.at("worker") == "oracle" && !watch)
-    return attach_oracle(c, t, yes);
-  if (reopens(t) && !watch)
-    return attach_laptop(c, t, yes);
+  const bool chat = t.contains("policy") && t.at("policy") == "chat";
+  // After an interruption the private Oracle copy can still contain unsaved edits.
+  if (chat && !watch && t.at("worker") == "oracle" &&
+      (t.at("run_status") == "stopped" || t.at("run_status") == "failed"))
+    return attach_oracle(c, t, false);
+  if (chat)
+    require(t.at("run_status") == "running", "chat is not running, see orc show " + t.at("id"));
+  if (chat && t.at("worker") == "oracle" && !c.host.empty()) {
+    require(hosted(c), "use the server from orc login to open this chat");
+    return terminal({"ssh", "-tt", "-oServerAliveInterval=15", "--", c.host, ".local/bin/orc", "_oracle",
+                     watch ? "watch" : "attach", project_name(c.project), to_string(number(t.at("id"))),
+                     name(t.at("session"))});
+  }
+  if (!watch && reopens(t))
+    return t.at("worker") == "oracle" ? attach_oracle(c, t, yes) : attach_laptop(c, t, yes);
   require(t.at("run_status") == "running", "no live run");
   require(t.at("interactive") == "1", "headless run");
   auto label = name(t.at("session"));
   Args cmd{"tmux", "-L", label, "attach-session", "-t", "=" + label};
   if (watch)
     cmd.push_back("-r"); // read-only, so no key reaches the job
-  if (!t.at("host").empty() && env("ORC_ATTACH") != "local") {
-    auto alias = env("ORC_ATTACH");
-    require(alias == t.at("worker") + "=" + t.at("host"), "remote attach requires trusted ORC_ATTACH=WORKER=ALIAS");
-    cmd.insert(cmd.begin(), {"ssh", "-tt", name(t.at("host"))});
+  const auto alias = env("ORC_ATTACH"), prefix = t.at("worker") + "=";
+  auto host = t.at("host");
+  // Installed laptop workers poll out and have no public hostname. Only use a
+  // route explicitly supplied on this client, never one guessed from the job.
+  if (chat && host.empty() && t.at("worker").starts_with("laptop-") && alias.starts_with(prefix))
+    host = name(alias.substr(prefix.size()));
+  if (!host.empty() && alias != "local") {
+    require(alias == prefix + host, "remote attach requires trusted ORC_ATTACH=WORKER=ALIAS");
+    cmd.insert(cmd.begin(), {"ssh", "-tt", name(host)});
+  } else if (chat) {
+    // The claim precedes checkout and tmux startup. Wait here, on the machine
+    // hosting the terminal, so a remote client needs only one SSH connection.
+    const auto dir = home / "runs" / label;
+    for (int i = 0; !fs::exists(dir / "ready"); ++i) {
+      require(i < 150 && !fs::exists(dir / "result"),
+              "chat terminal unavailable on this machine, see orc show " + t.at("id"));
+      std::this_thread::sleep_for(100ms);
+    }
   }
   return terminal(cmd);
 }
@@ -274,12 +299,18 @@ int attach(const Client &c, const Row &t, bool yes, bool watch) {
 int oracle(Args input) {
   require(env("ORC_MAIL").empty(), "not available inside a job");
   const bool stop = input.size() == 6 && input[5] == "--stop";
-  require((input.size() == 5 || stop) && input[1] == "open", "usage: _oracle open PROJECT ID LABEL [--stop]");
+  const bool live = input.size() == 5 && (input[1] == "attach" || input[1] == "watch");
+  require(live || ((input.size() == 5 || stop) && input[1] == "open"), "invalid Oracle session request");
   const auto project = name(input[2]), id = to_string(number(input[3])), label = name(input[4]);
   home = project_home(project);
   require(fs::is_directory(home), "this server does not have project " + project);
   Session s{id, label, {"", project, "", ""}, home / "runs" / label,
             fs::path(env("ORACLE_AGENT_HOME", "/var/lib/orc-agent")) / "jobs" / label};
+  if (live) {
+    const auto task = s.task();
+    require(task.at("policy") == "chat", "not a chat");
+    return attach(s.local, task, false, input[1] == "watch");
+  }
   outlive_terminal();
   s.task();
   return s.open(stop);

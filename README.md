@@ -25,6 +25,7 @@ orc merge 12                         # take it
 
 | Start | |
 | --- | --- |
+| `orc chat` | Open a persistent agent terminal in a fresh worktree |
 | `orc run PROMPT` | Give an agent a job |
 | `orc stop ID` | Stop it |
 | `orc retry ID` | Run it again |
@@ -81,6 +82,18 @@ run `orc login` with the same server again.
 No server? Skip `login`. `orc init` then runs the agents you have on this computer.
 
 More in [docs/operations.md](docs/operations.md).
+
+## Chats
+
+```sh
+orc chat --agent claude --model opus --machine laptop
+orc chat --agent codex --machine oracle
+```
+
+Detach with Ctrl-b then d, find the ID in `orc log`, and return with `orc attach ID`.
+Use `orc watch ID` to look without typing into the chat. Exit the agent normally
+to save changes for review. `orc close ID` interrupts a live chat. Detached chats
+use a worker slot until they end. See [setup and limits](docs/operations.md#persistent-chats).
 
 ## Inbox
 

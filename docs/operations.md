@@ -39,6 +39,37 @@ How a job runs on the server:
 * Jobs can't use the mailbox commands (`block`, `reply`) there. The log shows what the agent says and runs as it happens.
 * A copy stays `ORACLE_RESUME_HOURS` (default 72) after its last use. Set it with a systemd drop-in for the worker unit. The next job then removes the copy with the same checks as `maintenance.py clean`: its files must equal a commit on the job's branch, and it must hold no other commits, stashes, nested repositories or ignored files that are not caches. Otherwise it stays, whatever its age.
 
+## Persistent chats
+
+`orc chat` starts an empty conversation in a dedicated tmux terminal from
+the current project's committed files. Laptop agents run as you. Oracle
+uses the same restricted agent account and private copy as an unattended job.
+
+* Upgrade the CLI and worker scripts together. For Oracle, repeat `orc login USER@SERVER`
+  and `orc init`. For laptop workers, repeat `orc init --laptop` (or `orc init --local`
+  for local-only projects). Existing laptop services pick up the new flags on
+  their next restart. Wait until their jobs finish before restarting them.
+* Use `--agent claude` (default) or `--agent codex`. Laptop workers also support
+  `--agent opencode`. Use `--machine laptop` or `--machine oracle` to choose.
+  Custom workers must opt in with `--chats` and run their interactive program
+  when `ORC_CHAT=1`. Ordinary jobs still use their configured mode.
+* In a terminal, Orc attaches after submission. `orc chat --json` queues only
+  and returns the job ID. If all slots are busy, use `orc log` and `orc attach ID`
+  later. Plugins identify chats by `policy=chat`.
+* `orc watch ID` is read-only. Detach with Ctrl-b then d. A chat stays alive between
+  turns and across client disconnects, but ends if its worker or host shuts down.
+  It holds a slot, ignores the job timeout and never auto-merges. Orc does not
+  record chat terminal output. The provider may retain its own history.
+* Oracle attachment uses your existing server login. To return from another
+  computer, configure the same server and project there. For a laptop chat, use
+  the laptop itself or set `ORC_ATTACH=laptop-claude=laptop-shell` on a client
+  with access to the same coordinator. Substitute the worker name and your trusted
+  SSH alias for the account running tmux. This requires inbound SSH on that laptop.
+* Exit the agent normally to save changes to the job branch for review.
+  `orc close ID` cancels a queued chat or interrupts a running chat. After an
+  interrupted Oracle chat, `orc attach ID` can recover edits from the retained
+  copy. It cannot restart the terminated terminal. A retry opens a fresh chat.
+
 ## Watch or reopen a job
 
 ```bash

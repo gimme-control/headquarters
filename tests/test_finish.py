@@ -116,11 +116,12 @@ class FinishTest(unittest.TestCase):
     def committed(self, task):
         return self.git("log", "-1", "--format=%s", task["branch"])
 
-    def attach(self):
-        self.until(lambda: "listening" in self.run_cmd(Orc, "logs", "1"))
+    def attach(self, action="attach"):
+        if self.show()["policy"] != "chat":
+            self.until(lambda: "listening" in self.run_cmd(Orc, "logs", "1"))
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-        client = subprocess.Popen([Orc, "attach", "1"], env=self.env, cwd=self.repo,
+        client = subprocess.Popen([Orc, action, "1"], env=self.env, cwd=self.repo,
                                   stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
 
@@ -146,6 +147,42 @@ class FinishTest(unittest.TestCase):
         self.until(lambda: self.run_cmd("tmux", "-L", label, "display-message", "-p",
                                         "#{session_attached}").strip() == "1")
         return master, client
+
+    def test_chat_watch_detach_and_return(self):
+        self.env.pop("TMUX", None)
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        (self.bin / "claude").write_text(f"""#!{sys.executable}
+import sys, os
+assert sys.argv[1:] == ['--model', 'opus'] and os.isatty(0)
+open('ready', 'w').close()
+open('answer', 'w').write(input())
+""")
+        self.orc("chat", "--model", "opus")
+        script = Path(__file__).resolve().parents[1] / "scripts/laptop-job.sh"
+        self.worker = subprocess.Popen([Orc, "worker", "--once", "--name", "laptop-claude", "--chats",
+                                        "--agent", "claude", "--timeout", "1", "--detach-grace", "0",
+                                        "--", "bash", script], env=self.env, cwd=self.repo)
+        def stop():
+            if self.worker.poll() is None:
+                self.worker.terminate()
+                self.worker.wait(10)
+        self.addCleanup(stop)
+        self.until(lambda: self.show()["run"])
+        session = self.show()["session"]
+        self.until(lambda: (self.home / "runs" / session / "work/ready").exists())
+        for action in ("watch", "attach"):
+            master, client = self.attach(action)
+            if action == "watch":
+                os.write(master, b"ignored\r")
+            os.write(master, b"\x02d")
+            self.assertEqual(client.wait(5), 0)
+        self.stays(1.5)
+        master, client = self.attach()
+        os.write(master, b"hello\r")
+        task = self.ends("review")
+        self.assertEqual(task["session"], session)
+        self.assertEqual(self.git("show", task["branch"] + ":answer"), "hello")
+        self.assertEqual(self.orc("logs", 1), [])
 
     def test_finishes_saves_memo_and_commits(self):
         text = 'Done: "quoted" ünïcode\n\n* second line'
