@@ -246,9 +246,15 @@ project on this computer. The services share nine reservations in ORC_HOME. --gp
 at installation. Check CUDA dependencies separately. Configure ORC_MIN_FREE_MIB,
 ORC_MIN_DISK_MIB, ORC_MAX_LOAD and ORC_JOB_TIMEOUT per machine. Zero disables a
 limit. The heartbeat monitor checks deadlines including pauses. Supervised Git
-commands also stop on cancellation. Recognized authentication and rate-limit
-failures suspend new claims by that provider on that worker for five minutes and
-one minute respectively. The failed assignment needs an explicit retry. Interactive laptop jobs have no default deadline. Oracle defaults to two hours, with limits on
+commands also stop on cancellation.
+
+When an agent's usage limit ends a job, that agent's other jobs stay queued on that
+worker until the limit ends. A failed login holds them for an hour and a rate limit
+for a minute. `orc show` says why, and `orc workers` which agents are held. Other
+agents go on. Chats still open, and `orc retry` on the failed job runs it at once: if
+it works, the rest follow. The failed job itself always needs that retry.
+
+Laptop jobs have no default deadline. Oracle defaults to two hours, with limits on
 memory, CPU, tasks, temporary storage and individual files. Total checkout
 size remains subject to available disk.
 

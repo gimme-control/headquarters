@@ -3,10 +3,12 @@
     agent-log.py MEMO RESUME
 
 MEMO gets the agent's final message. RESUME gets the session ID, for agents that pick
-their own. Output that is not an event is passed on, and is the memo of an agent that
+their own. When a usage limit refuses the job, the file limit next to MEMO gets the
+time it ends. Output that is not an event is passed on, and is the memo of an agent that
 sends no events. oracle-job.sh and laptop-job.sh use it.
 """
-import json, re, sys
+import json, re, sys, time
+from pathlib import Path
 memo, resume = sys.argv[1:]
 result = last = known = None
 LIMIT = 60000
@@ -42,6 +44,10 @@ def remember(session):
             f.write("session=" + session + "\n")
 
 
+def limited(until):
+    Path(memo).with_name("limit").write_text(str(int(until)))
+
+
 def event(e):
     global result, last
     kind, item, part = e.get("type"), e.get("item") or {}, e.get("part") or {}
@@ -66,6 +72,8 @@ def event(e):
             elif part["type"] == "tool_result":
                 got = part.get("content") or ""
                 say(got if isinstance(got, str) else "\n".join(p.get("text", "") for p in got), "  ", 3)
+    elif kind == "rate_limit_event" and e["rate_limit_info"]["status"] == "rejected":  # Claude
+        limited(e["rate_limit_info"]["resetsAt"])
     elif kind == "result":
         result = message(e.get("result") or "")
         if result != last:
@@ -80,7 +88,11 @@ def event(e):
     elif kind == "item.completed" and item["type"] == "file_change":
         say("changed " + " ".join(c["path"] for c in item["changes"]), "> ", 1)
     elif kind in ("turn.failed", "error"):
-        say((e.get("error") or e)["message"])
+        text = (e.get("error") or e)["message"]
+        say(text)
+        left = re.findall(r"(\d+) (day|hour|minute)", text.partition("again in ")[2])  # Codex
+        if left:
+            limited(time.time() + sum(int(n) * dict(day=86400, hour=3600, minute=60)[unit] for n, unit in left))
 
 
 sys.stdout.reconfigure(errors="replace", line_buffering=True)

@@ -1033,7 +1033,6 @@ final = 'answered ' + input()
         self.local("exit()", cwd=repo)
         self.wait("the second project", lambda: "completed" in self.say("list", cwd=repo)[1], 5)
 
-    @unfixed
     def test_25_login_and_limits_hold_the_queue(self):
         login, burned = r"claude (auth )?login|claude /login", []
         for i, (text, hint) in enumerate((
@@ -1052,8 +1051,7 @@ final = 'answered ' + input()
             if len(self.logged(agent)) != 1 or queued < 2 or not re.search(
                     hint, self.outcome(jobs[0]) + self.say("workers")[1]):
                 burned.append(text)
-        with self.finding:
-            self.assertEqual(burned, [])
+        self.assertEqual(burned, [])
 
     def test_25_talking_about_limits_is_not_a_limit(self):
         for _ in range(2):

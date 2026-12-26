@@ -199,6 +199,42 @@ class OrcTest(unittest.TestCase):
         self.assertEqual(self.orc("context")[0]["coordinator"], "oracle-demo")
         self.assertEqual(self.orc("--local","context")[0]["coordinator"], "local")
 
+    def test_a_usage_limit_holds_the_queue_until_it_ends(self):
+        end = int(time.time()) + 7200
+        script = Path(__file__).resolve().parents[1] / "scripts/agent-log.py"
+        opts = ("--agent", "claude,codex", "--chats")
+        def job(agent, *events):
+            self.orc("run", "work", "--agent", agent)
+            lines = "\n".join(map(json.dumps, events))
+            self.worker(f"import subprocess;subprocess.run(['python3',{str(script)!r},'../memo','../resume'],"
+                        f"input={lines!r},text=True);raise SystemExit({bool(events)})", *opts)
+        limit = dict(type="rate_limit_event", rate_limit_info=dict(status="allowed", resetsAt=1))
+        job("claude", limit, dict(limit, rate_limit_info=dict(status="rejected", resetsAt=end)),
+            dict(type="result", is_error=True, result="You've hit your session limit · resets 3:45pm"))
+        until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(end))
+        self.assertIn(f"provider usage limit, held until {until}: You've hit your session limit · resets 3:45pm", self.show()["detail"])
+        job("codex", dict(type="turn.failed", error=dict(message="You've hit your usage limit. Try again in 3 days 2 hours.")))
+        until = time.strftime("held until %Y-%m-%d %H", time.gmtime(time.time() + 74 * 3600))
+        self.assertIn(until, self.show(2)["detail"])
+        job("claude")
+        self.assertEqual((self.show(3)["status"], self.orc("workers")[0]["deferred_agents"]), ("queued", "claude,codex"))
+        self.orc("chat")  # to log in or look
+        self.worker("pass", *opts)
+        self.assertEqual((self.show(3)["status"], self.show(4)["status"]), ("queued", "completed"))
+        self.orc("retry", 1)  # a person says that it works again
+        self.worker("pass", *opts)
+        self.assertEqual((self.show(1)["status"], self.show(3)["status"]), ("completed", "queued"))
+        self.worker("pass", *opts)
+        self.assertEqual(self.show(3)["status"], "completed")
+        self.orc("run", "later", "--agent", "codex")
+        self.worker("pass", *opts)
+        self.assertEqual(self.show(5)["status"], "queued")
+        import sqlite3
+        with sqlite3.connect(self.home/"orc.sqlite3") as con:
+            con.execute("UPDATE runs SET detail=replace(detail,'held until 2','held until 1')")
+        self.worker("pass", *opts)
+        self.assertEqual(self.show(5)["status"], "completed")
+
     def test_failed_commit_reports_stderr(self):
         self.git("config", "user.name", "")
         self.orc("assign", "bad identity")

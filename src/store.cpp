@@ -267,16 +267,22 @@ bool launch(const string &project) {
     return false;
   }
 }
-// Back off just the failing provider on this worker. A second provider on
-// the same machine can still make progress. Never replay the failed task.
+// The agents whose provider refused this worker: until a usage limit ends, for a minute
+// after a rate limit and an hour after a failed login, or until a job works again.
+// Other agents on the same machine still make progress. The failed job is never replayed.
 string cooling(DB &db, const string &project, const string &worker) {
   auto rows = db.query(R"SQL(
     SELECT DISTINCT t.agent FROM runs r JOIN tasks t ON t.id=r.task
     WHERE r.worker=:worker AND r.status='failed' AND t.project=:project
-    AND r.finished>CAST(strftime('%s','now') AS INTEGER)-300 AND (
-       r.detail LIKE 'exit %: provider authentication failed,%'
-       OR (r.detail LIKE 'exit %: provider rate limit,%'
-           AND r.finished>CAST(strftime('%s','now') AS INTEGER)-60))
+    AND r.finished>CAST(strftime('%s','now') AS INTEGER)-691200
+    AND CAST(strftime('%s','now') AS INTEGER)<CASE
+      WHEN r.detail LIKE 'exit %: provider usage limit, held until %'
+        THEN CAST(strftime('%s',substr(r.detail,instr(r.detail,' held until ')+12,16)) AS INTEGER)
+      WHEN r.detail LIKE 'exit %: provider authentication failed,%' THEN r.finished+3600
+      WHEN r.detail LIKE 'exit %: provider rate limit,%' THEN r.finished+60 END
+    AND NOT EXISTS(SELECT 1 FROM runs s JOIN tasks o ON o.id=s.task
+      WHERE s.worker=r.worker AND o.project=t.project AND o.agent=t.agent AND o.policy!='chat'
+      AND s.status IN ('completed','review') AND s.started>=r.finished)
     ORDER BY t.agent)SQL", {{"worker", worker}, {"project", project}});
   string agents;
   for (const auto &r : rows)
@@ -328,12 +334,13 @@ Rows claim(DB &db, Row &p, bool idle) {
   p["offers"] = p["tags"] + ",@" + p["worker"];
   if (q(queued_work).empty())
     return {};
+  // A person who opens a chat or retries a job has seen why the queue is held.
   p["cooling"] = cooling(db, p.at("project"), p.at("worker"));
   p.try_emplace("gpu_busy", "0");
   auto jobs = q(R"SQL(SELECT id,prompt,base,agent,tags,policy,model FROM tasks INDEXED BY queued_tasks
  WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||agent||',')>0
  AND CASE policy WHEN 'chat' THEN :chats ELSE :jobs END='1'
- AND instr(','||:cooling||',',','||agent||',')=0
+ AND (instr(','||:cooling||',',','||agent||',')=0 OR policy='chat' OR EXISTS(SELECT 1 FROM runs WHERE task=tasks.id))
  AND (:gpu_busy!='1' OR (instr(','||tags||',',',gpu,')=0 AND instr(','||tags||',',',cuda,')=0))
  AND NOT EXISTS(SELECT 1 FROM json_each('["'||replace(tags,',','","')||'"]')
  WHERE value!='' AND instr(','||:offers||',',','||value||',')=0)

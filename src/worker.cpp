@@ -16,6 +16,37 @@ std::atomic_bool quitting = false;
 std::mutex integration;
 // All polling processes sharing ORC_HOME compete for these local reservations.
 // The kernel drops a reservation on exit, including an unclean shutdown.
+// Why the agent's provider refused, from the end of a failed job's log. The coordinator
+// holds that agent's queue on these words, see cooling() in store.cpp. A job script can
+// leave the time at which a usage limit ends in the file LIMIT.
+string refusal(const string &tail, const string &agent, const fs::path &limit) {
+  auto has = [&](const string &text) { return tail.find(text) != string::npos; };
+  auto line = [&](const string &start, const string &word) {
+    std::istringstream lines(tail);
+    for (string text; std::getline(lines, text);)
+      if (text.starts_with(start) && text.find(word) != string::npos && text.size() < 300)
+        return text;
+    return string();
+  };
+  if (const auto said = line("You've hit your ", "limit"); !said.empty()) {
+    const auto now = std::time(nullptr);
+    std::time_t until = 0;
+    std::ifstream(limit) >> until;
+    until = until > now ? std::min(until, now + 8 * 86400) : now + 3600;
+    std::tm utc{};
+    gmtime_r(&until, &utc);
+    char text[20];
+    std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", &utc);
+    return string(": provider usage limit, held until ") + text + " UTC: " + said;
+  }
+  if (has("429 Too Many Requests") || has("rate_limit_exceeded"))
+    return ": provider rate limit, wait before retry";
+  if (has("401 Unauthorized") || has("invalid_api_key") || !line("Not logged in", "/login").empty() ||
+      !line("Login expired", "/login").empty())
+    return ": provider authentication failed, run " +
+           (agent.starts_with("claude") ? "claude auth" : agent == "opencode" ? "opencode auth" : agent) + " login";
+  return {};
+}
 struct Reservation {
   int fd = -1;
   ~Reservation() { if (fd >= 0) close(fd); }
@@ -442,13 +473,7 @@ struct Attempt {
         if (output) {
           auto size = fs::file_size(log);
           output.seekg(size > 8192 ? size - 8192 : 0);
-          string tail((std::istreambuf_iterator<char>(output)), {});
-          if (tail.find("429 Too Many Requests") != string::npos ||
-              tail.find("rate_limit_exceeded") != string::npos)
-            detail += ": provider rate limit, wait before retry";
-          else if (tail.find("401 Unauthorized") != string::npos ||
-                   tail.find("invalid_api_key") != string::npos)
-            detail += ": provider authentication failed, check credentials before retry";
+          detail += refusal(string(std::istreambuf_iterator<char>(output), {}), job["agent"], dir / "limit");
         }
       }
       return;
