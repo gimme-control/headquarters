@@ -498,14 +498,17 @@ class Screen(unittest.TestCase):
         self.keys("q")
         self.see("No jobs yet")
 
-    def test_close_a_failed_job(self):
-        self.job("Break it", "echo x > made; exit 1")
+    def test_close_failed_jobs(self):
+        for n in (1, 2, 3):
+            self.job(f"Break {n}", "echo x > made; exit 1")
         self.open()
-        self.see("Inbox", "Break it", "failed")
-        self.keys("e")
-        self.see("Close job 1 without merging?")
-        self.keys("y")
-        self.see("Closed job 1", "Done", "stopped", gone=("Inbox",))
+        self.see("Inbox", "Break 3", "failed", "● online")
+        for n in (3, 2, 1):  # the cursor goes to the next one by itself
+            self.keys("e")
+            self.see(f"Close job {n} without merging?")
+            self.keys("y")
+            self.see(f"Closed job {n}")
+        self.see("Done", "stopped", gone=("Inbox",))
 
     def test_what_changed_while_open_shows_up(self):
         self.open()

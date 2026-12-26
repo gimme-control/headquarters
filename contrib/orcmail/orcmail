@@ -621,21 +621,26 @@ class App:
         repo = self.projects[job["project"]]
         into = git(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "a detached HEAD"
         self.confirm(f"Merge job {job['id']} into {clean(into)}?", lambda: self.act(
-            "Merging...", lambda: clean(orc(repo, "merge", job["id"], "--project", job["project"], timeout=300)).strip(), self.leave))
+            "Merging...", lambda: clean(orc(repo, "merge", job["id"], "--project", job["project"], timeout=300)).strip(), lambda: self.leave(job)))
 
     def close(self, job):
         question = f"Close job {job['id']} without merging? Its branch stays."
         if job.get("policy") == "chat" and job["status"] in ("running", "blocked", "queued"):
             question = f"Interrupt chat {job['id']}? Exit inside the agent instead to save normally."
         self.confirm(question, lambda: self.act(
-            "Closing...", lambda: clean(orc(self.projects[job["project"]], "close", job["id"], "--project", job["project"])).strip(), self.leave))
+            "Closing...", lambda: clean(orc(self.projects[job["project"]], "close", job["id"], "--project", job["project"])).strip(), lambda: self.leave(job)))
 
     def stop(self, job):
         self.confirm(f"Stop job {job['id']}?", lambda: self.act(
             "Stopping...", lambda: clean(orc(self.projects[job["project"]], "stop", job["id"], "--project", job["project"])).strip()))
 
-    def leave(self):
+    def leave(self, job):
+        """The job is finished, so the cursor goes to the one that takes its place."""
         self.reading = None
+        if job["status"] in NEEDS:
+            job["status"] = "completed"
+            self.sel = None if self.sel == self.key(job) else self.sel
+            self.arrange()
 
     def write(self, draft, start, below):
         """Open your editor. Returns what is above the line. Unsent text comes back the next time."""

@@ -186,6 +186,15 @@ open('answer', 'w').write(input())
         self.assertEqual(self.git("show", task["branch"] + ":answer"), "hello")
         self.assertEqual(self.orc("logs", 1), [])
 
+    def test_leaving_a_chat_with_ctrl_c_is_not_a_failure(self):
+        self.env.pop("TMUX", None)
+        for n, (op, code, status) in enumerate((("chat", "exit 130", "completed"), ("chat", "echo hi > made; exit 130", "review"),
+                                                ("chat", "exit 1", "failed"), ("run", "exit 130", "failed")), 1):
+            self.orc(op, *(["work"] if op == "run" else []), "--agent", "claude")
+            self.run_cmd(Orc, "worker", "--name", "node", "--chats", "--drain", "--agent", "claude", "--", "bash", "-c", code)
+            self.assertEqual((n, self.show(n)["status"]), (n, status))
+        self.assertEqual(self.git("show", self.show(2)["branch"] + ":made"), "hi")
+
     def test_chat_and_job_run_side_by_side(self):
         """With one slot, for a permanent worker and for one that leaves when nothing is queued."""
         self.env.pop("TMUX", None)

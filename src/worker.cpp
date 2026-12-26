@@ -490,6 +490,8 @@ struct Attempt {
     if (!chat && !cfg.finish.empty())
       turns = std::make_unique<Turns>(cfg.finish, dir, job["prompt"]);
     int rc = command(args, cfg.interactive || chat, log);
+    if (chat && rc == 130)
+      rc = 0; // Ctrl-C is a usual way to leave a chat
     stream(true);
     if (turns) {
       turns->poll();
