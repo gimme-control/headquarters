@@ -383,6 +383,30 @@ class Screen(unittest.TestCase):
         self.keys("q")
         self.see("Inbox")
 
+    def test_watching_a_finished_job_stays_until_enter(self):
+        self.job("Add it", "echo said-this")
+        self.open()
+        self.see("Add it")
+        self.keys("w")
+        self.see("said-this")
+        time.sleep(.5)
+        self.see("said-this", gone=("Done",))
+        self.keys("Enter")
+        self.see("Done", "Add it")
+
+    def test_every_key_is_shown_on_a_normal_terminal(self):
+        self.job("Add it")
+        self.open((80, 24))
+        self.see("enter read", "w watch", "c chat", "p project", "q quit", "● online")
+        self.keys("Enter")
+        self.see("Report", "c chat", "q back", gone=("p project", "enter read"))
+
+    def test_a_chat_without_a_free_worker_says_it_waits(self):
+        self.open()
+        self.see("No jobs yet", "● online")
+        self.keys("c")
+        self.see("Waiting for a worker")
+
     def test_what_changed_while_open_shows_up(self):
         self.open()
         self.see("No jobs yet")

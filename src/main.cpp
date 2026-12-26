@@ -345,6 +345,8 @@ int run(Args input) {
   if (op == "attach") {
     auto task = c.ask("show", p).at(0);
     if (task["policy"] == "chat") {
+      if (task["status"] == "queued" && st.tty)
+        std::cout << "Waiting for a worker..." << std::endl;
       // A polling worker may be asleep. Bound the wait if all slots are busy.
       for (int i = 0; task["status"] == "queued" && i < 20; ++i) {
         std::this_thread::sleep_for(i < 4 ? 250ms : 1s);

@@ -468,6 +468,7 @@ class App:
             yield from section("Your task", rest)
 
     def foot(self, h, w):
+        light = "" if self.online is None else "● online" if self.online else "● offline"
         if self.ask:
             lines = [(self.ask[0] + "  y / n", self.yellow | curses.A_BOLD)]
         elif self.busy or self.message:
@@ -477,11 +478,16 @@ class App:
             lines = [(fit(f"{project}: {text.splitlines()[0]}. Showing the list from {ago(self.stamp)}"
                           + ("" if ago(self.stamp) == "now" else " ago") + ".", w - 2), self.red)]
         else:
-            keys = [(k, "back" if k == "q" and self.reading else v) for k, v in KEYS if not (k == "enter" and self.reading)]
-            text = "   ".join(f"{k} {v}" for k, v in keys)
-            lines = [(text, self.dim)]
+            hints = [""]
+            for k, v in KEYS:
+                if self.reading and k in ("enter", "p"):
+                    continue
+                key = f"{k} {'back' if k == 'q' and self.reading else v}"
+                if hints[-1] and width(hints[-1]) + 3 + width(key) > w - width(light) - 4:
+                    hints.append("")
+                hints[-1] += "   "*bool(hints[-1]) + key
+            lines = [(text, self.dim) for text in hints[:max(1, h//8)]]
         self.footer = len(lines)
-        light = "" if self.online is None else "● online" if self.online else "● offline"
         for y, (text, attr) in enumerate(lines, h - len(lines)):
             last = light and y == h - 1 and w >= 30
             self.put(y, 1, fit(text, w - width(light) - 4) if last else text, attr)
@@ -549,7 +555,7 @@ class App:
         def run():
             try:
                 result = subprocess.run(self.orc_args(action, job), cwd=self.projects[job["project"]])
-                if result.returncode or (action == "attach" and job.get("policy") != "chat"):
+                if result.returncode or job.get("policy") != "chat":
                     input("\nPress Enter to go back to orcmail ")
             except KeyboardInterrupt:
                 pass  # Ctrl-C ends the viewer, not orcmail.

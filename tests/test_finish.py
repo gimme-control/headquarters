@@ -174,7 +174,9 @@ open('answer', 'w').write(input())
             master, client = self.attach(action)
             if action == "watch":
                 os.write(master, b"ignored\r")
-            os.write(master, b"\x02d")
+            for key in (b"\x02", b"d"):  # tmux takes keys without a pause for a paste
+                time.sleep(0.1)
+                os.write(master, key)
             self.assertEqual(client.wait(5), 0)
         self.stays(1.5)
         master, client = self.attach()
