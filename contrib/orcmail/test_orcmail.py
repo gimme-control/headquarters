@@ -115,6 +115,23 @@ class Controls(unittest.TestCase):
             self.assertEqual(app.drafts["new"]["request"], request)
             self.assertEqual(app.write.call_args.args[1], "")
 
+    def test_keys_wait_until_the_new_job_is_in_the_list(self):
+        app = self.app
+        app.fresh, app.attach, app.close = ("a", "2"), self.mock(), self.mock()
+        app.press(ord("a"))
+        app.press(ord("e"))
+        app.attach.assert_not_called()
+        app.close.assert_not_called()
+        self.assertIn("Job 2", app.message)
+        app.jobs["a"].append(dict(id="2", status="running"))
+        app.arrange()
+        app.press(ord("a"))
+        self.assertEqual(app.attach.call_args.args[0]["id"], "2")
+        app.fresh = ("a", "3")
+        app.press(ord("k"))  # picking another job by hand is fine
+        app.press(ord("e"))
+        app.close.assert_called_once()
+
     def test_watch_interrupt_returns_to_mail(self):
         from unittest.mock import patch
         self.app.outside = lambda run: run()

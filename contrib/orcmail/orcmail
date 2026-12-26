@@ -289,7 +289,7 @@ class App:
     def filter_project(self):
         choices = [None, *sorted(self.projects)]
         self.project = choices[(choices.index(self.project) + 1) % len(choices)]
-        self.reading, self.place, self.top = None, 0, 0
+        self.reading, self.place, self.top, self.fresh = None, 0, 0, None
         self.arrange()
 
     def arrange(self):
@@ -730,6 +730,7 @@ class App:
             if self.reading:
                 self.scroll = max(0, self.scroll + steps[c])
             else:
+                self.fresh = None
                 self.move(steps[c])
         elif c in (ord("q"), 27, curses.KEY_LEFT, ord("h")):
             if self.reading:
@@ -746,6 +747,8 @@ class App:
             self.new(chat=True)
         elif c == ord("p") and not self.reading:
             self.filter_project()
+        elif self.fresh:  # the cursor is still on another job
+            self.message = f"Job {self.fresh[1]} is not in the list yet. Try again in a moment."
         elif job := self.job():
             if c in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")):
                 self.read()
