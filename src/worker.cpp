@@ -573,8 +573,11 @@ struct Attempt {
     cancel_git = &expired;
     try {
       commit_work(tree, job["branch"], "Orc assignment " + job["id"] + " " + why + ", INCOMPLETE work", true);
-      if (git(tree, {"rev-parse", "HEAD"}) != job["base"])
+      if (git(tree, {"rev-parse", "HEAD"}) != job["base"]) {
         detail += ", INCOMPLETE work committed to " + job["branch"];
+        if (cfg.push && !push_work(tree, job["branch"], "HEAD"))
+          detail += ", push failed";
+      }
     } catch (const std::exception &e) {
       detail += string(", work NOT committed and left in the worktree: ") + e.what();
     }

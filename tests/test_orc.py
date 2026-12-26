@@ -1695,6 +1695,15 @@ open('result','w').write('ok')
         self.assertEqual(self.show(2)["status"], "review")
         self.assertIn("push failed", self.show(2)["detail"])
 
+    def test_oracle_pushes_unfinished_work(self):
+        self.oracle("open('result','w').write('part');raise SystemExit(1)")
+        (self.home / "launch/demo").write_text("#!/bin/sh\n")
+        self.orc("assign", "edit")
+        self.run_cmd(*self.oracle_worker)
+        job = self.show()
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(self.origin("show", job["branch"] + ":result"), "part")
+
     def test_oracle_job_script(self):
         # Stand-ins for sudo, systemd-run and the agents. The real ones need root.
         tools = self.home.parent / "tools"
