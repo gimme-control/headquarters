@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install a separate systemd user service per agent. Existing jobs stay untouched.
+# Install a systemd user service that runs a project's jobs here. Existing jobs stay untouched.
 # Usage: bash laptop-service.sh /absolute/repo project [SERVER]
 set -euo pipefail
 umask 077
@@ -30,11 +30,10 @@ tags=""
 if command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then
   tags="--tags gpu,cuda"
 fi
-for role in "${agents[@]}"; do
-  unit="orc-$project-$role.service"
-  cat > "$dir/$unit.new" <<EOF
+unit=orc-$project-laptop.service
+cat > "$dir/$unit.new" <<EOF
 [Unit]
-Description=Orc $project laptop $role polling worker
+Description=Orc $project laptop worker
 StartLimitIntervalSec=0
 
 [Service]
@@ -44,7 +43,7 @@ Environment=ORC_MIN_DISK_MIB=2048 ORC_MIN_FREE_MIB=1024
 Environment=ORC_MAX_LOAD=$(nproc)
 Environment=TERM=xterm-256color
 UMask=0077
-ExecStart=$bin worker --project $project $connect --name laptop-$role --chats --agent $role $tags --concurrency 3 --machine-slots 9 --gpu-slots 1 -- /usr/bin/env bash $job
+ExecStart=$bin worker --project $project $connect --name laptop --chats --agent $(IFS=,; echo "${agents[*]}") $tags --concurrency 3 --machine-slots 9 --gpu-slots 1 -- /usr/bin/env bash $job
 Restart=always
 RestartSec=10
 TimeoutStopSec=60
@@ -53,7 +52,16 @@ KillMode=mixed
 [Install]
 WantedBy=default.target
 EOF
-  mv "$dir/$unit.new" "$dir/$unit"
+mv "$dir/$unit.new" "$dir/$unit"
+# There used to be one service for each agent. They may still be running jobs.
+old=()
+for a in claude codex opencode; do
+  if [[ -f $dir/orc-$project-$a.service ]]; then old+=("orc-$project-$a.service"); fi
 done
+if (( ${#old[@]} )); then
+  systemctl --user disable "${old[@]}"
+  (cd "$dir" && rm -- "${old[@]}")
+  echo "One service now runs every agent. When no job runs, stop the old ones: systemctl --user stop ${old[*]}" >&2
+fi
 systemctl --user daemon-reload
-systemctl --user enable --now "${agents[@]/#/orc-$project-}"
+systemctl --user enable --now "$unit"

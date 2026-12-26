@@ -83,8 +83,8 @@ class Controls(unittest.TestCase):
 
     def menu(self):
         self.app.workers = {"a": [
-            dict(name="desk-claude", agent="claude", state="stale", liveness="stale"),
-            dict(name="laptop-codex", agent="codex", state="full", liveness="online"),
+            dict(name="desk", agent="claude", state="stale", liveness="stale"),
+            dict(name="laptop", agent="codex", state="full", liveness="online"),
             dict(name="oracle", agent="claude,codex", state="on-demand", liveness="stale")]}
         self.app.load_workers = self.mock()
         self.app.press(ord("c"))
@@ -469,7 +469,7 @@ class Screen(unittest.TestCase):
         self.see("Report", "c chat", "q back", gone=("p project", "enter read"))
 
     def test_chat_from_the_menu(self):
-        p = subprocess.Popen([ORC, "worker", "--name", "laptop-claude", "--chats", "--agent", "claude", "--",
+        p = subprocess.Popen([ORC, "worker", "--name", "laptop", "--chats", "--agent", "claude", "--",
                               "bash", "-c", "echo CHATTING; read -r"], env=self.env, cwd=self.repo, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (p.terminate(), p.wait(20)))
         self.open()

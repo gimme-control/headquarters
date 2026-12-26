@@ -343,7 +343,7 @@ struct Attempt {
         }
         if (label.empty()) {
           // On Oracle, oracle-job.sh needs its own helper to outlive this and stop the agent.
-          if (run.lease.worker.starts_with("laptop-"))
+          if (on_laptop(run.lease.worker))
             end_leftovers(run.job["mail"]);
           return;
         }
@@ -802,13 +802,7 @@ void worker(Client c, Options o) {
   std::signal(SIGINT, [](int) { quitting = true; });
   std::signal(SIGTERM, [](int) { quitting = true; });
   std::atomic_bool errors = false;
-  // Share negative polls across permanent slots. Never cache a successful
-  // claim or a probe that could not reserve a GPU.
-  std::mutex probes, opening;
-  Clock::time_point next_probe{};
   const bool chats = cfg.claim["chats"] == "1";
-  std::atomic_int busy = 0;
-  std::vector<std::future<void>> sessions;
   auto attempt = [&](const Row &job) {
     try {
       Attempt(cfg, job).run();
@@ -818,77 +812,60 @@ void worker(Client c, Options o) {
     }
   };
   // Look before new jobs start, so that only leftovers are found.
-  std::vector<std::jthread> pool;
+  std::jthread delivery;
   if (auto results = kept_results(cfg); !results.empty())
-    pool.emplace_back([&cfg, results, patient = !once && !drain] { deliver_kept(cfg, results, patient); });
-  // One more than there are slots, to open chats while every slot is busy.
-  for (int i = 0; i < slots + (chats && !once && !drain); ++i)
-    pool.emplace_back([&, spare = i == slots] {
-      int idle = 0;
-      while (!quitting) {
-        if (spare && busy < slots) {
-          std::this_thread::sleep_for(100ms);
-          continue;
-        }
-        try {
-          std::unique_lock probe(probes, std::defer_lock);
-          if (!once && !drain) {
-            probe.lock();
-            if (Clock::now() < next_probe) {
-              probe.unlock();
-              std::this_thread::sleep_for(100ms);
-              continue;
-            }
-          }
-          Reservation slot, accelerator;
-          auto offer = cfg.claim;
-          bool available = resources_available(memory, disk, load);
-          if (available && !slot.acquire("slot", limit)) {
-            available = chats;
-            offer["jobs"] = "0";
-          }
-          if (available && gpu && !accelerator.acquire("gpu", gpu))
-            offer["gpu_busy"] = "1";
-          auto jobs = available ? c.ask("claim", offer) : Rows{};
-          if (probe.owns_lock()) {
-            if (available && jobs.empty() && !offer.contains("gpu_busy"))
-              next_probe = Clock::now() + std::chrono::milliseconds(std::min(10000, std::max(1000, idle * 200)));
-            probe.unlock();
-          }
-          if (!jobs.empty()) {
-            idle = 0;
-            auto tags = "," + jobs.front()["tags"] + ",";
-            if (accelerator.fd >= 0 && tags.find(",gpu,") == string::npos &&
-                tags.find(",cuda,") == string::npos) {
-              close(accelerator.fd);
-              accelerator.fd = -1;
-            }
-            if (jobs.front()["policy"] == "chat") {
-              std::lock_guard lock(opening);
-              std::erase_if(sessions, [](auto &chat) { return chat.wait_for(0s) == std::future_status::ready; });
-              sessions.push_back(std::async(std::launch::async, attempt, jobs.front()));
-            } else {
-              ++busy;
-              attempt(jobs.front());
-              --busy;
-            }
-            if (!once)
-              continue;
-          }
-        } catch (const std::exception &e) {
-          std::cerr << "worker: " << e.what() << '\n';
-          errors = true;
-        }
-        if (once || drain)
-          return;
-        // Poll quickly after work, then back off to one probe per ten seconds.
-        idle = std::min(100, idle ? idle * 2 : 10);
-        for (int j = 0; j < idle && !quitting; ++j)
-          std::this_thread::sleep_for(100ms);
+    delivery = std::jthread([&cfg, results, patient = !once && !drain] { deliver_kept(cfg, results, patient); });
+  // This thread asks for work. Every job and chat runs on a thread of its own.
+  std::atomic_int busy = 0;
+  std::vector<std::future<void>> running;
+  auto pause = 2s;
+  for (int asked = 0; !quitting && !(once && asked == slots); ++asked) {
+    const int before = busy;
+    std::erase_if(running, [](auto &job) { return job.wait_for(0s) == std::future_status::ready; });
+    try {
+      auto slot = std::make_shared<Reservation>(), accelerator = std::make_shared<Reservation>();
+      auto offer = cfg.claim;
+      bool available = resources_available(memory, disk, load);
+      // A chat mostly waits for a person, so it opens while every slot is busy.
+      if (available && (before >= slots || !slot->acquire("slot", limit))) {
+        available = chats;
+        offer["jobs"] = "0";
       }
-    });
-  pool.clear();
-  sessions.clear(); // waits for the chats
+      if (available && gpu && !accelerator->acquire("gpu", gpu))
+        offer["gpu_busy"] = "1";
+      auto jobs = available ? c.ask("claim", offer) : Rows{};
+      pause = 2s;
+      if (!jobs.empty()) {
+        const auto &job = jobs.front();
+        const bool chat = job.at("policy") == "chat";
+        const auto tags = "," + job.at("tags") + ",";
+        if (chat)
+          slot.reset();
+        if (chat || (tags.find(",gpu,") == string::npos && tags.find(",cuda,") == string::npos))
+          accelerator.reset();
+        busy += !chat;
+        running.push_back(std::async(std::launch::async, [&, job, chat, slot, accelerator]() mutable {
+          attempt(job);
+          slot.reset();
+          accelerator.reset();
+          busy -= !chat;
+        }));
+        continue;
+      }
+    } catch (const std::exception &e) {
+      std::cerr << "worker: " << e.what() << '\n';
+      errors = true;
+      pause = std::min(pause * 2, 10s); // the connection may be down for long
+    }
+    if (once || (drain && !before))
+      break;
+    // Ask again soon, or at once when a job has ended.
+    for (auto next = Clock::now() + pause; !quitting && busy == before && Clock::now() < next;)
+      std::this_thread::sleep_for(100ms);
+  }
+  running.clear(); // waits for them
+  if (delivery.joinable())
+    delivery.join();
   require(!errors, "worker request failed");
 }
 } // namespace orc

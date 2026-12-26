@@ -732,7 +732,7 @@ class App:
 
     def places(self):
         """Where a chat can open, as (agent, machine, online). What is connected comes first."""
-        found = [(agent, w["name"].removesuffix("-" + agent), w["liveness"] == "online" or w["state"] == "on-demand")
+        found = [(agent, w["name"], w["liveness"] == "online" or w["state"] == "on-demand")
                  for w in self.workers.get(self.menu, []) for agent in w["agent"].split(",")]
         return sorted(found, key=lambda place: not place[2])
 

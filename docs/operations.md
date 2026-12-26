@@ -26,7 +26,7 @@ different repositories cannot share a name.
 
 * Upgrade: install the new orc on your computer, then repeat `orc login` with the same server.
 * New server address: `orc login` with the new address moves all your projects to it.
-* `orc init --laptop` also installs a service on this computer for each of Claude, Codex and OpenCode it has. Use it with `--machine laptop`. It waits if that computer is off. Run it again after an upgrade.
+* `orc init --laptop` also installs a service on this computer, which runs the ones it has of Claude, Codex and OpenCode, up to three jobs at once. Use it with `--machine laptop`. Jobs wait if that computer is off. Run it again after an upgrade.
 * `orc init --local` ignores the server and runs jobs here.
 * The login is your own SSH access, and orc uses it for everything. Anyone who can run orc as you can use that server as you.
 
@@ -62,7 +62,7 @@ uses the same restricted agent account and private copy as an unattended job.
   record chat terminal output. The provider may retain its own history.
 * Oracle attachment uses your existing server login. To return from another
   computer, configure the same server and project there. For a laptop chat, use
-  the laptop itself or set `ORC_ATTACH=laptop-claude=laptop-shell` on a client
+  the laptop itself or set `ORC_ATTACH=laptop=laptop-shell` on a client
   with access to the same coordinator. Substitute the worker name and your trusted
   SSH alias for the account running tmux. This requires inbound SSH on that laptop.
 * Exit the agent normally to save changes to the job branch for review.
@@ -108,7 +108,7 @@ orc run --agent sim --requires gpu "Run five seeds"
 Add `--connect ubuntu@192.0.2.1` to take jobs from the server's queue. The worker's clone
 needs the job's commit.
 
-Workers poll for the oldest compatible job matching project, agent (default `default`) and every required tag. `--once` polls once per slot and waits for claimed jobs. A successful worker command can report a failed assignment. Check show or runs. Arguments after `--` go directly to the program. An entire `{prompt}` argument is replaced literally. Use `orc run -- '--json'` for text resembling options. Never use prompt text as program source.
+Workers ask every two seconds for the oldest compatible job matching project, agent (default `default`) and every required tag. `--once` polls once per slot and waits for claimed jobs. A successful worker command can report a failed assignment. Check show or runs. Arguments after `--` go directly to the program. An entire `{prompt}` argument is replaced literally. Use `orc run -- '--json'` for text resembling options. Never use prompt text as program source.
 
 Keep `ORC_HOME`, by default `~/.local/state/orc`, on local Linux storage and outside all repositories.
 
@@ -241,9 +241,8 @@ stay. Weekly archives are kept in ~/.local/state/orc-archives until an operator 
 them to longer-term storage. Backup and archive timers belong on the coordinator
 only. `orc doctor` shows the age of the last backup.
 
-`orc init --laptop`, or `orc init` without a server, installs the services of this
-computer. There is one for each agent it has. They share nine reservations in
-ORC_HOME. --gpu-slots controls jobs tagged gpu or cuda. NVIDIA detection occurs
+`orc init --laptop`, or `orc init` without a server, installs one service per
+project on this computer. The services share nine reservations in ORC_HOME. --gpu-slots controls jobs tagged gpu or cuda. NVIDIA detection occurs
 at installation. Check CUDA dependencies separately. Configure ORC_MIN_FREE_MIB,
 ORC_MIN_DISK_MIB, ORC_MAX_LOAD and ORC_JOB_TIMEOUT per machine. Zero disables a
 limit. The heartbeat monitor checks deadlines including pauses. Supervised Git

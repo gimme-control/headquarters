@@ -109,7 +109,7 @@ void fetch_branch(const Client &c, const string &branch) {
   fail("cannot get branch " + branch + ": " + done.error);
 }
 
-// Services that run jobs on this computer, one for each agent installed here.
+// The service that runs jobs on this computer.
 bool work_here(const string &project, const string &host) {
   Args cmd{"bash", script("laptop-service.sh"), git(".", {"rev-parse", "--show-toplevel"}), project};
   if (!host.empty())

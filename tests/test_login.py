@@ -226,8 +226,8 @@ esac''')
     def test_without_a_login_it_runs_here(self):
         self.fake(self.laptop, "claude", "exit 0")
         self.assertIn("this computer", self.orc("init"))
-        self.assertIn("laptop --user enable --now orc-My-App-claude", (self.tmp/"systemctl").read_text())
-        unit = (self.laptop/".config/systemd/user/orc-My-App-claude.service").read_text()
+        self.assertIn("laptop --user enable --now orc-My-App-laptop", (self.tmp/"systemctl").read_text())
+        unit = (self.laptop/".config/systemd/user/orc-My-App-laptop.service").read_text()
         self.assertNotIn("--connect", unit)
         self.assertEqual(self.rows("context")[0]["coordinator"], "local")
         self.assertFalse((self.tmp/"ssh").exists())
@@ -274,15 +274,15 @@ esac''')
         self.install(self.server)
         self.orc("login", SERVER)
         self.orc("init", "--laptop")
-        unit = (self.laptop/".config/systemd/user/orc-My-App-claude.service").read_text()
+        unit = (self.laptop/".config/systemd/user/orc-My-App-laptop.service").read_text()
         self.assertIn(f"--connect {SERVER}", unit)
         # Its worker takes a job and the agent inside can report back.
-        self.orc("worker", "--connect", SERVER, "--name", "laptop-claude", "--agent", "claude", "--once", "--", "true")
+        self.orc("worker", "--connect", SERVER, "--name", "laptop", "--agent", "claude", "--once", "--", "true")
         self.orc("run", "--machine", "laptop", "--agent", "claude", "x")
-        self.orc("worker", "--connect", SERVER, "--name", "laptop-claude", "--agent", "claude", "--once", "--",
+        self.orc("worker", "--connect", SERVER, "--name", "laptop", "--agent", "claude", "--once", "--",
                  "bash", "-c", '"$ORC_BIN" memo "from the laptop"; echo two > app')
         job = self.rows("show", 1)[0]
-        self.assertEqual((job["memo"], job["status"], job["worker"]), ("from the laptop", "review", "laptop-claude"))
+        self.assertEqual((job["memo"], job["status"], job["worker"]), ("from the laptop", "review", "laptop"))
 
     # The whole day
 

@@ -92,7 +92,7 @@ if down():
     log('refused', role)
     print('ssh: connect to host oracle port 22: Network is unreachable', file=sys.stderr)
     sys.exit(255)
-args = {'human': [], 'mail': ['--mailbox']}.get(role, ['--worker', 'laptop-' + role])
+args = {'human': [], 'mail': ['--mailbox']}.get(role, ['--worker', role if role == 'laptop' else 'laptop-' + role])
 env = {k: v for k, v in os.environ.items() if not k.startswith('ORC_')}
 child = subprocess.Popen([Orc, 'serve', '--project', 'demo', *args], env=dict(env, ORC_HOME=HOME),
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -190,7 +190,7 @@ os.execvpe(a[0], a, env)
 SYSTEMCTL = """
 log('systemctl', sys.argv[1:])
 if 'is-active' in sys.argv or 'is-enabled' in sys.argv: sys.exit(not (d/'active').exists())
-if 'list-units' in sys.argv: print('orc-demo-claude.service loaded active running Orc')
+if 'list-units' in sys.argv: print('orc-demo-laptop.service loaded active running Orc')
 """
 
 # backup-timer.sh checks that lingering really came on.
@@ -375,14 +375,14 @@ class Daily(Base):
 
     def laptop_service(self):
         env = dict(self.env, HOME=str(self.user), PATH=f"{self.user}/.local/bin:/usr/bin:/bin")
-        r = subprocess.run(["bash", SCRIPTS / "laptop-service.sh", self.repo, "demo", "orc-demo-claude"], env=env,
+        r = subprocess.run(["bash", SCRIPTS / "laptop-service.sh", self.repo, "demo", "orc-demo-laptop"], env=env,
                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
         self.units = self.user / ".config/systemd/user"
         return r.returncode, r.stdout
 
     def start_laptop(self):
         """Run the installed Claude unit exactly as systemd would, minus the resource floors."""
-        unit = (self.units / "orc-demo-claude.service").read_text()
+        unit = (self.units / "orc-demo-laptop.service").read_text()
         env = {k: v for k, v in self.env.items() if k != "ORC_HOME"} | {"HOME": str(self.user)}
         for line in re.findall("^Environment=(.*)$", unit, re.M):
             env.update(v.split("=", 1) for v in shlex.split(line) if not v.startswith(("ORC_MIN", "ORC_MAX")))
@@ -748,7 +748,7 @@ open('result', 'w').write('work'); log('starts', 0)
     def test_07_model_on_the_laptop(self):
         self.assertEqual(self.install_laptop()[0], 0)
         self.start_laptop()
-        self.wait("the laptop", lambda: "laptop-claude" in self.say("workers")[1])
+        self.wait("the laptop", lambda: "laptop" in self.say("workers")[1])
         self.orc("assign", "do x", "--machine", "laptop", "--model", OTHER_MODEL)
         self.wait("the agent", lambda: self.logged("calls"))
         argv = self.logged("calls")[0]["argv"]
@@ -816,7 +816,7 @@ if 'tests' in prompt:
     @unfixed
     def test_10_assign_says_where_and_from_what(self):
         self.oracle_job(job=False)
-        self.join("laptop-claude", "claude")
+        self.join("laptop", "claude")
         with self.finding:
             text = self.say("assign", "x")[1].lower()
             self.assertIn("oracle", text)
@@ -848,7 +848,7 @@ if 'tests' in prompt:
         uncommitted = r"(?i)uncommitted|not committed|changed file|modified"
         unpushed = r"(?i)unpushed|not pushed|ahead of"
         self.oracle_job(job=False)
-        self.join("laptop-claude", "claude")
+        self.join("laptop", "claude")
         clean = self.say("assign", "x")[1]
         self.assertNotRegex(clean, uncommitted + "|" + unpushed[4:])
         self.assertEqual(self.orc("assign", "x")[0]["status"], "queued")  # JSON stays JSON
@@ -873,7 +873,7 @@ if 'tests' in prompt:
 
     @unfixed
     def test_15_jobs_nobody_can_run(self):
-        self.join("laptop-claude", "claude")
+        self.join("laptop", "claude")
         nobody = r"(?i)no .*worker|nobody|cannot run|can't run"
         self.assertNotRegex(self.say("assign", "x", "--agent", "claude")[1], nobody + "|offline|last seen")
         with self.finding:
@@ -1210,9 +1210,23 @@ final = 'answered ' + input()
         code, text = self.install_laptop(agents=("claude",))
         with self.finding:
             self.assertEqual(code, 0, text)
-            self.assertEqual([u.name for u in self.units.glob("*.service")], ["orc-demo-claude.service"])
+            self.assertEqual([u.name for u in self.units.glob("*.service")], ["orc-demo-laptop.service"])
             self.assertIn("codex", text)
             self.assertIn("opencode", text)
+
+    def test_31_one_service_replaces_the_three(self):
+        self.install_laptop(agents=("claude", "codex"))
+        units = self.units
+        for name in ("demo-claude", "demo-codex", "other-claude"):
+            (units / f"orc-{name}.service").write_text("old")
+        code, text = self.laptop_service()
+        self.assertEqual(code, 0, text)
+        self.assertEqual({u.name for u in units.iterdir()}, {"orc-demo-laptop.service", "orc-other-claude.service"})
+        self.assertIn(" --name laptop --chats --agent claude,codex ", (units / "orc-demo-laptop.service").read_text())
+        calls = [" ".join(c) for c in self.logged("systemctl")]
+        self.assertIn("--user disable orc-demo-claude.service orc-demo-codex.service", calls)
+        self.assertFalse([c for c in calls if " stop " in c or ("--now" in c and "disable" in c)])  # jobs may run there
+        self.assertIn("systemctl --user stop orc-demo-claude.service orc-demo-codex.service", text)
 
     def test_31_missing_program_is_named(self):
         code, text = self.install_laptop(agents=())
@@ -1344,7 +1358,7 @@ final = 'answered ' + input()
         self.run_cmd(*self.oracle_worker[:-3], "bash", SCRIPTS / "oracle-job.sh")
         self.assertEqual(self.install_laptop()[0], 0)
         self.start_laptop()
-        self.wait("the laptop", lambda: "laptop-claude" in self.say("workers")[1])
+        self.wait("the laptop", lambda: "laptop" in self.say("workers")[1])
         self.orc("assign", "--machine", "laptop", "--", prompt)
         self.ended(2)
         for call in self.logged("calls"):

@@ -247,7 +247,7 @@ int attach_oracle(const Client &c, Row t, bool yes) {
 
 // Jobs that `orc attach` stops and reopens. Other workers' jobs have a terminal, or nothing.
 bool reopens(const Row &t) {
-  return t.at("interactive") != "1" && (t.at("worker") == "oracle" || t.at("worker").starts_with("laptop-"));
+  return t.at("interactive") != "1" && (t.at("worker") == "oracle" || on_laptop(t.at("worker")));
 }
 bool session_open(const string &label) {
   Lock lock(label);
@@ -280,7 +280,7 @@ int attach(const Client &c, const Row &t, bool yes, bool watch) {
   auto host = t.at("host");
   // Installed laptop workers poll out and have no public hostname. Only use a
   // route explicitly supplied on this client, never one guessed from the job.
-  if (chat && host.empty() && t.at("worker").starts_with("laptop-") && alias.starts_with(prefix))
+  if (chat && host.empty() && on_laptop(t.at("worker")) && alias.starts_with(prefix))
     host = name(alias.substr(prefix.size()));
   if (!host.empty() && alias != "local") {
     require(alias == prefix + host, "remote attach requires trusted ORC_ATTACH=WORKER=ALIAS");

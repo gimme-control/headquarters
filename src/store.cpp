@@ -142,7 +142,7 @@ void migrate(DB &db) {
   // Older v3 programs ignore this column, so going back to one stays safe.
   if (db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name='model'").empty())
     db.script("ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''");
-  // Projects that share a database can each have a laptop-claude.
+  // Projects that share a database can each have a worker named laptop.
   if (db.query("SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk").empty()) {
     db.script("ALTER TABLE workers RENAME TO old_workers");
     db.script(schema);
@@ -319,10 +319,12 @@ Rows claim(DB &db, Row &p, bool idle) {
   if (p["jobs"] == "0" && p["chats"] == "0")
     return {};
   // A fresh, unchanged registration needs no rewrite on every slot probe.
-  if (q(fresh_worker).empty())
+  if (q(fresh_worker).empty()) {
+    // One worker now offers every agent. Forget its forerunners, such as laptop-claude.
+    q("DELETE FROM workers WHERE project=:project AND name=:worker||'-'||agent AND instr(','||:agent||',',','||agent||',')>0");
     q("INSERT OR REPLACE INTO workers "
     "VALUES(:worker,:project,:agent,:tags,:slots,:host,:interactive,CAST(strftime('%s','now') AS INTEGER))");
-  // laptop-claude answers to both "laptop-claude" and "laptop".
+  }
   p["offers"] = p["tags"] + ",@" + p["worker"];
   if (q(queued_work).empty())
     return {};
@@ -334,8 +336,7 @@ Rows claim(DB &db, Row &p, bool idle) {
  AND instr(','||:cooling||',',','||agent||',')=0
  AND (:gpu_busy!='1' OR (instr(','||tags||',',',gpu,')=0 AND instr(','||tags||',',',cuda,')=0))
  AND NOT EXISTS(SELECT 1 FROM json_each('["'||replace(tags,',','","')||'"]')
- WHERE value!='' AND instr(','||:offers||',',','||value||',')=0
- AND NOT (substr(value,1,1)='@' AND :worker=substr(value,2)||'-'||tasks.agent))
+ WHERE value!='' AND instr(','||:offers||',',','||value||',')=0)
  ORDER BY id LIMIT 1)SQL");
   if (jobs.empty())
     return {};
@@ -434,7 +435,7 @@ Rows assign(DB &db, Row &p, const string &project) {
   } else if (!machine.empty()) {
     name(machine);
     require(!q("SELECT 1 FROM workers WHERE project=:project AND "
-               "(name=:machine OR name=:machine||'-'||:agent) AND "
+               "name=:machine AND "
                "instr(','||agent||',',','||:agent||',')>0")
                  .empty(),
             "no " + p["agent"] + " worker on " + machine + " has ever joined, see orc workers");

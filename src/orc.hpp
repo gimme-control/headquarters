@@ -64,6 +64,8 @@ inline string project_name(const string &s) {
   require(s != "." && s != "..", "invalid name: " + s);
   return name(s);
 }
+// The worker of `orc init --laptop`. Older jobs ran on one for each agent, such as laptop-claude.
+inline bool on_laptop(const string &worker) { return worker == "laptop" || worker.starts_with("laptop-"); }
 inline Row build_info() {
   return {{"version", ORC_VERSION}, {"revision", ORC_REVISION}, {"protocol", "1"},
           {"features", "machine,github,drain,events,tail,request_id,status,history_limit,chat"}};

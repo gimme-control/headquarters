@@ -27,7 +27,7 @@ class OrcTest(unittest.TestCase):
         self.assertEqual(self.claim_job("codex")["id"], "2")
         self.assertEqual(self.show(2)["interactive"], "0")
         self.assertEqual(self.show()["status"], "queued")
-        chat = self.rpc("claim", worker="laptop-codex", agent="codex", tags="", slots="1",
+        chat = self.rpc("claim", worker="laptop", agent="codex", tags="", slots="1",
                         interactive="0", chats="1")[0]
         self.assertEqual((chat["policy"], chat["model"]), ("chat", "gpt-test"))
         self.assertEqual(self.show()["interactive"], "1")
@@ -35,7 +35,7 @@ class OrcTest(unittest.TestCase):
         self.assertEqual(self.show()["status"], "stopping")
 
     def test_chat_machine_and_queue(self):
-        self.rpc("claim", worker="laptop-claude", agent="claude", tags="", slots="1",
+        self.rpc("claim", worker="laptop", agent="claude", tags="", slots="1",
                  interactive="0", chats="1")
         self.orc("chat", "--machine", "laptop")
         self.assertEqual(self.rpc("claim", worker="oracle", agent="claude", tags="", slots="1",
@@ -69,9 +69,36 @@ class OrcTest(unittest.TestCase):
             self.orc("run", "work")
             self.assertEqual(self.show(i)["agent"], chosen)
 
+    def test_one_worker_replaces_one_for_each_agent(self):
+        claim = lambda worker, agent: self.rpc("claim", worker=worker, agent=agent, tags="", slots="1", interactive="0")
+        for agent in ("claude", "codex", "opencode"):
+            claim("laptop-" + agent, agent)
+        claim("other-claude", "claude")
+        claim("laptop", "claude,codex")
+        self.assertEqual([w["name"] for w in self.orc("workers")], ["laptop", "laptop-opencode", "other-claude"])
+
+    def test_a_worker_asks_over_one_connection(self):
+        """Whatever its number of slots. A job started later runs at once."""
+        fake = self.home.parent / "tools"
+        fake.mkdir()
+        (fake / "ssh").write_text(f'#!/bin/bash\necho x >> "{fake}/calls"\nwhile [[ $1 != serve ]]; do shift; done\nexec {Orc} "$@"\n')
+        (fake / "ssh").chmod(0o755)
+        env = dict(self.env, PATH=f"{fake}:{self.env['PATH']}")
+        worker = subprocess.Popen([Orc, "worker", "--connect", "host", "--project", "demo", "--name", "node", "--concurrency", "4",
+                                   "--", "sleep", "30"], env=env, cwd=self.repo)
+        self.addCleanup(lambda: (worker.terminate(), worker.wait(20)))
+        self.until(lambda: self.orc("workers"))
+        time.sleep(4.5)
+        self.assertEqual((fake / "calls").read_text(), "x\n")
+        for _ in range(3):
+            self.orc("assign", "x")
+        start = time.monotonic()
+        self.until(lambda: all(j["status"] == "running" for j in self.orc("list")))
+        self.assertLess(time.monotonic() - start, 3)
+
     def test_projects_can_have_workers_with_the_same_name(self):
         import sqlite3
-        node = dict(worker="laptop-claude", agent="claude", tags="", slots="1", interactive="0")
+        node = dict(worker="laptop", agent="claude", tags="", slots="1", interactive="0")
         with sqlite3.connect(self.home / "orc.sqlite3") as db:  # as an older orc made it
             db.executescript("""DROP TABLE workers; CREATE TABLE workers(name TEXT PRIMARY KEY, project TEXT, agent TEXT,
                 tags TEXT, slots INTEGER, host TEXT, interactive INTEGER, seen INTEGER);
@@ -81,8 +108,8 @@ class OrcTest(unittest.TestCase):
         self.orc("run", "work", "--agent", "claude")
         self.assertEqual(self.rpc("claim", **node)[0]["id"], "1")
         self.assertEqual(self.rpc("claim", **node, project="other"), [])
-        self.assertEqual([(w["name"], w["busy"]) for w in self.orc("workers")], [("away", "0"), ("laptop-claude", "1")])
-        self.assertEqual([(w["name"], w["busy"]) for w in self.orc("workers", "--project", "other")], [("laptop-claude", "0")])
+        self.assertEqual([(w["name"], w["busy"]) for w in self.orc("workers")], [("away", "0"), ("laptop", "1")])
+        self.assertEqual([(w["name"], w["busy"]) for w in self.orc("workers", "--project", "other")], [("laptop", "0")])
 
     def test_chat_capability_does_not_change_headless_jobs(self):
         self.orc("run", "ordinary", "--agent", "claude")
@@ -110,14 +137,14 @@ class OrcTest(unittest.TestCase):
                 self.assertEqual(db.execute("pragma user_version").fetchone(),(3,))
                 self.assertEqual(db.execute("pragma integrity_check").fetchone(),("ok",))
 
-    def test_multi_agent_alias(self):
-        opts = ("--name","desk-claude","--agent","claude,codex")
+    def test_machine_with_several_agents(self):
+        opts = ("--name","desk","--agent","claude,codex")
         self.worker("pass", *opts)
-        for i, (agent, machine) in enumerate([("claude","desk"), ("codex","desk-claude")],1):
-            self.orc("assign","job","--agent",agent,"--machine",machine)
+        for i, agent in enumerate(("claude", "codex"),1):
+            self.orc("assign","job","--agent",agent,"--machine","desk")
             self.worker("pass", *opts)
             self.assertEqual(self.show(i)["status"], "completed")
-        self.orc("assign","job","--agent","codex","--machine","desk",ok=False)
+        self.orc("assign","job","--agent","opencode","--machine","desk",ok=False)
 
     def test_context_health_and_idempotent_assignment(self):
         self.assertEqual(self.orc("context")[0]["coordinator"], "local")
@@ -481,7 +508,7 @@ else:os.execl(os.environ["TEST_BIN"],"orc","serve","--worker","node","--project"
             p.terminate()
             p.wait(6)
         self.assertEqual(len(self.orc("runs", 1)), 1)
-        self.assertEqual(len((self.home / "connections").read_text().splitlines()), 2)
+        self.assertEqual(len((self.home / "connections").read_text().splitlines()), 3)  # two to ask, one for the job
 
     def test_upload_disconnect(self):
         opts = self.transport("""for line in sys.stdin:
@@ -538,7 +565,7 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
             self.assertEqual(self.show(n)["memo"], n)
             self.assertEqual(self.run_cmd(Orc, "logs", n), n * 524288)
         pids = (self.home / "connections").read_text().splitlines()
-        self.assertEqual(len(pids), 4)
+        self.assertEqual(len(pids), 5)  # one asks for work, and each job has one and its monitor another
         for pid in pids:
             self.assertFalse(Path("/proc", pid).exists())
 
@@ -1616,12 +1643,12 @@ open('result','w').write('ok')
     def test_oracle_routing(self):
         self.oracle("print(1)")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
-        laptop = ("--name", "laptop-claude", "--agent", "claude", "--tags", "gpu")
+        laptop = ("--name", "laptop", "--agent", "claude", "--tags", "gpu")
         self.orc("assign", "x", "--machine", "laptop", ok=False)
         self.worker("print(1)", *laptop)
         self.orc("assign", "for oracle")
         self.orc("assign", "for laptop", "--machine", "laptop")
-        self.orc("assign", "by name", "--machine", "laptop-claude", "--requires", "gpu")
+        self.orc("assign", "with a tag", "--machine", "laptop", "--requires", "gpu")
         self.orc("assign", "x", "--machine", "laptop", "--agent", "codex", ok=False)
         self.orc("assign", "x", "--agent", "opencode", ok=False)
         self.orc("assign", "x", "--requires", "gpu", ok=False)
@@ -1631,7 +1658,7 @@ open('result','w').write('ok')
         self.worker("print(1)", *laptop)
         self.assertEqual(
             [r["worker"] for r in self.orc("list")],
-            ["laptop-claude", "laptop-claude", "oracle"],
+            ["laptop", "laptop", "oracle"],
         )
 
     def test_oracle_pinned(self):
@@ -1955,7 +1982,7 @@ emit('text',text='opencode memo')
 """)
         (tools / "opencode").chmod(0o700)
         script = Path(__file__).resolve().parent.parent / "scripts/laptop-job.sh"
-        self.job_worker = [Orc, "worker", "--name", "laptop-claude", "--agent", "claude,codex,opencode", "--drain",
+        self.job_worker = [Orc, "worker", "--name", "laptop", "--agent", "claude,codex,opencode", "--drain",
                            "--", "bash", str(script)]
 
     def laptop_file(self, name):
@@ -2054,7 +2081,7 @@ emit('text',text='opencode memo')
         self.assertIn("no conversation", self.on_terminal("attach", 1)[1])
         (run / "resume.env").write_text(record)
         run.rename(run.parent / "moved")
-        self.assertIn("another computer, laptop-claude", self.on_terminal("attach", 1)[1])
+        self.assertIn("another computer, laptop", self.on_terminal("attach", 1)[1])
 
     def test_oracle_dropped_connection_still_saves(self):
         self.fake_oracle()
