@@ -235,6 +235,27 @@ class OrcTest(unittest.TestCase):
         self.worker("pass", *opts)
         self.assertEqual(self.show(5)["status"], "completed")
 
+    def test_reply_to_a_job_that_ended_starts_another(self):
+        self.orc("run", "The task", "--agent", "claude", "--model", "opus", "--requires", "gpu")
+        self.assertEqual(self.orc("reply", 1, "note")[0]["reply"], "noted")
+        code = "import os,subprocess;open('made','w').write('one');subprocess.check_call([os.environ['ORC_BIN'],'memo','é'*9000])"
+        self.worker(code, "--agent", "claude", "--tags", "gpu")
+        self.orc("reply", 1, " ", ok=False)
+        made = self.orc("reply", 1, "Now add a test")[0]
+        first, job = self.show(1), self.show(2)
+        self.assertEqual((made["id"], made["reply"], made["from"]), ("2", "started", first["branch"]))
+        self.assertEqual([job[k] for k in ("agent", "model", "tags", "base", "status")],
+                         ["claude", "opus", "gpu", self.git("rev-parse", first["branch"]), "queued"])
+        self.assertTrue(job["prompt"].startswith("Now add a test\n\n---\nThis continues earlier job 1. Its changes are already"))
+        self.assertTrue(job["prompt"].endswith("The earlier task:\nThe task\n\nThe earlier report:\n" + "é" * 8000))
+        # Nothing new to start from: merged, never started, or no branch here.
+        self.orc("stop", 2)
+        self.git("merge", "-q", first["branch"])
+        for n in (1, 2):
+            self.assertEqual(self.orc("reply", n, "again")[0]["from"], "")
+            self.assertEqual(self.orc("list")[0]["base"], self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.show(1)["status"], "review")
+
     def test_failed_commit_reports_stderr(self):
         self.git("config", "user.name", "")
         self.orc("assign", "bad identity")

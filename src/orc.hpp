@@ -142,6 +142,7 @@ bool work_here(const string &project, const string &host);
 int diff(const Client &, const Row &task, bool stat);
 string merge(const Client &, const Row &task, const string &title);
 string unmerged(const Row &task);
+Row follow_up(const Client &, const Row &task, const string &text);
 int attach(const Client &, const Row &task, bool yes, bool watch);
 int oracle(Args);
 bool session_open(const string &label);

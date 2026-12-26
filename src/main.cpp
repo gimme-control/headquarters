@@ -283,6 +283,8 @@ int run(Args input) {
             "ORC_HOME inside repository");
   } else if (op != "list" && op != "workers" && op != "status" && op != "doctor" && op != "capabilities") {
     bool target = op == "show" && !o.args.empty();
+    if (op == "reply" && !agent)
+      p["request_id"] = o.get("--request-id");
     if (op == "reply")
       target = o.args.size() + o.cmd.size() > 1;
     if (!agent || target) {
@@ -301,8 +303,6 @@ int run(Args input) {
   }
   o.done();
   require(o.cmd.empty(), "unexpected command");
-  if (submit && hosted(c))
-    send_commit(c.project, p["base"]);
   if (op == "init" && hosted(c))
     host_project(c.project);
   if (op == "diff" || op == "merge") {
@@ -313,15 +313,35 @@ int run(Args input) {
     std::cout << merge(c, task, title_of(task.at("prompt"), true)) << '\n';
     return 0;
   }
-  // One word for people: answer a job that waits, or leave a note on any other.
+  // One word for people: answer a job that waits, leave a note on one that works, or go
+  // on with one that has ended.
+  string reply, from; // what became of it, for --json
   if (op == "reply" && !agent) {
-    const auto task = c.ask("show", p).at(0);
-    const bool waits = task.at("status") == "blocked";
-    op = waits && task.at("run_status") == "running" ? "resume" : "send";
-    if (waits && op == "send")
-      view.note = "Its run has ended. Start it again with: orc retry " + p["id"];
+    const auto task = c.ask("show", {{"id", p["id"]}}).at(0);
+    const auto &status = task.at("status");
+    const bool waits = status == "blocked";
+    if (waits || status == "queued" || status == "running" || status == "stopping") {
+      op = waits && task.at("run_status") == "running" ? "resume" : "send";
+      reply = op == "resume" ? "answered" : "noted";
+      if (waits && op == "send")
+        view.note = "Its run has ended. Start it again with: orc retry " + p["id"];
+    } else {
+      op = "assign";
+      reply = "started";
+      if (!from_repo)
+        check_name(c.project);
+      require(p["body"].find_first_not_of(" \t\r\n") != string::npos, "empty message");
+      auto next = follow_up(c, task, p["body"]);
+      next["request_id"] = p["request_id"];
+      from = next["branch"];
+      next.erase("branch");
+      view.note = "It continues job " + p["id"] + (from.empty() ? "." : ", from its changes. Merging it takes both.");
+      p = next;
+    }
     view.op = op;
   }
+  if ((op == "assign" || op == "chat") && hosted(c))
+    send_commit(c.project, p["base"]);
   if (op == "resolve" && !machine) {
     if (auto left = unmerged(c.ask("show", p).at(0)); !left.empty())
       view.note = left;
@@ -380,6 +400,10 @@ int run(Args input) {
         p["newest"] = "1";
     }
     auto rows = c.ask(op, p);
+    if (!reply.empty()) {
+      rows.at(0)["reply"] = reply;
+      rows.at(0)["from"] = from;
+    }
     if (newest && !c.host.empty() && !rows.empty())
       require(rows.front().contains("_newest"), "upgrade coordinator for latest thread reads");
     if (history && rows.size() > size_t(batch))

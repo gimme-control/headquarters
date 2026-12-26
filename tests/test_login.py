@@ -299,6 +299,25 @@ esac''')
         self.assertEqual((self.repo/"copy").read_text(), "two\n")
         self.assertEqual(self.rows("show", 1)[0]["status"], "completed")
 
+    def test_reply_goes_on_from_a_branch_only_the_server_has(self):
+        self.ready()
+        self.orc("run", "x")
+        self.server_worker("echo one > made")
+        made = self.orc("--json", "reply", 1, "--request-id", "again", "--", "more")
+        self.assertEqual(self.orc("--json", "reply", 1, "--request-id", "again", "--", "more").count('"replayed":"1"'), 1)
+        job, before = self.rows("show", 2)[0], self.rows("show", 1)[0]
+        self.assertIn(f'"from":"{before["branch"]}"', made)
+        self.assertEqual((job["base"], job["tags"]), (self.git("rev-parse", before["branch"]), "@oracle"))
+        self.server_worker("cat made")
+        self.assertEqual(self.rows("show", 2)[0]["status"], "completed")
+        # That one changed nothing, so the server has no branch of it.
+        self.orc("reply", 2, "and again")
+        self.assertEqual(self.rows("show", 3)[0]["base"], self.git("rev-parse", "HEAD"))
+        (self.tmp/"down").touch()
+        self.assertIn("No route to host", self.orc("reply", 1, "x", ok=False))
+        (self.tmp/"down").unlink()
+        self.assertEqual(len(self.rows("log")), 3)
+
     def test_diff_and_merge_see_what_attach_saved_later(self):
         self.ready()
         self.orc("run", "x")

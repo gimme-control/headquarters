@@ -1,4 +1,4 @@
-// The human end of a job: read its changes, merge them, or close it.
+// The human end of a job: read its changes, merge them, go on from them, or close it.
 #include "display.hpp"
 
 namespace orc {
@@ -97,6 +97,45 @@ string merge(const Client &c, const Row &t, const string &title) {
   const auto commit = git(".", {"rev-parse", "--short", "HEAD"});
   c.ask("resolve", {{"id", id}, {"run", t.at("run")}, {"body", "Merged into " + target + " as " + commit}});
   return "Merged job " + id + " into " + target + " (" + commit + ").";
+}
+
+// The assignment of a new agent that goes on where this job ended, in the same place. It
+// starts from the job's branch, or from HEAD if that has nothing new.
+Row follow_up(const Client &c, const Row &t, const string &text) {
+  const auto &branch = t.at("branch");
+  const bool oracle = t.at("worker") == "oracle";
+  string tip, tags, machine = oracle ? "oracle" : "";
+  if (!branch.empty() && (here(branch) || (oracle && hosted(c)))) {
+    try {
+      tip = tip_of(c, t);
+    } catch (const std::exception &e) {
+      // The server gets no branch from a job that changed nothing.
+      if (string(e.what()).find("couldn't find remote ref") == string::npos)
+        throw;
+    }
+  }
+  if (!tip.empty() && contains(tip))
+    tip.clear();
+  std::istringstream all(t.at("tags"));
+  for (string tag; std::getline(all, tag, ',');)
+    if (tag.starts_with('@'))
+      machine = tag.substr(1);
+    else
+      tags += (tags.empty() ? "" : ",") + tag;
+  auto part = [](const string &title, string body) {
+    if (size_t end = 16000; body.size() > end) {
+      while ((body[end] & 0xC0) == 0x80) // not inside a character
+        --end;
+      body.resize(end);
+    }
+    return body.empty() ? "" : "\n\n" + title + ":\n" + body;
+  };
+  return {{"agent", t.at("agent")}, {"model", t.at("model")}, {"machine", machine}, {"tags", tags},
+          {"base", tip.empty() ? git(".", {"rev-parse", "HEAD"}) : tip}, {"branch", tip.empty() ? "" : branch},
+          {"prompt", text + "\n\n---\nThis continues earlier job " + t.at("id") + "." +
+                         (tip.empty() ? "" : " Its changes are already in the commit you start from.") +
+                         part("The earlier task", t.at("prompt")) +
+                         part("The earlier report", t.at("memo") == t.at("detail") ? "" : t.at("memo"))}};
 }
 
 // Empty when nothing would be forgotten by closing the job.

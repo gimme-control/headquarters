@@ -178,38 +178,6 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", repo, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
 
 
-def where(job):
-    """--machine for more work in the same place."""
-    if job.get("worker") == "oracle":
-        return "oracle"
-    return next((t[1:] for t in job.get("tags", "").split(",") if t.startswith("@")), "")
-
-
-def continue_from(repo, job):
-    """The commit a follow-up starts from: the job's branch, or HEAD if it has nothing new."""
-    branch = job.get("branch", "")
-    if not re.fullmatch(r"orc/[\w.-]+", branch):
-        return ""
-    if job.get("worker") == "oracle":
-        try:
-            orc(repo, "diff", job["id"], "--stat")  # gets the newest branch from the server
-        except Failed:
-            if job["status"] != "completed":
-                raise
-    if git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch).returncode:
-        return ""
-    return "" if not git(repo, "merge-base", "--is-ancestor", branch, "HEAD").returncode else branch
-
-
-def follow_up(text, job, base):
-    def part(name, body):
-        body = body.encode()[:16000].decode(errors="ignore")
-        return f"\n\n{name}:\n{body}" if body else ""
-    start = "Its changes are already in the commit you start from." if base else ""
-    return (f"{text}\n\n---\nThis continues earlier job {job['id']}. {start}".rstrip()
-            + part("The earlier task", clean(job.get("prompt", "")).strip()) + part("The earlier report", report(job)))
-
-
 KEYS = [("enter", "read"), ("d", "diff"), ("o", "output"), ("r", "reply"), ("m", "merge"), ("e", "close"),
         ("a", "attach"), ("w", "watch"), ("s", "stop"), ("n", "new"), ("c", "chat"), ("p", "project"), ("q", "quit")]
 
@@ -680,9 +648,9 @@ class App:
         self.busy = doing
         self.background(lambda: work(request), done)
 
-    def started(self, repo, project, agent, machine, base, request, prompt="", model="", chat=False):
+    def started(self, repo, project, agent, machine, request, prompt="", model="", chat=False):
         args = ["chat" if chat else "run", "--project", project, "--request-id", request]
-        for flag, value in (("--agent", agent), ("--machine", machine), ("--base", base), ("--model", model)):
+        for flag, value in (("--agent", agent), ("--machine", machine), ("--model", model)):
             args += [flag, value] if value else []
         if not chat:
             args += ["--", prompt]
@@ -701,19 +669,16 @@ class App:
         text = self.write(draft, "", f"Job {n}: {title(job)}\n\n{quote}")
         if not text:
             self.message = "Nothing sent."
-        elif job["status"] == "blocked":
-            self.send(draft, text, "Sending...", lambda _: orc(repo, "reply", n, "--project", project, "--", text)
-                      and f"Sent. Job {n} continues with your answer.")
-        elif job["status"] in BUSY:
-            self.send(draft, text, "Saving...", lambda _: orc(repo, "reply", n, "--project", project, "--", text)
-                      and f"Saved as a note. The agent is not told while it works. Press a to talk to it.")
         else:
             def work(request):
-                base = continue_from(repo, job)
-                new = self.started(repo, project, job.get("agent"), where(job), base, request, follow_up(text, job, base))
-                self.fresh = project, new
-                return f"Started job {new}, which continues job {n}." + (f" Merging {new} takes both." if base else "")
-            self.send(draft, text, "Starting a follow-up...", work)
+                made = rows(repo, "reply", n, "--project", project, "--request-id", request, "--", text)[0]
+                if made["reply"] == "answered":
+                    return f"Sent. Job {n} continues with your answer."
+                if made["reply"] == "noted":
+                    return "Saved as a note. The agent is not told while it works. Press a to talk to it."
+                self.fresh = project, made["id"]
+                return f"Started job {made['id']}, which continues job {n}." + (f" Merging {made['id']} takes both." if made["from"] else "")
+            self.send(draft, text, "Sending...", work)
 
     def opened(self, project, number, chat=False):
         self.fresh = project, number
@@ -756,7 +721,7 @@ class App:
         repo, self.menu, self.pick = self.projects[project], None, (agent, machine)
         commit = git(repo, "rev-parse", "HEAD").stdout.strip()  # another commit makes it another request
         self.send("chat", f"{project} {agent} {machine} {commit}", "Starting...",
-                  lambda request: self.started(repo, project, agent, machine, "", request, chat=True),
+                  lambda request: self.started(repo, project, agent, machine, request, chat=True),
                   lambda number: self.opened(project, number, chat=True))
 
     def new(self):
@@ -781,7 +746,7 @@ class App:
             if project not in self.projects:
                 raise Failed(f"There is no project {clean(project)}")
             return self.started(self.projects[project], project, fields.get("Agent"), fields.get("Machine"),
-                                "", request, prompt, fields.get("Model"))
+                                request, prompt, fields.get("Model"))
         self.send("new", text, "Starting...", submit, lambda number: self.opened(project, number))
 
     # Keys

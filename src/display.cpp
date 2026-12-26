@@ -524,6 +524,7 @@ std::vector<std::pair<string, string>> next_steps(const Row &t) {
     s.push_back({"orc diff " + id, "read its changes"});
     s.push_back({"orc merge " + id, "merge them into your branch"});
     s.push_back({"orc output " + id, "see what it did"});
+    s.push_back({"orc reply " + id + " \"text\"", "ask for more, in a new job"});
     if (reopens(t))
       s.push_back({"orc attach " + id, "reopen the conversation"});
     s.push_back({"orc close " + id, "finish without merging"});
@@ -1532,10 +1533,13 @@ const std::vector<Command> &commands() {
        "Chats open live. Leave it running with Ctrl-b then d.\n"
        "  --yes   stop a running job without asking",
        "orc attach 12"},
-      {"reply", "Decide", "ID TEXT", "Answer an agent that is waiting for you", "orc reply ID TEXT",
-       "If the job is not waiting, this only saves a note on it. The agent is not told.\n"
+      {"reply", "Decide", "ID TEXT", "Answer an agent, or go on with a job that has ended",
+       "orc reply ID TEXT [--request-id KEY]",
+       "A waiting agent continues with your answer. After the job has ended a new one starts from\n"
+       "its changes, with the same agent and machine, and gets TEXT, the earlier task and its report.\n"
+       "While the job works this only saves a note on it. The agent is not told.\n"
        "Inside a job, \"$ORC_BIN\" reply TEXT posts to the job's own thread.",
-       "orc reply 12 \"Yes, keep the public API\""},
+       "orc reply 12 \"Yes, keep the public API\"\norc reply 12 \"Now add a test for it\""},
       {"merge", "Decide", "ID", "Merge the job into your current branch and close it", "orc merge ID",
        "Your checkout must have no uncommitted changes. If there is a conflict, nothing changes.\n"
        "It does not push.",

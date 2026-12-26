@@ -43,7 +43,7 @@ orc merge 12                         # take it
 
 | Decide | |
 | --- | --- |
-| `orc reply ID TEXT` | Answer an agent that is waiting for you |
+| `orc reply ID TEXT` | Answer an agent, or ask a finished job for more. A new agent continues from its changes |
 | `orc merge ID` | Merge into your current branch and close the job |
 | `orc close ID` | Finish without merging, or clear a failed job. The branch stays |
 
