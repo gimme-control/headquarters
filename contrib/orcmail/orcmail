@@ -213,6 +213,10 @@ def follow_up(text, job, base):
 KEYS = [("enter", "read"), ("d", "diff"), ("o", "output"), ("r", "reply"), ("m", "merge"), ("e", "close"),
         ("a", "attach"), ("w", "watch"), ("s", "stop"), ("n", "new"), ("c", "chat"), ("p", "project"), ("q", "quit")]
 
+MENU = [("enter", "open"), ("j k", "move"), ("q", "cancel")]
+OPEN = 10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")
+BACK = ord("q"), 27, curses.KEY_LEFT, ord("h")
+
 
 class App:
     def __init__(self):
@@ -223,6 +227,8 @@ class App:
         self.seen = load("seen.json")
         self.drafts = load("drafts.json")
         self.stamp = cache.get("time", 0)
+        self.workers = cache.get("workers", {})
+        self.menu, self.pick = None, tuple(cache.get("pick", ()))  # the project of the open menu, (agent, machine)
         self.errors, self.details = {}, {}
         self.online = None  # not known until orc answers
         self.loading, self.last = 0, 0
@@ -258,7 +264,11 @@ class App:
             return
         self.projects = projects()
         self.jobs = {p: j for p, j in self.jobs.items() if p in self.projects}
+        if self.menu not in self.projects:
+            self.menu = None
         for project, repo in self.projects.items():
+            if project not in self.workers:
+                self.load_workers(project)
             self.loading += 1
             self.background(lambda p=project, r=repo: rows(r, "log", "--project", p),
                             lambda result, error, p=project: self.loaded(p, result, error))
@@ -282,7 +292,20 @@ class App:
             self.online = not error
         self.arrange()
         if not self.loading and not self.errors:
-            save("cache.json", {"jobs": self.jobs, "time": self.stamp})
+            self.remember()
+
+    def remember(self):
+        save("cache.json", {"jobs": self.jobs, "time": self.stamp, "workers": self.workers, "pick": self.pick})
+
+    def load_workers(self, project):
+        repo = self.projects[project]
+        def done(result, error):
+            if not error:
+                self.workers[project] = result
+                self.remember()
+            elif self.menu == project:
+                self.message = error
+        self.background(lambda: rows(repo, "workers", "--project", project), done)
 
     # The list
 
@@ -367,7 +390,9 @@ class App:
         h, w = self.scr.getmaxyx()
         self.foot(h, w)
         room = h - 2 - self.footer
-        if self.reading and self.job():
+        if self.menu:
+            self.draw_menu(room, w)
+        elif self.reading and self.job():
             self.draw_job(room, w)
         else:
             self.reading = None
@@ -424,6 +449,23 @@ class App:
         self.put(y, at + 1, status, color)
         self.put(y, at + 10, right, self.dim)
 
+    def draw_menu(self, room, w):
+        self.bar(w, f"New chat in {self.menu}", "")
+        places = self.places()
+        if not places:
+            self.put(2, 3, "No machine is connected. Run orc init in this project." if self.menu in self.workers else "Checking...", self.dim)
+            return
+        at = self.chosen(places)
+        self.pick = places[at][:2]
+        top = max(0, at - room + 1)
+        for y, (agent, machine, online) in enumerate(places[top:top + max(room, 0)], 2):
+            left, status = f"   {pad(agent, 10)} {pad(machine, 14)} ", "online" if online else "offline"
+            if y - 2 + top == at:
+                self.put(y, 0, pad(left + status, w), curses.A_REVERSE)
+            else:
+                self.put(y, 0, left, 0 if online else self.dim)
+                self.put(y, width(left), status, self.green if online else self.dim)
+
     def draw_job(self, room, w):
         j = self.job()
         self.bar(w, f"{j['project']}  {j['id']}", WORDS.get(j["status"], j["status"]))
@@ -479,10 +521,11 @@ class App:
                           + ("" if ago(self.stamp) == "now" else " ago") + ".", w - 2), self.red)]
         else:
             hints = [""]
-            for k, v in KEYS:
-                if self.reading and k in ("enter", "p"):
+            reading = self.reading and not self.menu
+            for k, v in MENU if self.menu else KEYS:
+                if reading and k in ("enter", "p"):
                     continue
-                key = f"{k} {'back' if k == 'q' and self.reading else v}"
+                key = f"{k} {'back' if k == 'q' and reading else v}"
                 if hints[-1] and width(hints[-1]) + 3 + width(key) > w - width(light) - 4:
                     hints.append("")
                 hints[-1] += "   "*bool(hints[-1]) + key
@@ -621,7 +664,7 @@ class App:
         def done(result, error):
             self.busy = ""
             if error:
-                self.message = f"Not sent: {error}\nYour text is kept. Do the same again to retry."
+                self.message = f"Not sent: {error}\n" + "Your text is kept. "*(draft != "chat") + "Do the same again to retry."
                 return
             self.drafts.pop(draft, None)
             save("drafts.json", self.drafts)
@@ -632,7 +675,7 @@ class App:
         self.busy = doing
         self.background(lambda: work(request), done)
 
-    def started(self, repo, project, agent, machine, base, request, prompt, model="", chat=False):
+    def started(self, repo, project, agent, machine, base, request, prompt="", model="", chat=False):
         args = ["chat" if chat else "run", "--project", project, "--request-id", request]
         for flag, value in (("--agent", agent), ("--machine", machine), ("--base", base), ("--model", model)):
             args += [flag, value] if value else []
@@ -667,18 +710,56 @@ class App:
                 return f"Started job {new}, which continues job {n}." + (f" Merging {new} takes both." if base else "")
             self.send(draft, text, "Starting a follow-up...", work)
 
-    def new(self, chat=False):
-        if not self.projects:
-            self.message = "Run orc init in a project first."
-            return
+    def opened(self, project, number, chat=False):
+        self.fresh = project, number
+        if self.project:
+            self.project = project
+        self.message = f"Started job {number}."
+        if chat:
+            self.attach(dict(id=number, project=project, policy="chat"))
+
+    def here(self):
+        """The project for something new."""
         job = self.job()
-        project = self.project or (job["project"] if job else next(iter(self.projects)))
-        draft = "chat" if chat else "new"
+        return self.project or (job["project"] if job else next(iter(self.projects)))
+
+    # The menu for a new chat. The last known list shows at once and is brought up to date.
+
+    def places(self):
+        """Where a chat can open, as (agent, machine, online). What is connected comes first."""
+        found = [(agent, w["name"].removesuffix("-" + agent), w["liveness"] == "online" or w["state"] == "on-demand")
+                 for w in self.workers.get(self.menu, []) for agent in w["agent"].split(",")]
+        return sorted(found, key=lambda place: not place[2])
+
+    def chosen(self, places):
+        return next((n for n, place in enumerate(places) if place[:2] == self.pick), 0)
+
+    def choose(self, c, step):
+        places = self.places()
+        if c in BACK:
+            self.menu = None
+        elif places and step:
+            self.pick = places[max(0, min(len(places)-1, self.chosen(places) + step))][:2]
+        elif places and c in OPEN:
+            agent, machine, online = places[self.chosen(places)]
+            if online:
+                self.chat(self.menu, agent, machine)
+            else:
+                self.message = f"{machine} is offline."
+
+    def chat(self, project, agent, machine):
+        repo, self.menu, self.pick = self.projects[project], None, (agent, machine)
+        commit = git(repo, "rev-parse", "HEAD").stdout.strip()  # another commit makes it another request
+        self.send("chat", f"{project} {agent} {machine} {commit}", "Starting...",
+                  lambda request: self.started(repo, project, agent, machine, "", request, chat=True),
+                  lambda number: self.opened(project, number, chat=True))
+
+    def new(self):
+        project = self.here()
         start = f"Project: {project}\nAgent:   claude\nModel:   \nMachine: \n\n"
-        if self.drafts.get(draft, {}).get("text", "").startswith("Project:"):
+        if self.drafts.get("new", {}).get("text", "").startswith("Project:"):
             start = ""
-        hint = "Save to open a chat. Clear the form to cancel." if chat else "Write your task above the line."
-        text = self.write(draft, start, hint + "\nAgent: claude, codex or opencode (laptop). Model: optional.\n"
+        text = self.write("new", start, "Write your task above the line.\nAgent: claude, codex or opencode (laptop). Model: optional.\n"
                           "Machine: oracle, laptop or empty for the usual one. Starts from your last commit.\n"
                           f"Projects: {', '.join(self.projects)}")
         fields, lines = {}, text.split("\n")
@@ -687,27 +768,16 @@ class App:
             lines.pop(0)
         prompt = "\n".join(lines).strip()
         project = fields.get("Project") or project
-        if not text or (not chat and not prompt):
+        if not prompt:
             self.message = "Nothing sent."
-            return
-        if chat and prompt:
-            self.message = "Use n for a task. A new chat opens without a prompt."
             return
 
         def submit(request):
             if project not in self.projects:
                 raise Failed(f"There is no project {clean(project)}")
             return self.started(self.projects[project], project, fields.get("Agent"), fields.get("Machine"),
-                                "", request, prompt, fields.get("Model"), chat)
-
-        def opened(number):
-            self.fresh = project, number
-            if self.project:
-                self.project = project
-            self.message = f"Started job {number}."
-            if chat:
-                self.attach(dict(id=number, project=project, policy="chat"))
-        self.send(draft, text, "Starting...", submit, opened)
+                                "", request, prompt, fields.get("Model"))
+        self.send("new", text, "Starting...", submit, lambda number: self.opened(project, number))
 
     # Keys
 
@@ -726,13 +796,15 @@ class App:
         half = max(1, self.scr.getmaxyx()[0]//2)
         steps = {ord("j"): 1, curses.KEY_DOWN: 1, ord("k"): -1, curses.KEY_UP: -1, ord(" "): half, curses.KEY_NPAGE: half, 4: half,
                  curses.KEY_PPAGE: -half, 21: -half, ord("G"): 10**6, curses.KEY_END: 10**6, ord("g"): -10**6, curses.KEY_HOME: -10**6}
-        if c in steps:
+        if self.menu:
+            self.choose(c, steps.get(c))
+        elif c in steps:
             if self.reading:
                 self.scroll = max(0, self.scroll + steps[c])
             else:
                 self.fresh = None
                 self.move(steps[c])
-        elif c in (ord("q"), 27, curses.KEY_LEFT, ord("h")):
+        elif c in BACK:
             if self.reading:
                 self.reading = None
             elif c == ord("q"):
@@ -741,16 +813,19 @@ class App:
             self.last = 0
         elif self.busy:
             pass  # one thing at a time
+        elif c in (ord("n"), ord("c")) and not self.projects:
+            self.message = "Run orc init in a project first."
         elif c == ord("n"):
             self.new()
         elif c == ord("c"):
-            self.new(chat=True)
+            self.menu = self.here()
+            self.load_workers(self.menu)
         elif c == ord("p") and not self.reading:
             self.filter_project()
         elif self.fresh:  # the cursor is still on another job
             self.message = f"Job {self.fresh[1]} is not in the list yet. Try again in a moment."
         elif job := self.job():
-            if c in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")):
+            if c in OPEN:
                 self.read()
             elif action := {ord("d"): self.diff, ord("o"): self.output, ord("r"): self.reply, ord("m"): self.merge, ord("e"): self.close,
                             ord("a"): self.attach, ord("w"): self.watch, ord("s"): self.stop}.get(c):

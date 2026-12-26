@@ -1374,6 +1374,30 @@ open('result','w').write('ok')
         self.assertEqual((self.repo / "keep").read_text(), "local data")
         self.assertEqual((self.repo.parent / "result").read_text(), "from job")
 
+    def test_close_failed_and_lost_jobs(self):
+        import sqlite3
+        self.orc("run", "breaks")
+        self.worker("open('part','w').write('work'); raise SystemExit(1)")
+        before = self.show()
+        self.assertEqual(before["status"], "failed")
+        self.orc("resolve", 1, "merged", "--project", "demo")
+        after = self.show()
+        self.assertEqual((after["status"], after["memo"]), ("stopped", before["memo"]))
+        self.assertEqual(self.git("show", after["branch"] + ":part"), "work")
+        self.orc("close", 1, ok=False)
+        # A worker that comes back to a closed job is told to stop.
+        self.orc("run", "goes quiet")
+        job = self.claim_job()
+        with sqlite3.connect(self.home / "orc.sqlite3") as db:
+            db.execute("UPDATE runs SET expires=0 WHERE id=?", (job["run"],))
+        db.close()
+        self.assertEqual(self.show(2)["status"], "lost")
+        self.orc("close", 2)
+        self.assertEqual(self.show(2)["status"], "stopped")
+        self.assertEqual(self.rpc("beat", token=job["token"], worker="node")[0]["status"], "stopping")
+        self.orc("retry", 1)
+        self.assertEqual(self.show()["status"], "queued")
+
     def test_resolve_cannot_close_a_new_attempt_after_merge(self):
         first = self.review_job()
         self.orc("retry", 1)

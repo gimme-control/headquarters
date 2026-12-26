@@ -1542,7 +1542,8 @@ const std::vector<Command> &commands() {
        "It does not push.",
        "orc merge 12"},
       {"close", "Decide", "ID [TEXT]", "Finish with a job without merging it", "orc close ID [TEXT]",
-       "For review, the branch stays and TEXT is saved. For a live chat this interrupts the agent.", "orc close 12 \"Solved differently\""},
+       "The branch stays, and for review TEXT is saved. Clears a failed or lost job from the inbox too.\n"
+       "For a live chat this interrupts the agent.", "orc close 12 \"Solved differently\""},
       {"thread", "More", "ID", "Messages between you and a job", "orc thread ID [--limit N]",
        "With --limit, the newest N messages, oldest first.", "orc thread 12"},
       {"runs", "More", "ID", "Every attempt of a job", "orc runs ID [--verbose]",

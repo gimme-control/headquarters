@@ -666,9 +666,11 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
     return q("SELECT id,run,CASE typeof(chunk) WHEN 'blob' THEN lower(hex(chunk)) ELSE chunk END chunk "
              "FROM logs WHERE run=:run AND id>:after ORDER BY id LIMIT 32");
   }
-  // Closing a live chat stops its terminal. Never turn a stale merge acknowledgement into a stop.
-  if (op == "resolve" && task.front()["policy"] == "chat" && p["run"].empty() &&
-      (status == "queued" || status == "running" || status == "blocked"))
+  // Closing a live chat stops its terminal, and closing a failed or lost job gives up on it.
+  // Never turn a stale merge acknowledgement into a stop.
+  const bool dead = status == "failed" || status == "lost";
+  if (op == "resolve" && p["run"].empty() &&
+      (dead || (task.front()["policy"] == "chat" && (status == "queued" || status == "running" || status == "blocked"))))
     op = "stop";
   if (op == "block" || op == "resume" || op == "resolve" || op == "send" || op == "memo" ||
       op == "reply") {
@@ -705,8 +707,8 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   }
   bool live = !q("SELECT 1 FROM runs WHERE task=:id AND status='running'").empty();
   if (op == "stop") {
-    // Giving up on a lost job. Its worker is told if it ever comes back.
-    if (status == "lost")
+    // The worker of a lost job is told if it ever comes back.
+    if (dead)
       return q("UPDATE tasks SET status='stopped' WHERE id=:id RETURNING id,status");
     require(status == "queued" || live, "assignment is not active");
     return q("UPDATE tasks SET memo=CASE status WHEN 'blocked' THEN '' ELSE memo END,"

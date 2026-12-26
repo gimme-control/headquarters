@@ -45,7 +45,7 @@ orc merge 12                         # take it
 | --- | --- |
 | `orc reply ID TEXT` | Answer an agent that is waiting for you |
 | `orc merge ID` | Merge into your current branch and close the job |
-| `orc close ID` | Finish without merging. The branch stays |
+| `orc close ID` | Finish without merging, or clear a failed job. The branch stays |
 
 `orc help COMMAND` explains one command. `orc help --all` adds the rest.
 

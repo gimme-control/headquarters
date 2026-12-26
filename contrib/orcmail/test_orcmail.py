@@ -71,35 +71,85 @@ class Controls(unittest.TestCase):
             self.assertEqual(self.app.order, expected)
             self.assertIn(self.app.sel, expected)
 
-    def test_create_chat_and_job(self):
+    def test_new_job_passes_every_field(self):
         from unittest.mock import patch
         app = self.app
-        app.send = lambda draft, text, doing, work, *args, **kwargs: work("key")
-        for chat in (True, False):
-            app.write = self.mock(return_value="Project: b\nAgent: codex\nModel: gpt-test\nMachine: laptop\n\n" +
-                                  ("" if chat else "do it"))
-            with patch.object(orcmail, "rows", return_value=[{"id": "2"}]) as rows:
-                app.new(chat=chat)
-            args = rows.call_args.args
-            self.assertEqual(args[:2], ("/b", "chat" if chat else "run"))
-            for flag, value in [("--agent", "codex"), ("--machine", "laptop"), ("--model", "gpt-test")]:
-                self.assertEqual(args[args.index(flag)+1], value)
-            self.assertEqual("--" in args, not chat)
-
-    def test_chat_opens_after_submission_and_job_stays_in_list(self):
-        from unittest.mock import patch
-        app = self.app
-        app.background = lambda work, done: done(work(), None)
-        app.attach = self.mock()
-        app.project = "a"
-        with patch.object(orcmail, "save"), patch.object(orcmail, "rows", return_value=[{"id": "3"}]):
-            app.write = self.mock(return_value="Project: b\nAgent: claude\nModel: opus")
-            app.new(chat=True)
-            app.attach.assert_called_once_with(dict(id="3", project="b", policy="chat"))
-            self.assertEqual((app.project, app.fresh), ("b", ("b", "3")))
-            app.write = self.mock(return_value="Project: a\nAgent: claude\n\nFix this")
+        app.send = lambda draft, text, doing, work, *args: work("key")
+        app.write = self.mock(return_value="Project: b\nAgent: codex\nModel: gpt-test\nMachine: laptop\n\ndo it")
+        with patch.object(orcmail, "rows", return_value=[{"id": "2"}]) as rows:
             app.new()
-            self.assertEqual(app.attach.call_count, 1)
+        self.assertEqual(rows.call_args.args, ("/b", "run", "--project", "b", "--request-id", "key", "--agent", "codex",
+                                               "--machine", "laptop", "--model", "gpt-test", "--", "do it"))
+
+    def menu(self):
+        self.app.workers = {"a": [
+            dict(name="desk-claude", agent="claude", state="stale", liveness="stale"),
+            dict(name="laptop-codex", agent="codex", state="full", liveness="online"),
+            dict(name="oracle", agent="claude,codex", state="on-demand", liveness="stale")]}
+        self.app.load_workers = self.mock()
+        self.app.press(ord("c"))
+
+    def test_menu_lists_what_is_connected_first(self):
+        self.menu()
+        self.assertEqual(self.app.places(), [("codex", "laptop", True), ("claude", "oracle", True), ("codex", "oracle", True),
+                                             ("claude", "desk", False)])
+        self.app.load_workers.assert_called_once_with("a")  # what is shown is brought up to date
+        self.app.press(ord("q"))
+        self.assertIsNone(self.app.menu)
+
+    def test_menu_opens_the_chosen_chat(self):
+        from unittest.mock import patch
+        app = self.app
+        app.background, app.attach = lambda work, done: done(work(), None), self.mock()
+        self.menu()
+        app.press(ord("j"))
+        app.workers["a"].reverse()  # a refresh never moves the cursor to another line
+        with patch.object(orcmail, "save"), patch.object(orcmail, "rows", return_value=[{"id": "3"}]) as rows, \
+                patch.object(orcmail, "git"):
+            app.press(10)
+        args = rows.call_args.args
+        self.assertEqual(args[:4] + args[6:], ("/a", "chat", "--project", "a", "--agent", "claude", "--machine", "oracle"))
+        app.attach.assert_called_once_with(dict(id="3", project="a", policy="chat"))
+        self.assertEqual((app.menu, app.fresh), (None, ("a", "3")))
+        app.fresh = None
+        app.press(ord("c"))  # the next chat starts from the last choice
+        self.assertEqual(app.pick, ("claude", "oracle"))
+
+    def test_menu_does_not_open_a_chat_on_a_machine_that_is_off(self):
+        self.app.send = self.mock()
+        self.menu()
+        self.app.press(ord("G"))
+        self.app.press(10)
+        self.app.send.assert_not_called()
+        self.assertIn("desk is offline", self.app.message)
+        self.assertTrue(self.app.menu)
+
+    def test_a_chat_that_fails_to_start_keeps_its_request(self):
+        from unittest.mock import patch
+        app = self.app
+        app.background = lambda work, done: done(None, "offline")
+        requests = []
+        for commit in ("one", "one", "two"):
+            with patch.object(orcmail, "save"), patch.object(orcmail, "git", return_value=self.mock(stdout=commit)):
+                self.menu()
+                app.press(10)
+                requests.append(app.drafts["chat"]["request"])
+        self.assertEqual(requests[0], requests[1])
+        self.assertNotEqual(requests[1], requests[2])  # orc refuses the same request from another commit
+        self.assertIn("offline", app.message)
+
+    def test_menu_needs_its_project(self):
+        from unittest.mock import patch
+        self.menu()
+        self.app.background = self.mock()
+        with patch.object(orcmail, "projects", return_value={}):
+            self.app.refresh()
+        self.assertIsNone(self.app.menu)
+        self.app.jobs = {}
+        self.app.arrange()
+        self.app.press(ord("c"))
+        self.assertIsNone(self.app.menu)
+        self.assertIn("orc init", self.app.message)
 
     def test_retry_preserves_routing_and_request_id(self):
         from unittest.mock import patch
@@ -418,11 +468,44 @@ class Screen(unittest.TestCase):
         self.keys("Enter")
         self.see("Report", "c chat", "q back", gone=("p project", "enter read"))
 
-    def test_a_chat_without_a_free_worker_says_it_waits(self):
+    def test_chat_from_the_menu(self):
+        p = subprocess.Popen([ORC, "worker", "--name", "laptop-claude", "--chats", "--agent", "claude", "--",
+                              "bash", "-c", "echo CHATTING; read -r"], env=self.env, cwd=self.repo, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (p.terminate(), p.wait(20)))
         self.open()
         self.see("No jobs yet", "● online")
         self.keys("c")
+        self.see("New chat in demo", "claude", "laptop", "online", "enter open", "q cancel")
+        self.keys("Enter")
+        self.see("CHATTING", seconds=20)
+        self.keys("C-b", "d")
+        self.see("Working", "Chat", "running")
+
+    def test_a_chat_without_a_free_worker_says_it_waits(self):
+        self.job("Add it")  # its worker is known, and takes no chats
+        self.open()
+        self.see("Add it", "● online")
+        self.keys("c")
+        self.see("New chat in demo", "claude")
+        self.keys("Enter")
         self.see("Waiting for a worker")
+
+    def test_menu_without_a_machine(self):
+        self.open()
+        self.see("No jobs yet", "● online")
+        self.keys("c")
+        self.see("No machine is connected")
+        self.keys("q")
+        self.see("No jobs yet")
+
+    def test_close_a_failed_job(self):
+        self.job("Break it", "echo x > made; exit 1")
+        self.open()
+        self.see("Inbox", "Break it", "failed")
+        self.keys("e")
+        self.see("Close job 1 without merging?")
+        self.keys("y")
+        self.see("Closed job 1", "Done", "stopped", gone=("Inbox",))
 
     def test_what_changed_while_open_shows_up(self):
         self.open()
@@ -445,6 +528,10 @@ class Screen(unittest.TestCase):
         self.open()
         self.see("Add it")
         self.assertLess(time.time() - start, .8)
+        start = time.time()
+        self.keys("c")
+        self.see("New chat in demo", "claude")
+        self.assertLess(time.time() - start, .5)
         mail = self.tmp/"mail"
         for path in (mail, *mail.rglob("*")):
             self.assertEqual(path.stat().st_mode & 0o77, 0, path)
