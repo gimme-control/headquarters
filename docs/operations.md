@@ -112,24 +112,9 @@ Workers poll for the oldest compatible job matching project, agent (default `def
 
 Keep `ORC_HOME`, by default `~/.local/state/orc`, on local Linux storage and outside all repositories.
 
-## Live interaction and correspondence
+## Terminals and correspondence
 
-For a local terminal, start this worker in one shell and assign from another. Use an actual interactive harness in place of Python as needed.
-
-```sh
-orc worker --name console --agent repl --interactive -- python3 -i
-# From another shell
-orc assign "Inspect the data" --agent repl
-orc attach 3
-# In Python, try import os followed by print(os.environ["ORC_PROMPT"])
-# Press Ctrl-b then d
-orc attach 3
-# Detach again
-orc stop 3
-orc logs 3
-```
-
-Each interactive run has a dedicated tmux server and PTY from startup. For remote access add `--host laptop-shell` to the interactive worker and use `ORC_ATTACH=console=laptop-shell orc attach 3` with the actual worker name and an owner-configured SSH alias. It needs inbound SSH with PTY access to that worker account. If the laptop can only poll out, use a trusted human client on the laptop with `ORC_ATTACH=local` and coordinator access. Attach requires a running interactive session. Headless jobs have no terminal.
+Only chats have a terminal, see "Persistent chats". Each has its own tmux server and PTY. For remote access add `--host laptop-shell` to the worker and use `ORC_ATTACH=laptop=laptop-shell orc attach 3` with the actual worker name and an owner-configured SSH alias. It needs inbound SSH with PTY access to that worker account. If the laptop can only poll out, use a trusted human client on the laptop with `ORC_ATTACH=local` and coordinator access.
 
 Send appends to the thread. It never injects keystrokes. A harness can poll and use the following commands from its fresh worktree. Orc provides ORC_BIN, ORC_ID, ORC_RUN, ORC_PROJECT and ORC_PROMPT. Keep the run-scoped ORC_MAIL capability private.
 
@@ -154,7 +139,7 @@ orc send 3 "Here is another constraint"   # keeps it paused
 orc resume 3 "Keep the current interface and proceed"
 ```
 
-Have the harness invoke block synchronously before a consequential action. The agent-side command waits for a human resume and the harness should check the decision in the thread before proceeding. Stop on command failure. A human can also initiate a pause. The worker checks for decisions on heartbeats at one-second intervals locally and four-second intervals over SSH. A healthy connection normally adds up to one interval plus round-trip time and scheduling delay. The headless supervisor sends SIGSTOP and SIGCONT to the command's process group. For interactive jobs a live pane supervisor controls a separate foreground group on the original PTY. This avoids tmux automatically continuing a stopped pane leader. The supervisor polls the local hold every 30 ms. The worker continues to renew the lease while paused. A hold during Git checkout gates command startup after checkout completes. The database records the request first. This is not an instantaneous interlock. External operations, independent process groups and remote services can continue. Restrict irreversible permissions separately.
+Have the harness invoke block synchronously before a consequential action. The agent-side command waits for a human resume and the harness should check the decision in the thread before proceeding. Stop on command failure. A human can also initiate a pause. The worker checks for decisions on heartbeats at one-second intervals locally and four-second intervals over SSH. A healthy connection normally adds up to one interval plus round-trip time and scheduling delay. The headless supervisor sends SIGSTOP and SIGCONT to the command's process group. For chats a live pane supervisor controls a separate foreground group on the original PTY. This avoids tmux automatically continuing a stopped pane leader. The supervisor polls the local hold every 30 ms. The worker continues to renew the lease while paused. A hold during Git checkout gates command startup after checkout completes. The database records the request first. This is not an instantaneous interlock. External operations, independent process groups and remote services can continue. Restrict irreversible permissions separately.
 
 Only resume a live run. If the process has exited, send guidance and retry after inspection. A stopped terminal can still buffer input. Use the thread for decisions.
 
@@ -168,27 +153,6 @@ Single CLI invocations still start their own SSH process.
 
 Data commands accept `--json` and emit arrays of objects with string values. Empty strings represent missing values. Diagnostics go to stderr and command errors return nonzero. Text fields are limited to 64 KiB. Piped logs stream raw bytes, and `--json` logs carry hex chunks, ordered by log ID. The coordinator checks contiguous 64-bit byte offsets and rejects conflicting duplicates. Treat output as untrusted terminal data. Keep secrets out of prompts, output and terminal sessions.
 
-## How interactive jobs finish
-
-This is for workers you start yourself with `--interactive`. `orc init --laptop` does not use it.
-
-Claude, Codex and OpenCode wait for more input when their turn ends. For an `--interactive` worker Orc learns from the agent itself that it has finished, asks it to exit, saves its last message as the memo (unless the agent wrote one), commits and moves the job to review or completed.
-
-| Agent | Finish signal, for this session only |
-| --- | --- |
-| Claude | Stop, StopFailure, UserPromptSubmit, PreToolUse and idle Notification hooks in a generated file passed with `--settings`. Your own hooks still run. |
-| Codex | `-c notify=...`, which replaces a `notify` program of your own in these jobs. The thread's file in `~/.codex/sessions` is read for errors and later turns. Runs with `--no-daemon`. |
-| OpenCode | A generated plugin passed with `OPENCODE_CONFIG_CONTENT`. Runs with `--standalone`. |
-
-A session stays open while someone is attached, while the job is blocked, while the agent waits for an answer or permission, and while its background agents, commands or scheduled wakeups are active. A background server that never exits therefore keeps the job open until you stop it.
-
-* `--detach-grace SECONDS` or `ORC_DETACH_GRACE`, default 120: how long a finished session stays open after the last person detaches.
-* `--finish auto|off|claude|codex|opencode`, default auto: auto goes by the program's file name. Name the agent if the file is called something else. The program must be the agent itself, not a wrapper that rejects extra arguments.
-* A last message that ends in a question mark puts the job in review with "ended with a question", never in completed, and blocks `--auto-merge`. This is a guess from the text. It misses questions followed by more text.
-* A job that is stopped, interrupted, timed out or failed has its nonignored changes committed to the job branch with "INCOMPLETE work" in the commit message and the job detail. Repository hooks and signing are skipped for that commit. If it cannot be made, the detail says so and the worktree keeps the files.
-* The job detail has the command that reopens the closed conversation. Run it in the job's `work` folder.
-* Claude with `disableAllHooks` or `allowManagedHooksOnly` sends no signal. Such jobs still need `/exit`.
-
 ## Results and recovery
 
 * Each attempt creates a unique branch and `$ORC_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `runs ID` and `logs ID --run RUN` for history.
@@ -201,15 +165,7 @@ A session stays open while someone is attached, while the job is blocked, while 
 
 `mcp/server.py` lets Claude, ChatGPT or any other MCP client use Orc over stdio. It is installed as `~/.local/share/orc/mcp/server.py` and needs only Python 3.9+ and offers projects in registered mode plus assign, list, show, logs, inbox, thread, send, resume, stop, workers, status, doctor, events, runs, retry and resolve. There is no shell tool. Log output is cut to its last 3000 characters by default, stripped of control characters and marked as untrusted.
 
-For local headless jobs only, start these workers in a separate terminal. Skip this step if you use a server.
 
-```sh
-bash scripts/headless-workers.sh /path/to/repo
-```
-
-It serves two agents, `claude-headless` and `codex-headless`. Jobs run in worktrees and end with a memo.
-
-* The headless wrapper saves the last 60,000 bytes of the final answer as a memo. It withholds the real mailbox capability from both programs. The Codex invocation no longer grants the entire Orc state directory as a writable workspace.
 * Use only mutually trusted jobs. Same-user processes may still reach files outside their checkout. Use separate identities for projects with different trust requirements. The private flag filters mailbox visibility only.
 
 ### Generic Orc plugin
@@ -347,22 +303,6 @@ For a worker, `--log-bytes 16777216` or `ORC_LOG_BYTES=16777216` keeps the first
 so the child can finish. This applies separately to the main command and check.
 Zero disables the limit. A cap can hide later diagnostics. This is not a quota
 on worktrees, patches, bundles, provider caches or output created by job code.
-
-If startup reports a mixed schema, stop writes, preserve the original and
-choose a new backup path and an unused recovery directory. Example commands
-assume the affected ORC_HOME is already set and the current binary is on PATH.
-
-```bash
-python3 scripts/maintenance.py backup "$HOME/orc-before-repair.sqlite3"
-python3 scripts/maintenance.py --home "$HOME/orc-recovered" repair-copy "$HOME/orc-before-repair.sqlite3"
-ORC_HOME="$HOME/orc-recovered" orc --local doctor --project my-app
-```
-
-Repair validates integrity, foreign keys and the version 3 schema against a
-fresh database, including columns, indexes and triggers. It only corrects the
-version on a new copy, expires restored leases and refuses unknown layouts.
-Inspect the copy before any cutover. Worktrees and the project's
-git repository are outside the SQLite backup.
 
 ## Trust boundary
 

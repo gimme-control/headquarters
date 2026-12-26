@@ -210,14 +210,13 @@ class OrcTest(unittest.TestCase):
             self.assertEqual(self.rpc("claim",**registration),[])
 
     def test_log_budget(self):
-        for i, flags in enumerate([(), ("--interactive",)],1):
-            self.orc("assign","write")
-            self.worker("import sys;sys.stdout.write('A'*300000)", "--log-bytes", "4096", *flags)
-            self.assertEqual(self.show(i)["status"],"completed")
-            content = self.run_cmd(Orc,"logs",str(i))
-            self.assertEqual(content.count("A"),4096)
-            self.assertIn("truncated", content)
-            self.assertEqual((self.home/"runs"/self.show(i)["session"]/"output").read_text(),content)
+        self.orc("assign","write")
+        self.worker("import sys;sys.stdout.write('A'*300000)", "--log-bytes", "4096")
+        self.assertEqual(self.show()["status"],"completed")
+        content = self.run_cmd(Orc,"logs","1")
+        self.assertEqual(content.count("A"),4096)
+        self.assertIn("truncated", content)
+        self.assertEqual((self.home/"runs"/self.show()["session"]/"output").read_text(),content)
 
     def test_prompt_boundaries(self):
         prompt = "--help\n雪  ' --flag"
@@ -228,19 +227,6 @@ class OrcTest(unittest.TestCase):
                          "import json,sys;print(json.dumps(sys.argv[1:]))",*args)
             self.assertEqual(json.loads(self.run_cmd(Orc,"logs",str(i))),
                              [s.replace("{prompt}",prompt) for s in args])
-
-    def test_headless_memo(self):
-        tools = self.home.parent/"tools"
-        tools.mkdir()
-        self.env["PATH"] = str(tools)+":"+self.env["PATH"]
-        script = Path(__file__).resolve().parents[1]/"scripts/headless-workers.sh"
-        for i, agent in enumerate(("claude","codex"),1):
-            stub = tools/agent
-            stub.write_text("#!/bin/bash\nset -eu\n[[ ${ORC_MAIL:-} == disabled && -z ${ORC_HOME:-} && $* != *--add-dir* ]]\necho final\n")
-            stub.chmod(0o700)
-            self.orc("assign","job")
-            self.run_cmd(Orc,"worker","--once","--","bash",script,"_job",agent)
-            self.assertEqual(self.show(i)["memo"],"final")
 
     def test_archive_and_prune(self):
         import sqlite3
@@ -270,26 +256,6 @@ class OrcTest(unittest.TestCase):
         self.assertEqual(self.run_cmd(Orc,"logs","1"), "")
         with sqlite3.connect(backup) as con:
             self.assertEqual(con.execute("select count(*) from logs").fetchone()[0],2)
-
-    def test_mixed_schema_repair(self):
-        import sqlite3
-        tool = Path(__file__).resolve().parents[1]/"scripts/maintenance.py"
-        self.orc("assign","saved")
-        with sqlite3.connect(self.home/"orc.sqlite3") as con:
-            con.executescript("DROP INDEX task_history; PRAGMA user_version=2;")
-        self.orc("doctor",ok=False)
-        backup = self.home.parent/"backup"
-        self.run_cmd(PY,tool,"backup",backup)
-        restored = self.home.parent/"repaired"
-        self.run_cmd(PY,tool,"--home",restored,"repair-copy",backup,"--binary",Orc)
-        with sqlite3.connect(backup) as con:
-            self.assertEqual(con.execute("PRAGMA user_version").fetchone(),(2,))
-            con.execute("DROP TRIGGER changed_task")
-        invalid = self.home.parent/"invalid"
-        self.run_cmd(PY,tool,"--home",invalid,"repair-copy",backup,"--binary",Orc,ok=False)
-        self.assertFalse((invalid/"orc.sqlite3").exists())
-        self.env["ORC_HOME"] = str(restored)
-        self.assertEqual(self.show()["prompt"],"saved")
 
     def test_cursor_history(self):
         import sqlite3
@@ -576,13 +542,6 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
         for pid in pids:
             self.assertFalse(Path("/proc", pid).exists())
 
-    def test_terminal_exit(self):
-        self.orc("assign", "hello")
-        self.worker("import sys;print(sys.argv[1]);sys.exit(7)", "--interactive")
-        self.assertEqual(self.show()["status"], "failed")
-        self.assertIn("exit 7", self.show()["detail"])
-        self.assertIn("hello", self.run_cmd(Orc, "logs", "1"))
-
     def test_disconnect(self):
         import shlex
 
@@ -765,28 +724,27 @@ time.sleep(60)""")
     def test_human_pause_stops_uncooperative_program(self):
         import sqlite3
 
-        for opts in [(), ("--interactive",)]:
-            with self.subTest(opts=opts):
-                n = self.orc("assign", "timer")[0]["id"]
+        for op, opts in (("run", ()), ("chat", ("--chats",))):
+            with self.subTest(op=op):
+                n = self.orc(op, *(["timer"] if op == "run" else []), "--agent", "claude")[0]["id"]
                 worker = self.start_worker(
                     """import os,time,signal
 signal.signal(signal.SIGHUP,signal.SIG_IGN)
-print(os.getpid(),flush=True)
+open("../pid","w").write(str(os.getpid()))
 with open("progress","ab",buffering=0) as f:
  while True:
     f.write(b".")
     time.sleep(.03)
 """,
+                    "--agent",
+                    "claude",
                     *opts,
                 )
-                self.until(
-                    lambda n=n: (
-                        self.show(n)["run"] and self.run_cmd(Orc, "logs", n).strip()
-                    )
-                )
-                pid = int(self.run_cmd(Orc, "logs", n).strip())
+                self.until(lambda n=n: self.show(n)["run"])
                 label = self.show(n)["session"]
                 progress = self.home / "runs" / label / "work" / "progress"
+                self.until(progress.exists)
+                pid = int((progress.parent.parent / "pid").read_text())
                 stat = Path(f"/proc/{pid}/stat")
 
                 def stopped(stat=stat):
@@ -960,28 +918,31 @@ else:raise Exception("no overlap")
         import termios
 
         self.env["TERM"] = "xterm-256color"
-        self.orc("assign", "pty")
+        self.orc("chat")
         p = self.start_worker(
             """import os
 assert os.isatty(0)
 import time,pathlib
-print("listening",os.getpid())
-for _ in range(2):print("received",input(),os.get_terminal_size().columns,os.getpid())
+def say(*words):
+    print(*words)
+    with open("../said","a") as f:print(*words,file=f)
+say("listening",os.getpid())
+for _ in range(2):
+    word=input()
+    time.sleep(.5) # tmux delays a second resize
+    say("received",word,os.get_terminal_size().columns,os.getpid())
 while not pathlib.Path("../exit").exists():time.sleep(.05)
-print("bye")
 raise SystemExit(13)
 """,
-            "--interactive",
+            "--chats",
+            "--agent",
+            "claude",
             "--host",
             "terminal" if d else "",
         )
-        self.until(
-            lambda: (
-                "listening" in self.run_cmd(Orc, "logs", "1")
-                if self.show()["run"]
-                else False
-            )
-        )
+        self.until(lambda: self.show()["run"])
+        said = self.home / "runs" / self.show()["session"] / "said"
+        self.until(lambda: said.exists() and "listening" in said.read_text())
         if d:
             self.orc("attach", 1, ok=False)
             label = self.show()["session"]
@@ -993,7 +954,7 @@ raise SystemExit(13)
             self.env.update(
                 ORC_ATTACH="local=terminal", PATH=str(d) + ":" + self.env["PATH"]
             )
-        pid = self.run_cmd(Orc, "logs", "1").split()[1]
+        pid = said.read_text().split()[1]
         for word, cols in (("first", 90), ("again", 105)):
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, cols, 0, 0))
@@ -1016,8 +977,7 @@ raise SystemExit(13)
                     os.write(master, word.encode() + b"\r")
                     self.until(
                         lambda word=word, cols=cols: (
-                            f"received {word} {cols} {pid}"
-                            in self.run_cmd(Orc, "logs", "1")
+                            f"received {word} {cols} {pid}" in said.read_text()
                         )
                     )
                     os.write(master, b"\x02d")
@@ -1031,8 +991,6 @@ raise SystemExit(13)
         (self.home / "runs" / self.show()["session"] / "exit").touch()
         self.assertEqual(p.wait(6), 0)
         self.assertIn("exit 13", self.show()["detail"])
-        self.assertIn("bye", self.run_cmd(Orc, "logs", "1"))
-        self.orc("attach", 1, ok=False)
 
     def test_target_moved(self):
         self.orc("assign", "edit")

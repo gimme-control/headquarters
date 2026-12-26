@@ -116,36 +116,7 @@ public:
   std::optional<int> poll();
   int wait(const std::atomic_bool *cancel = nullptr);
   void pause(bool);
-  void terminate();
 };
-// What tmux reports about a job's terminal.
-struct Screen {
-  bool dead = false, attached = false;
-  std::time_t last_attached = 0, activity = 0;
-  int pid = 0;
-};
-// Follows the turns of one interactive agent session. See turn.cpp.
-class Turns {
-  string agent;
-  fs::path dir;
-  string prompt, thread, error;
-  fs::path history;
-  std::time_t ended = 0, scanned = 0;
-  int pending = 0;
-  bool confirmed = false;
-
-public:
-  bool done = false;
-  string message;
-  Turns(string agent, const fs::path &folder, string prompt);
-  void prepare(Args &, Environment &) const;
-  void poll();
-  bool finished(const Screen &, bool visited);
-  bool question() const;
-  string failure() const, reopen() const;
-};
-Row turn_event(const string &payload);
-int record(Args);
 void worker(Client, Options);
 int pane(Args);
 // Commits everything in a job's checkout, on that job's branch only. A rescue

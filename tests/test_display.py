@@ -31,37 +31,15 @@ def width(text):
     return total
 
 
-# A terminal recording like tmux pipe-pane produces: spinner frames, a window
-# title, colours, a cursor-up rewrite, carriage-return progress and a line
-# longer than the 120-column pane.
+# A window title, colours, carriage-return progress and a last line without a newline.
 NOISY = (
-    "Starting\n"
-    + "".join(f"\r{c} Thinking..." for c in "|/-\\" * 20)
-    + "\r\x1b[2KThought for 3s\n"
-    + "\x1b]0;window title\x07"
-    + "\x1b[31mred text\x1b[0m\n"
-    + "line A\nline B\n\x1b[2A\x1b[2Kline A fixed\n\x1b[1B"
-    + "progress 10%\rprogress 50%\rprogress 100%\n"
+    "Starting\n\x1b]0;window title\x07\x1b[31mred text\x1b[0m\n"
+    + "progress 10%\rprogress 50%\rprogress 100%\r\n"
     + "x" * 130 + "\n"
-    + "same\n" * 5
-    + "done\n"
+    + "same\n" * 2
+    + "done"
 )
-NOISY_TEXT = [
-    "Starting",
-    "Thought for 3s",
-    "red text",
-    "line A fixed",
-    "line B",
-    "progress 100%",
-    "x" * 130,
-    "same",
-    "  (same line 4 more times)",
-    "done",
-]
-# Ink, which Claude Code uses, clears the screen and reprints everything.
-FRAME = "".join(f"msg {i}\n" for i in range(60))
-REDRAWN = FRAME + "\x1b[2J\x1b[3J\x1b[H" + FRAME + "msg 60\n"
-ALTERNATE = "before\n\x1b[?1049h\x1b[2J\x1b[Hfull screen view\n\x1b[?1049lafter\n"
+NOISY_TEXT = ["Starting", "red text", "progress 100%", "x" * 130, "same", "same", "done"]
 HOSTILE = "Title \x1b]0;pwned\x07\x1b[2J\u202eevil\x1b[31m red\nsecond line SECRET"
 
 
@@ -357,24 +335,17 @@ class DisplayTest(unittest.TestCase):
 
     # Logs -------------------------------------------------------------------------
 
-    def test_noisy_terminal_log_reads_like_a_transcript(self):
+    def test_terminal_log_has_no_control_sequences(self):
         n = self.write_job(NOISY)
         raw = subprocess.check_output([Orc, "logs", n], cwd=self.repo, env=self.env)
         self.assertEqual(raw, NOISY.encode())
         code, text = self.tty("logs", n, NO_COLOR="1")
         self.assertEqual(code, 0)
         self.assertEqual(self.text_lines(text), NOISY_TEXT)
-        self.assertNotIn("Thinking", text)
         self.assertNotIn("window title", text)
         self.assertNotIn("\x1b", text)
-        self.assertIn("--raw", text.splitlines()[-1])
         code, raw_text = self.tty("logs", n, "--raw")
         self.assertIn("\x1b]0;window title", raw_text)
-
-    def test_redrawn_screen_is_not_repeated(self):
-        n = self.write_job(REDRAWN)
-        code, text = self.tty("logs", n, NO_COLOR="1")
-        self.assertEqual(self.text_lines(text), [f"msg {i}" for i in range(61)])
 
     def test_characters_split_between_reads(self):
         # Follow reads the log in chunks that can end inside a character.
@@ -384,16 +355,10 @@ class DisplayTest(unittest.TestCase):
         self.assertNotIn("\ufffd", text)
         self.assertEqual(text.count("雪"), 20000)
 
-    def test_full_screen_view_is_kept_in_order(self):
-        n = self.write_job(ALTERNATE)
-        code, text = self.tty("logs", n, NO_COLOR="1")
-        self.assertEqual(self.text_lines(text), ["before", "full screen view", "after"])
-
     def test_plain_log_and_tail(self):
         n = self.write_job("one\ttab\ntwo\n")
         code, text = self.tty("logs", n, NO_COLOR="1")
-        self.assertEqual(self.text_lines(text), ["one     tab", "two"])
-        self.assertNotIn("--raw", text)  # nothing was redrawn
+        self.assertEqual(self.text_lines(text), ["one    tab", "two"])
         self.assertEqual(self.run_orc("logs", n, "--tail", 4), "two\n")
         chunks = self.rows("logs", n)
         self.assertEqual(b"".join(bytes.fromhex(c["chunk"]) for c in chunks), b"one\ttab\ntwo\n")

@@ -28,39 +28,7 @@ def verify(db):
         db.execute(f"SELECT * FROM {table} LIMIT 0")
 
 
-def repair_version(copy, binary, directory):
-    """Only accept the exact v3 layout from an independent empty coordinator."""
-    if copy.execute("pragma user_version").fetchone() != (2,):
-        raise ValueError("expected mixed v2/v3 database")
-    reference = directory/"reference"
-    request = json.dumps(dict(v="1", op="init", project="reference"))+"\n"
-    result = subprocess.run([binary, "serve"], input=request, text=True, capture_output=True,
-                            env=dict(os.environ, ORC_HOME=str(reference)), timeout=20, check=True)
-    if json.loads(result.stdout) != [{"project":"reference"}]:
-        raise ValueError("cannot generate reference schema")
-    def layout(con):
-        return {(kind,name): re.sub(r"\s+", "", sql or "") for kind,name,sql in
-                con.execute("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")}
-    with closing(sqlite3.connect(reference/"orc.sqlite3")) as ref:
-        if ref.execute("pragma user_version").fetchone() != (3,):
-            raise ValueError("reference binary must use schema 3")
-        expected = layout(ref)
-    # Copies from before --model lack this column. It is always added on its own.
-    if not copy.execute("SELECT 1 FROM pragma_table_info('tasks') WHERE name='model'").fetchone():
-        copy.execute("ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''")
-    actual = layout(copy)
-    # Optional performance indexes were introduced after the original v3.
-    for index in ("task_history","queued_tasks","inbox_order","recent_failures"):
-        if ("index",index) not in actual:
-            expected.pop(("index",index), None)
-    if actual != expected:
-        raise ValueError("incomplete or unexpected schema, refusing repair")
-    with copy:
-        copy.execute("PRAGMA user_version=3")
-    verify(copy)
-
-
-def snapshot(source, target, restore=False, repair=None):
+def snapshot(source, target, restore=False):
     # Backup includes committed WAL entries. Publish only a verified, closed file.
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if any(Path(str(target) + s).exists() for s in ("", "-wal", "-shm", "-journal")):
@@ -72,8 +40,6 @@ def snapshot(source, target, restore=False, repair=None):
                 src.backup(dst, pages=256)
                 dst.execute("PRAGMA journal_mode=DELETE")
                 verify(dst)
-                if repair:
-                    repair_version(dst, repair, Path(tmp))
                 if restore:
                     # Normal expiry permits a disconnected worker to reconnect.
                     # A restored queue must not accept the original credentials.
@@ -508,9 +474,6 @@ def main():
     sub = p.add_subparsers(dest="op", required=True)
     sub.add_parser("backup").add_argument("destination", type=Path)
     sub.add_parser("restore").add_argument("snapshot", type=Path)
-    repair = sub.add_parser("repair-copy", help="restore a verified mixed-schema backup to a fresh home")
-    repair.add_argument("snapshot", type=Path)
-    repair.add_argument("--binary", default="orc")
     sub.add_parser("storage")
     sub.add_parser("daily")
     tidy = sub.add_parser("clean", help="list finished checkouts and merged branches that can go, on any machine")
@@ -553,9 +516,9 @@ def main():
         return
     if args.op == "backup":
         return snapshot(db, args.destination)
-    if args.op in ("restore", "repair-copy"):
+    if args.op == "restore":
         args.home.mkdir(mode=0o700, parents=True, exist_ok=False)
-        return snapshot(args.snapshot, db, restore=True, repair=getattr(args,"binary",None))
+        return snapshot(args.snapshot, db, restore=True)
     if args.op == "storage":
         return storage(args.home, db)
     if args.archive_dir:

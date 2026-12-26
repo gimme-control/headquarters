@@ -74,8 +74,6 @@ void check_name(const string &project) {
 int run(Args input) {
   if (!input.empty() && input.front() == "_pane")
     return pane(input);
-  if (!input.empty() && input.front() == "_turn")
-    return record(input);
   if (!input.empty() && input.front() == "_oracle")
     return oracle(input);
   Options o(input);
@@ -368,10 +366,9 @@ int run(Args input) {
     follow_logs(c, st, p, raw || !st.tty);
     return 0;
   }
-  // Logs on a terminal are replayed through a screen. Piped logs stay byte for byte.
-  std::optional<Replay> screen;
-  if (op == "logs" && !machine && !raw && st.tty)
-    screen.emplace();
+  // Logs on a terminal are cleaned. Piped logs stay byte for byte.
+  const bool readable = op == "logs" && !machine && !raw && st.tty;
+  string log;
   Rows shown;
   int count = 0;
   while (true) {
@@ -477,10 +474,7 @@ int run(Args input) {
         std::cout << (count ? "," : "") << json(r);
       else if (op == "logs") {
         auto bytes = decode(r.at("chunk"));
-        if (screen)
-          screen->feed(bytes);
-        else
-          std::cout << bytes;
+        std::cout << (readable ? plain_lines(log, bytes) : bytes);
       } else
         shown.push_back(r);
       ++count;
@@ -497,8 +491,10 @@ int run(Args input) {
     return 0;
   }
   if (op == "logs") {
-    if (screen)
-      print_transcript(std::cout, st, *screen, p["id"]);
+    if (readable && !log.empty())
+      std::cout << plain_lines(log, "\n");
+    else if (readable && !count)
+      std::cout << "No output yet.\n";
     return 0;
   }
   if (view.shown && int(shown.size()) > view.shown) {

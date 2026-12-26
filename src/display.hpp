@@ -67,75 +67,8 @@ void render(std::ostream &, const Style &, const View &, const Rows &);
 void render_version(std::ostream &, const Style &);
 void render_intro(std::ostream &, const Style &);
 
-// A small terminal screen. Feeding it a tmux recording replays the cursor
-// movement, so redraws and spinners collapse into the text that stayed visible.
-class Replay {
-public:
-  explicit Replay(int width = 120, int height = 40);
-  void feed(std::string_view bytes);
-  std::vector<string> take();          // lines that became final since the last call
-  std::vector<string> visible() const; // what the screen shows now
-  std::vector<string> finish();        // commit the screen and return the rest
-  bool redrawn() const { return controls; }
-
-private:
-  using Cells = std::vector<string>;
-  struct Line {
-    Cells cells;
-    bool wrapped = false;
-  };
-  enum class State { Text, Esc, EscInter, Csi, Str, StrEsc };
-  int W, H;
-  std::vector<Line> grid, main_grid;
-  bool alt = false, autowrap = true, pending = false, controls = false;
-  int x = 0, y = 0, top = 0, bottom = 0, saved_x = 0, saved_y = 0, main_x = 0, main_y = 0;
-  State state = State::Text;
-  string params;
-  bool intermediate = false;
-  string cut, partial;
-  std::vector<string> history;
-  size_t taken = 0;
-  bool replay = false;
-  std::vector<string> held;
-  std::vector<size_t> starts;
-
-  Line blank() const;
-  void codepoint(char32_t);
-  void control(char32_t);
-  void print(char32_t);
-  void escape(char32_t);
-  void csi(char);
-  void mode(int, bool);
-  void linefeed();
-  void newline();
-  void scroll_up(int);
-  void scroll_down(int);
-  void erase_line(int);
-  void erase_display(int);
-  void clear();
-  void enter_alt();
-  void leave_alt();
-  void commit_rows(const std::vector<Line> &);
-  void commit(const Line &);
-  void emit(string);
-  void settle();
-  string text(const Line &, bool trim) const;
-};
-
-// Drops repeated blank lines and folds runs of an identical line.
-class Tidy {
-public:
-  explicit Tidy(const Style &s) : st(s) {}
-  std::vector<string> push(const string &);
-  std::vector<string> flush();
-
-private:
-  const Style &st;
-  string last;
-  int repeats = 0;
-  bool started = false, blank = false;
-};
-
-void print_transcript(std::ostream &, const Style &, Replay &, const string &id);
+// Program output for a terminal, one whole line at a time. REST keeps what comes after
+// the last one. A line that was redrawn, such as a progress bar, shows its last state.
+string plain_lines(string &rest, std::string_view bytes);
 void follow_logs(const Client &, const Style &, Row request, bool raw);
 } // namespace orc

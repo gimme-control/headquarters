@@ -615,16 +615,14 @@ open('result', 'w').write('work'); log('starts', 0)
             self.assertRegex(self.outcome(), SAVED)
 
     def test_02_stop_saves_work(self):
-        for n, opts in enumerate(((), ("--interactive",)), 1):
-            self.orc("assign", "x")
-            self.local(BUSY, "--once", *opts)
-            self.wait("the agent", lambda n=n: len(self.logged("starts")) == n)
-            self.orc("stop", n)
-            self.assertEqual(self.ended(n)["status"], "stopped")
+        self.orc("assign", "x")
+        self.local(BUSY, "--once")
+        self.busy()
+        self.orc("stop", 1)
+        self.assertEqual(self.ended()["status"], "stopped")
         with self.finding:
-            for n in (1, 2):
-                self.assert_saved(n)
-                self.assertRegex(self.outcome(n), SAVED)
+            self.assert_saved()
+            self.assertRegex(self.outcome(), SAVED)
 
     def test_02_worker_sigterm_saves_work(self):
         self.orc("assign", "x")
@@ -769,7 +767,7 @@ open('result', 'w').write('work'); log('starts', 0)
             self.tool(agent, CLAUDE)
             self.orc("assign", "do x", "--agent", agent, "--model", "some/model")
             before = len(self.logged("calls"))
-            self.start(Orc, "worker", "--once", "--interactive", "--name", agent, "--agent", agent, "--",
+            self.start(Orc, "worker", "--once", "--name", agent, "--agent", agent, "--",
                        self.bin / agent, *args)
             self.wait(agent, lambda n=before: len(self.logged("calls")) > n)
             argv = self.logged("calls")[-1]["argv"]
@@ -1269,8 +1267,8 @@ final = 'answered ' + input()
             self.assert_saved()
 
     def test_race_two_attaches(self):
-        self.orc("assign", "x")
-        self.local(BUSY + "print('bye')", "--once", "--interactive")
+        self.orc("chat")
+        self.local(BUSY + "print('bye')", "--once", "--chats", "--agent", "claude")
         self.busy()
         seats = [self.terminal("attach", 1) for _ in range(2)]
         for _, screen in seats:

@@ -83,13 +83,12 @@ struct Config {
   Row claim;
   Args cmd, check;
   string mailbox, target;
-  string finish;
-  bool interactive, merge, push;
-  int timeout, log_limit, grace;
+  bool merge, push;
+  int timeout, log_limit;
 };
 
 // Drain excess output instead of closing the stream and killing the job
-// with SIGPIPE. Both direct children and tmux pipe-pane write to this FIFO.
+// with SIGPIPE. Jobs write to this FIFO.
 class Capture {
   fs::path fifo;
   int fd = -1;
@@ -199,7 +198,6 @@ struct Attempt {
   string memo;
   Outcome state = Outcome::Failed;
   string detail;
-  std::unique_ptr<Turns> turns;
   Attempt(const Config &c, Row row)
       : cfg(c), job(std::move(row)), chat(job["policy"] == "chat"), lease(c.client),
         dir(home / "runs" / job.at("session")), tree(dir / "work"), log(dir / "output") {
@@ -290,7 +288,7 @@ struct Attempt {
     if (pause != blocked && !stop()) {
       if (child)
         child->pause(pause);
-      if (cfg.interactive || chat) {
+      if (chat) {
         if (pause)
           require(bool(std::ofstream(dir / "paused")), "cannot pause terminal");
         else
@@ -320,22 +318,6 @@ struct Attempt {
     capture.check();
     return rc;
   }
-  Screen screen(const string &label) {
-    Screen s;
-    // An empty last-attached time means nobody has ever looked.
-    std::istringstream in(checked(tmux(label, {"display-message", "-p",
-        "#{pane_dead} #{session_attached} #{pane_pid} #{window_activity} #{session_last_attached}"})));
-    int clients = 0;
-    in >> s.dead >> clients >> s.pid >> s.activity >> s.last_attached;
-    s.attached = clients > 0;
-    return s;
-  }
-  // Ask the agent to exit, then let the pane supervisor clean up its group.
-  void close_session() {
-    std::ofstream(dir / "finish").put('1');
-    for (int i = 0; i < 160 && !stop() && !fs::exists(dir / "done"); ++i)
-      std::this_thread::sleep_for(50ms);
-  }
   int supervise_command(const Args &args, bool tty, const fs::path &output, const Capture &capture) {
     Environment vars{{"ORC_BIN", exe},
                      {"ORC_HOME", home},
@@ -349,9 +331,6 @@ struct Attempt {
                      {"ORC_CONNECT", cfg.mailbox},
                      {"ORC_PROMPT", chat ? "" : job["prompt"]},
                      {"ORC_RUN", job["run"]}};
-    auto argv = args;
-    if (tty && turns)
-      turns->prepare(argv, vars);
 
     string label = job["session"];
     struct Session {
@@ -378,24 +357,17 @@ struct Attempt {
         }
       }
     } session{*this, {}};
-    if (tty) {
-      // Start recording before releasing the real process on its PTY.
+    if (chat && tty) {
       std::ofstream file(dir / "argv", std::ios::binary);
-      for (auto &a : argv)
+      for (auto &a : args)
         file << a << '\0';
       file.close();
       require(bool(file), "cannot save arguments");
-      vars["ORC_OUTPUT"] = output;
       Process start(tmux(label, {"new-session", "-d", "-s", label, "-x", "120", "-y", "40", exe,
                                  "_pane", dir, ";", "set-option", "-w", "remain-on-exit", "on"}),
                     tree, vars, dir / "tmux");
       require(start.wait() == 0, "tmux startup failed");
       session.label = label;
-      // A long-lived chat is watched via tmux. Do not archive every terminal redraw.
-      if (!chat)
-        require(!exec(tmux(label, {"pipe-pane", "-t", "=" + label + ":0.0", "cat > \"$ORC_OUTPUT\""}))
-                     .code,
-                "tmux recording failed");
       std::ofstream(dir / "ready").put('1');
     } else {
       std::lock_guard lock(control);
@@ -407,7 +379,6 @@ struct Attempt {
     }
     auto next = Clock::now();
     auto delay = 5ms;
-    std::time_t visited = 0;
     while (!stop()) {
       capture.check();
       if (!tty) {
@@ -419,40 +390,13 @@ struct Attempt {
       } else if (fs::exists(dir / "done")) {
         int code = -1;
         std::ifstream(dir / "done") >> code;
-        if (code >= 0) {
-          // Let pipe-pane drain the last PTY bytes before destroying its server.
-          for (int i = 0; !chat && i < 100 && !stop(); ++i) {
-            if (checked(tmux(label, {"display-message", "-p", "#{pane_pipe}"})) == "0")
-              break;
-            std::this_thread::sleep_for(10ms);
-          }
+        if (code >= 0)
           return code;
-        }
       }
       if (Clock::now() >= next) {
         stream(false);
-        if (tty) {
-          auto view = screen(label);
-          if (view.dead && !fs::exists(dir / "done"))
-            fail("terminal disappeared");
-          if (turns) {
-            turns->poll();
-            auto free = [&] {
-              visited = std::max(visited, view.attached ? std::time(nullptr) : view.last_attached);
-              return !blocked && !fs::exists(dir / "done") && turns->finished(view, visited) &&
-                     (!visited || std::time(nullptr) - visited >= cfg.grace);
-            };
-            // Look again after asking the coordinator, which can take seconds.
-            if (free() && refresh() && !stop()) {
-              view = screen(label);
-              turns->poll();
-              if (free()) {
-                close_session();
-                return stop() ? 130 : 0;
-              }
-            }
-          }
-        }
+        if (tty && checked(tmux(label, {"display-message", "-p", "#{pane_dead}"})) == "1" && !fs::exists(dir / "done"))
+          fail("terminal disappeared");
         next = Clock::now() + (chat ? 5s : 1s);
       }
       std::this_thread::sleep_for(delay);
@@ -487,17 +431,10 @@ struct Attempt {
         a = chat ? "" : job["prompt"];
       else if (a == "--prompt={prompt}")
         a = "--prompt=" + (chat ? "" : job["prompt"]);
-    if (!chat && !cfg.finish.empty())
-      turns = std::make_unique<Turns>(cfg.finish, dir, job["prompt"]);
-    int rc = command(args, cfg.interactive || chat, log);
+    int rc = command(args, chat, log);
     if (chat && rc == 130)
       rc = 0; // Ctrl-C is a usual way to leave a chat
     stream(true);
-    if (turns) {
-      turns->poll();
-      if (!stop() && !(detail = turns->failure()).empty())
-        return;
-    }
     detail = "exit " + to_string(rc);
     if (rc || stop()) {
       if (rc && !stop()) {
@@ -521,11 +458,9 @@ struct Attempt {
     detail = "prepare commit";
     commit_work(tree, job["branch"], "Orc assignment " + job["id"]);
     auto candidate = g({"rev-parse", "HEAD"});
-    // Never complete or merge past what looks like a question to the user.
-    const bool question = turns && turns->question();
     if (candidate == job["base"]) {
-      detail = question ? "ended with a question, no changes" : "exit 0";
-      state = question ? Outcome::Review : Outcome::Completed;
+      detail = "exit 0";
+      state = Outcome::Completed;
       return;
     }
     state = Outcome::Review;
@@ -536,9 +471,7 @@ struct Attempt {
       detail = push_work(tree, job["branch"], candidate) ? "pushed " + job["branch"] + " for review"
                                                          : "push failed, changes retained for review";
     }
-    if (question)
-      detail = "ended with a question, " + detail;
-    if (chat || question || !cfg.merge || !ready())
+    if (chat || !cfg.merge || !ready())
       return;
     require(!cfg.check.empty(), "no check configured");
     require(clean(tree), "dirty candidate");
@@ -660,11 +593,7 @@ struct Attempt {
     if (state == Outcome::Failed || state == Outcome::Stopped)
       preserve(status_name(state));
     detail += " on " + lease.worker + " in " + dir.string();
-    if (turns && !turns->reopen().empty())
-      detail += ", reopen in work/ with: " + turns->reopen();
-    if (turns && turns->done && !replaced)
-      memo = turns->message;
-    if (std::ifstream left(dir / "memo", std::ios::binary); left && !turns && !replaced)
+    if (std::ifstream left(dir / "memo", std::ios::binary); left && !replaced)
       memo.assign(std::istreambuf_iterator<char>(left), {}); // from laptop-job.sh
     if (!lease.host.empty() && !replaced)
       keep();
@@ -806,15 +735,7 @@ int pane(Args input) {
     Process job(args, fs::current_path(), {}, {}, {}, true, true, -1, true);
     bool paused = false;
     rc = 130;
-    // Orc saw the agent finish. Allow it a moment to exit by itself.
-    std::optional<Clock::time_point> closing;
     while (!stopped()) {
-      if (!closing && fs::exists(dir / "finish")) {
-        job.terminate();
-        closing = Clock::now() + 5s;
-      }
-      if (closing && Clock::now() >= *closing)
-        break;
       if (auto code = job.poll()) {
         rc = *code;
         break;
@@ -850,19 +771,7 @@ void worker(Client c, Options o) {
   cfg.cmd = o.cmd;
   cfg.merge = o.flag("--auto-merge");
   cfg.push = o.flag("--push");
-  cfg.interactive = o.flag("--interactive");
   cfg.mailbox = o.get("--mailbox", c.host);
-  cfg.grace = number(o.get("--detach-grace", env("ORC_DETACH_GRACE", "120")), 0, 604800);
-  // Known interactive agents wait for more input instead of exiting.
-  cfg.finish = o.get("--finish", "auto");
-  const Args known{"claude", "codex", "opencode"};
-  auto agent = [&](const string &s) { return std::find(known.begin(), known.end(), s) != known.end(); };
-  require(cfg.finish == "auto" || cfg.finish == "off" || agent(cfg.finish),
-          "--finish needs auto, off, claude, codex or opencode");
-  if (cfg.finish == "auto" && !cfg.cmd.empty())
-    cfg.finish = fs::path(cfg.cmd.front()).filename();
-  if (!cfg.interactive || !agent(cfg.finish))
-    cfg.finish.clear();
   require(!cfg.push || (!cfg.merge && c.host.empty()), "--push needs a local worker without --auto-merge");
   if (!c.host.empty()) {
     require(!cfg.merge, "remote integration requires local review");
@@ -872,7 +781,7 @@ void worker(Client c, Options o) {
                {"agent", o.get("--agent", "default")},
                {"tags", o.get("--tags")},
                {"slots", to_string(slots)},
-               {"interactive", cfg.interactive ? "1" : "0"},
+               {"interactive", "0"},
                {"chats", o.flag("--chats") ? "1" : "0"},
                {"host", o.get("--host")}};
   auto check = o.get("--check");
