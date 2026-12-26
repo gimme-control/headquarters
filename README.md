@@ -92,8 +92,8 @@ orc chat --agent codex --machine oracle
 
 Detach with Ctrl-b then d, find the ID in `orc log`, and return with `orc attach ID`.
 Use `orc watch ID` to look without typing into the chat. Exit the agent normally
-to save changes for review. `orc close ID` interrupts a live chat. Detached chats
-use a worker slot until they end. See [setup and limits](docs/operations.md#persistent-chats).
+to save changes for review. `orc close ID` interrupts a live chat. Chats
+do not use up worker slots. See [setup and limits](docs/operations.md#persistent-chats).
 
 ## Inbox
 

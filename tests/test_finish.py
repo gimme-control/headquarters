@@ -186,6 +186,44 @@ open('answer', 'w').write(input())
         self.assertEqual(self.git("show", task["branch"] + ":answer"), "hello")
         self.assertEqual(self.orc("logs", 1), [])
 
+    def test_chat_and_job_run_side_by_side(self):
+        """With one slot, for a permanent worker and for one that leaves when nothing is queued."""
+        self.env.pop("TMUX", None)
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        n = 0
+        for kind in ((), ("--drain",)):
+            hold = self.home.parent / f"hold{n}"
+            code = f"if [[ $ORC_CHAT == 1 ]]; then read -r; else while [[ ! -e '{hold}' ]]; do sleep .05; done; fi"
+            command = [Orc, "worker", "--name", "node", "--chats", "--agent", "claude", "--machine-slots", "1", *kind,
+                       "--", "bash", "-c", code]
+            start = lambda: subprocess.Popen(command, env=self.env, cwd=self.repo)
+            job, chat, later = n + 1, n + 2, n + 3
+            n += 3
+            self.orc("run", "work", "--agent", "claude")
+            workers = [start()]
+            self.addCleanup(lambda all=workers: [(w.terminate(), w.wait(20)) for w in all if w.poll() is None])
+            self.until(lambda: self.show(job)["status"] == "running")
+            self.orc("chat")
+            if kind:  # the server starts a worker for each assignment
+                workers.append(start())
+            self.until(lambda: self.show(chat)["status"] == "running")
+            hold.touch()
+            self.until(lambda: self.show(job)["status"] == "completed")
+            self.orc("run", "more", "--agent", "claude")
+            if kind:
+                workers.append(start())
+            self.until(lambda: self.show(later)["status"] == "completed")
+            self.assertEqual(self.show(chat)["status"], "running")
+            session = self.show(chat)["session"]
+            self.until(lambda: (self.home / "runs" / session / "ready").exists())
+            self.run_cmd("tmux", "-L", session, "send-keys", "-t", session, "Enter")
+            self.until(lambda: self.show(chat)["status"] == "completed")
+            if kind:
+                self.assertEqual([w.wait(20) for w in workers], [0, 0, 0])
+            else:
+                workers[0].terminate()
+                self.assertEqual(workers[0].wait(20), 0)
+
     def test_finishes_saves_memo_and_commits(self):
         text = 'Done: "quoted" ünïcode\n\n* second line'
         self.start(f"open('result','w').write('work');stop({text!r})")

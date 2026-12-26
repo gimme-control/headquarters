@@ -1026,7 +1026,6 @@ final = 'answered ' + input()
             order = self.wait("both projects", lambda: "second" in (o := self.logged("order")) and o, 5)
             self.assertLess(order.index("second"), 5, "second had to wait for the whole other queue")
 
-    @unfixed
     def test_24_two_unnamed_workers(self):
         repo = self.other_repo("second")
         self.orc("assign", "x")
@@ -1034,8 +1033,7 @@ final = 'answered ' + input()
         self.local(BUSY)
         self.busy()
         self.local("exit()", cwd=repo)
-        with self.finding:
-            self.wait("the second project", lambda: "completed" in self.say("list", cwd=repo)[1], 5)
+        self.wait("the second project", lambda: "completed" in self.say("list", cwd=repo)[1], 5)
 
     @unfixed
     def test_25_login_and_limits_hold_the_queue(self):

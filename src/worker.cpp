@@ -1,6 +1,7 @@
 #include "orc.hpp"
 #include <condition_variable>
 #include <csignal>
+#include <future>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -889,16 +890,32 @@ void worker(Client c, Options o) {
   std::atomic_bool errors = false;
   // Share negative polls across permanent slots. Never cache a successful
   // claim or a probe that could not reserve a GPU.
-  std::mutex probes;
+  std::mutex probes, opening;
   Clock::time_point next_probe{};
+  const bool chats = cfg.claim["chats"] == "1";
+  std::atomic_int busy = 0;
+  std::vector<std::future<void>> sessions;
+  auto attempt = [&](const Row &job) {
+    try {
+      Attempt(cfg, job).run();
+    } catch (const std::exception &e) {
+      std::cerr << "worker: " << e.what() << '\n';
+      errors = true;
+    }
+  };
   // Look before new jobs start, so that only leftovers are found.
   std::vector<std::jthread> pool;
   if (auto results = kept_results(cfg); !results.empty())
     pool.emplace_back([&cfg, results, patient = !once && !drain] { deliver_kept(cfg, results, patient); });
-  for (int i = 0; i < slots; ++i)
-    pool.emplace_back([&] {
+  // One more than there are slots, to open chats while every slot is busy.
+  for (int i = 0; i < slots + (chats && !once && !drain); ++i)
+    pool.emplace_back([&, spare = i == slots] {
       int idle = 0;
       while (!quitting) {
+        if (spare && busy < slots) {
+          std::this_thread::sleep_for(100ms);
+          continue;
+        }
         try {
           std::unique_lock probe(probes, std::defer_lock);
           if (!once && !drain) {
@@ -911,7 +928,11 @@ void worker(Client c, Options o) {
           }
           Reservation slot, accelerator;
           auto offer = cfg.claim;
-          bool available = resources_available(memory, disk, load) && slot.acquire("slot", limit);
+          bool available = resources_available(memory, disk, load);
+          if (available && !slot.acquire("slot", limit)) {
+            available = chats;
+            offer["jobs"] = "0";
+          }
           if (available && gpu && !accelerator.acquire("gpu", gpu))
             offer["gpu_busy"] = "1";
           auto jobs = available ? c.ask("claim", offer) : Rows{};
@@ -928,7 +949,15 @@ void worker(Client c, Options o) {
               close(accelerator.fd);
               accelerator.fd = -1;
             }
-            Attempt(cfg, jobs.front()).run();
+            if (jobs.front()["policy"] == "chat") {
+              std::lock_guard lock(opening);
+              std::erase_if(sessions, [](auto &chat) { return chat.wait_for(0s) == std::future_status::ready; });
+              sessions.push_back(std::async(std::launch::async, attempt, jobs.front()));
+            } else {
+              ++busy;
+              attempt(jobs.front());
+              --busy;
+            }
             if (!once)
               continue;
           }
@@ -945,6 +974,7 @@ void worker(Client c, Options o) {
       }
     });
   pool.clear();
+  sessions.clear(); // waits for the chats
   require(!errors, "worker request failed");
 }
 } // namespace orc

@@ -74,8 +74,8 @@ DB &codec() {
 const char *schema = R"SQL(
 CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS workers(
- name TEXT PRIMARY KEY, project TEXT, agent TEXT, tags TEXT, slots INTEGER, host TEXT,
- interactive INTEGER, seen INTEGER);
+ name TEXT, project TEXT, agent TEXT, tags TEXT, slots INTEGER, host TEXT,
+ interactive INTEGER, seen INTEGER, PRIMARY KEY(project,name));
 CREATE TABLE IF NOT EXISTS tasks(
  id INTEGER PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(name),
  private INTEGER,prompt TEXT NOT NULL,agent TEXT NOT NULL,tags TEXT NOT NULL,base TEXT NOT NULL,
@@ -142,6 +142,12 @@ void migrate(DB &db) {
   // Older v3 programs ignore this column, so going back to one stays safe.
   if (db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name='model'").empty())
     db.script("ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''");
+  // Projects that share a database can each have a laptop-claude.
+  if (db.query("SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk").empty()) {
+    db.script("ALTER TABLE workers RENAME TO old_workers");
+    db.script(schema);
+    db.script("INSERT INTO workers SELECT * FROM old_workers; DROP TABLE old_workers");
+  }
   db.script(R"SQL(
     CREATE INDEX IF NOT EXISTS task_history ON tasks(project,id);
     CREATE INDEX IF NOT EXISTS queued_tasks ON tasks(project,id) WHERE status='queued';
@@ -163,7 +169,8 @@ DB &database() {
     if (d->query("SELECT 1 FROM pragma_user_version WHERE user_version=3 AND "
                  "(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN "
                  "('task_history','queued_tasks','inbox_order','recent_failures'))=4 AND "
-                 "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='model')").empty())
+                 "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='model') AND "
+                 "EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk)").empty())
       migrate(*d);
     return d;
   }();
@@ -297,16 +304,20 @@ Rows claim(DB &db, Row &p, bool idle) {
   number(p.at("interactive"), 0, 1);
   if (idle)
     return {};
-  auto active =
-      q("SELECT count(*) AS n FROM runs WHERE worker=:worker AND status='running'")[0]["n"];
-  if (active != "0") {
-    require(!q("SELECT 1 FROM workers WHERE name=:worker AND project=:project AND slots=:slots "
-               "AND agent=:agent AND tags=:tags AND interactive=:interactive AND host=:host")
-                 .empty(),
-            "worker name already active");
-    if (number(active) >= number(p["slots"]))
-      return {};
-  }
+  p.try_emplace("chats", "0");
+  p.try_emplace("jobs", "1");
+  // A chat mostly waits for a person, so it does not use up a slot.
+  auto active = q("SELECT count(*) AS runs,count(*) FILTER(WHERE policy!='chat') AS jobs "
+                  "FROM runs JOIN tasks ON tasks.id=runs.task "
+                  "WHERE worker=:worker AND project=:project AND runs.status='running'").front();
+  require(active["runs"] == "0" ||
+              !q("SELECT 1 FROM workers WHERE name=:worker AND project=:project AND slots=:slots "
+                 "AND agent=:agent AND tags=:tags AND interactive=:interactive AND host=:host").empty(),
+          "worker name already active");
+  if (number(active["jobs"], 0) >= number(p["slots"]))
+    p["jobs"] = "0";
+  if (p["jobs"] == "0" && p["chats"] == "0")
+    return {};
   // A fresh, unchanged registration needs no rewrite on every slot probe.
   if (q(fresh_worker).empty())
     q("INSERT OR REPLACE INTO workers "
@@ -317,10 +328,9 @@ Rows claim(DB &db, Row &p, bool idle) {
     return {};
   p["cooling"] = cooling(db, p.at("project"), p.at("worker"));
   p.try_emplace("gpu_busy", "0");
-  p.try_emplace("chats", "0");
   auto jobs = q(R"SQL(SELECT id,prompt,base,agent,tags,policy,model FROM tasks INDEXED BY queued_tasks
  WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||agent||',')>0
- AND (policy!='chat' OR :chats='1')
+ AND CASE policy WHEN 'chat' THEN :chats ELSE :jobs END='1'
  AND instr(','||:cooling||',',','||agent||',')=0
  AND (:gpu_busy!='1' OR (instr(','||tags||',',',gpu,')=0 AND instr(','||tags||',',',cuda,')=0))
  AND NOT EXISTS(SELECT 1 FROM json_each('["'||replace(tags,',','","')||'"]')
@@ -356,7 +366,7 @@ Rows supervise(DB &db, Row &p, const string &op, const string &run_status) {
   if (run_status == "lost")
     revive(db, p);
   q("UPDATE workers SET seen=CAST(strftime('%s','now') AS INTEGER) "
-    "WHERE name=(SELECT worker FROM runs WHERE id=:run) "
+    "WHERE project=:project AND name=(SELECT worker FROM runs WHERE id=:run) "
     "AND seen<=CAST(strftime('%s','now') AS INTEGER)-10");
   if (!p["chunk"].empty()) {
     auto &chunk = p["chunk"];
@@ -405,8 +415,15 @@ Rows assign(DB &db, Row &p, const string &project) {
     p["private"] = "1";
     p["prompt"] = "Chat" + (p["model"].empty() ? string{} : " with " + p["model"]);
   }
-  if (!machine.empty() && p["agent"] == "default")
-    p["agent"] = "claude";
+  if (p["agent"] == "default") {
+    // Installed workers offer their agent's name. Only custom ones offer "default".
+    const auto agents = q("SELECT group_concat(agent) AS agents FROM workers WHERE project=:project")[0]["agents"];
+    const auto here = [&](const string &agent) { return ("," + agents + ",").find("," + agent + ",") != string::npos; };
+    if (!machine.empty() || (here("claude") && !here("default")))
+      p["agent"] = "claude";
+    else if (!agents.empty() && !here("default"))
+      p["agent"] = agents.substr(0, agents.find(','));
+  }
   name(p.at("agent"));
   tags(p.at("tags"));
   model(p["model"]);
@@ -511,7 +528,8 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
   if (op == "workers") {
     auto workers = q(R"SQL(WITH capacity AS (
       SELECT w.*,CAST(strftime('%s','now') AS INTEGER)-seen AS age,
-        (SELECT count(*) FROM runs WHERE worker=w.name AND status='running') AS busy
+        (SELECT count(*) FROM runs r JOIN tasks t ON t.id=r.task WHERE r.worker=w.name
+          AND r.status='running' AND t.project=w.project AND t.policy!='chat') AS busy
       FROM workers w WHERE project=:project)
       SELECT *,CASE WHEN age<60 THEN 'online' ELSE 'stale' END AS liveness,
         CASE WHEN age<60 THEN max(0,slots-busy) ELSE 0 END AS free,

@@ -47,6 +47,43 @@ class OrcTest(unittest.TestCase):
         self.orc("close", 2, ok=False)
         self.assertEqual(self.show(2)["status"], "queued")
 
+    def test_chats_and_jobs_do_not_take_each_others_slots(self):
+        node = dict(worker="node", agent="claude", tags="", slots="1", interactive="0", chats="1")
+        for op in ("chat", "run", "run", "chat"):
+            self.orc(op, "--agent", "claude", *(["work"] if op == "run" else []))
+        self.assertEqual([self.rpc("claim", **node)[0]["id"] for _ in range(3)], ["1", "2", "4"])
+        self.assertEqual(self.rpc("claim", **node), [])
+        self.assertEqual(self.show(3)["status"], "queued")
+        self.assertEqual((self.orc("workers")[0]["busy"], self.orc("workers")[0]["state"]), ("1", "full"))
+
+    def test_a_worker_without_a_machine_slot_offers_only_chats(self):
+        node = dict(worker="node", agent="claude", tags="", slots="2", interactive="0")
+        self.orc("run", "work", "--agent", "claude")
+        self.orc("chat")
+        self.assertEqual(self.rpc("claim", **node, jobs="0"), [])
+        self.assertEqual(self.rpc("claim", **node, jobs="0", chats="1")[0]["id"], "2")
+
+    def test_default_agent_is_one_that_is_here(self):
+        for i, (offered, chosen) in enumerate((("codex", "codex"), ("claude", "claude"), ("default", "default")), 1):
+            self.rpc("claim", worker="laptop-" + offered, agent=offered, tags="", slots="1", interactive="0")
+            self.orc("run", "work")
+            self.assertEqual(self.show(i)["agent"], chosen)
+
+    def test_projects_can_have_workers_with_the_same_name(self):
+        import sqlite3
+        node = dict(worker="laptop-claude", agent="claude", tags="", slots="1", interactive="0")
+        with sqlite3.connect(self.home / "orc.sqlite3") as db:  # as an older orc made it
+            db.executescript("""DROP TABLE workers; CREATE TABLE workers(name TEXT PRIMARY KEY, project TEXT, agent TEXT,
+                tags TEXT, slots INTEGER, host TEXT, interactive INTEGER, seen INTEGER);
+                INSERT INTO workers VALUES('away','demo','codex','',1,'',0,1);""")
+        db.close()
+        self.rpc("init", project="other")
+        self.orc("run", "work", "--agent", "claude")
+        self.assertEqual(self.rpc("claim", **node)[0]["id"], "1")
+        self.assertEqual(self.rpc("claim", **node, project="other"), [])
+        self.assertEqual([(w["name"], w["busy"]) for w in self.orc("workers")], [("away", "0"), ("laptop-claude", "1")])
+        self.assertEqual([(w["name"], w["busy"]) for w in self.orc("workers", "--project", "other")], [("laptop-claude", "0")])
+
     def test_chat_capability_does_not_change_headless_jobs(self):
         self.orc("run", "ordinary", "--agent", "claude")
         self.worker("import os; assert os.environ['ORC_CHAT']=='0'", "--agent", "claude", "--chats")
@@ -1883,6 +1920,17 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
         code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
         self.assertIn("No new changes", out)
         self.assertIn(" -- my-login .local/bin/orc _oracle open demo 1 ", (self.home.parent / "ssh-calls").read_text())
+        # A push that failed is made up for the next time, even without new changes.
+        hook = self.home.parent / "origin.git/hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o700)
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "late"), ("WROTE late", "exit")])
+        self.assertEqual(code, 3, out)
+        self.assertIn("push failed", out)
+        hook.unlink()
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.origin("show", job["branch"] + ":late"), "by hand")
 
     def test_oracle_attach_takes_over_a_running_job(self):
         self.fake_oracle()

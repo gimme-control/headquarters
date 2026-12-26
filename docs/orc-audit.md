@@ -2,7 +2,7 @@
 
 December 24, 2026 · Base commit `d906667` · Local changes only
 
-**Linux verification is still required before release.** The coordinator, Git review flow and adapters passed the selected checks in a diagnostic build. A local job can still wait indefinitely with an idle worker. Treat worker accounts as trusted and keep untrusted projects off machines that hold personal credentials.
+**Linux verification is still required before release.** The coordinator, Git review flow and adapters passed the selected checks in a diagnostic build. Treat worker accounts as trusted and keep untrusted projects off machines that hold personal credentials.
 
 ## Scope
 
@@ -62,11 +62,11 @@ ORC_STRICT=1 python3 -B tests/test_daily.py build/audit-linux/orc -v
 
 | Priority | Evidence | Decision needed |
 | --- | --- | --- |
-| High | **Reproduced.** With only `laptop-claude` advertising `claude`, a local job submitted as `default` stayed queued. A job explicitly assigned to Claude ran. | Choose a project default or require a provider when several are available. Preserve custom workers advertising `default`. Until then, specify an installed provider with `--agent`. |
-| High | **Reproduced.** In a shared local database, registering the same idle worker name in project B removed it from project A. While B was busy, A got `worker name already active`. | Scope registrations by project while retaining a separate machine-wide capacity limit. This affects schema migration, old workers and scheduling. |
+| Fixed Dec 25 | **Reproduced.** With only `laptop-claude` advertising `claude`, a local job submitted as `default` stayed queued. A job explicitly assigned to Claude ran. | Choose a project default or require a provider when several are available. Preserve custom workers advertising `default`. Until then, specify an installed provider with `--agent`. |
+| Fixed Dec 25 | **Reproduced.** In a shared local database, registering the same idle worker name in project B removed it from project A. While B was busy, A got `worker name already active`. | Scope registrations by project while retaining a separate machine-wide capacity limit. This affects schema migration, old workers and scheduling. |
 | High | **Documented trust boundary.** Laptop workers run under the user's account. Oracle isolates job directories but permits provider state to persist in a shared account. | Define trusted and isolated execution profiles. Separate provider credentials, writable home directories and permissions by project before accepting untrusted repositories. |
 | High | **Code review.** Diff and merge each pin their own tip. Attach can advance that branch between commands. A Git merge can also succeed before the coordinator acknowledges it. | Bind approval and test evidence to one commit. Define recovery when the local branch advances and acknowledgement fails. |
-| Medium | **Code review.** Both attach paths in `src/remote.cpp` ignore the reopened provider's exit status. An empty patch can also skip another push after a prior failure. | Distinguish session exit, local preservation and remote delivery. Keep work even when a provider exits abnormally. |
+| Medium | **Code review.** Both attach paths in `src/remote.cpp` ignore the reopened provider's exit status. (Fixed Dec 25: an empty patch skipped another push after a prior failure.) | Distinguish session exit, local preservation and remote delivery. Keep work even when a provider exits abnormally. |
 | Medium | **Code review and known tests.** Service reinstallation can leave an older running worker in place. Power loss or an agent switching branches can leave work outside the expected job branch. | Define how to drain workers during upgrades and how to recover divergent work without silently choosing a branch. |
 | Medium | **Code review.** The inbox requests full project histories every 15 seconds. Codex turn detection rereads rollout files. Oracle sends full Git bundles. Local raw logs can be unlimited and a single oversized input line can still consume memory. | Profile large real projects. Prioritize incremental reads with reset detection, explicit retention limits and a tested recovery path for interrupted transfers. |
 

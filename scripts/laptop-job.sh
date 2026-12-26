@@ -11,7 +11,7 @@ if [[ ${1:-} == _open ]]; then # WORKTREE AGENT SESSION [MODEL]: `orc attach`, o
   case $3 in
     claude) exec claude --resume "$4" "${model[@]}" ;;
     codex) exec codex resume "${model[@]}" "$4" ;;
-    opencode) exec opencode mini --session "$4" "${model[@]}" ;;
+    opencode) exec opencode mini --standalone --session "$4" "${model[@]}" ;;
     *) exit 2 ;;
   esac
 fi
@@ -31,7 +31,7 @@ if [[ -n ${ORC_MODEL:-} ]]; then model=(--model "$ORC_MODEL"); fi
 if [[ ${ORC_CHAT:-0} == 1 ]]; then
   case $ORC_AGENT in
     claude|codex) exec "$ORC_AGENT" "${model[@]}" ;;
-    opencode) exec opencode mini "${model[@]}" ;;
+    opencode) exec opencode mini --standalone "${model[@]}" ;;
     *) echo "Unknown agent $ORC_AGENT" >&2; exit 2 ;;
   esac
 fi

@@ -85,7 +85,11 @@ void host_project(const string &project) {
 
 // The remote job starts from this commit, whether or not it was ever pushed elsewhere.
 void send_commit(const string &project, const string &commit) {
-  auto done = git_ssh({"push", "-q", "--no-verify", repository(project), commit + ":refs/orc/base/" + commit});
+  auto push = [&] { return git_ssh({"push", "-q", "--no-verify", repository(project), commit + ":refs/orc/base/" + commit}); };
+  auto done = push();
+  // Another job may send the same commit at the same moment.
+  if (done.code && done.error.find("cannot lock ref") != string::npos)
+    done = push();
   require(!done.code, "cannot send your commit to " + server() + ": " + done.error);
 }
 

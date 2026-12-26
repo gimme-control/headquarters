@@ -99,7 +99,7 @@ struct Session {
     const auto tree = dir / "work", patch = dir / "attach.patch";
     const string failed = "Changes from the Oracle session were NOT saved to " + branch + ": ";
     const string again = "\nThey are still in " + copy.string() + ". `orc attach " + id + "` tries again.";
-    bool applied = false;
+    bool applied = false, changed = false;
     try {
       // The branch holds what was saved last, so only newer changes are left.
       const auto from = git(tree, {"rev-parse", "HEAD^{tree}"});
@@ -109,26 +109,29 @@ struct Session {
         std::ifstream error(dir / "attach.err");
         fail(string(std::istreambuf_iterator<char>(error), {}).substr(0, 1000));
       }
-      if (!fs::file_size(patch)) {
-        std::cout << "No new changes to save. " << branch << " has everything.\n";
-        return 0;
+      changed = fs::file_size(patch);
+      if (changed) {
+        require(git(tree, {"status", "--porcelain", "--untracked-files=all"}).empty(),
+                "Orc's own checkout has other changes, in " + tree.string());
+        git(tree, {"apply", "--index", "--whitespace=nowarn", patch});
+        applied = true;
+        commit_work(tree, branch, "Orc session for assignment " + id, true);
       }
-      require(git(tree, {"status", "--porcelain", "--untracked-files=all"}).empty(),
-              "Orc's own checkout has other changes, in " + tree.string());
-      git(tree, {"apply", "--index", "--whitespace=nowarn", patch});
-      applied = true;
-      commit_work(tree, branch, "Orc session for assignment " + id, true);
     } catch (const std::exception &e) {
       if (applied)
         exec({"git", "-C", tree, "apply", "-R", "--index", "--whitespace=nowarn", patch});
       return result(failed + e.what() + again, false);
     }
-    string text = "Changes from the Oracle session were saved to " + branch;
-    if (exec({"git", "-C", tree, "remote", "get-url", "origin"}).code)
-      return result(text + ".");
-    if (push_work(tree, branch, "HEAD"))
-      return result(text + " and pushed.");
-    return result(text + " on Oracle, but the push failed.", false);
+    const string text = changed ? "Changes from the Oracle session were saved to " + branch
+                                : "No new changes to save. " + branch + " has everything";
+    // Push without new changes too, because an earlier push may have failed.
+    const bool origin = !exec({"git", "-C", tree, "remote", "get-url", "origin"}).code;
+    if (origin && !push_work(tree, branch, "HEAD"))
+      return result(text + " on Oracle, but the push failed.", false);
+    if (changed)
+      return result(text + (origin ? " and pushed." : "."));
+    std::cout << text << ".\n";
+    return 0;
   }
   int open(bool stop) {
     Lock lock(label);

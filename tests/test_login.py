@@ -338,6 +338,14 @@ esac''')
         (self.tmp/"down").unlink()
         self.assertEqual(self.rows("log"), [])
 
+    def test_two_jobs_can_send_the_same_commit_at_once(self):
+        self.ready()
+        hook = self.project()/"repo.git/hooks/update"  # the other job's push gets there first
+        hook.write_text('#!/bin/sh\ngit update-ref "$1" "$3"\n')
+        hook.chmod(0o700)
+        self.orc("run", "x")
+        self.assertEqual(len(self.rows("log")), 1)
+
     def test_chat_uses_live_oracle_terminal(self):
         self.ready()
         self.assertIn("--chats", (self.server/"etc/orc-worker-My-App@.service").read_text())

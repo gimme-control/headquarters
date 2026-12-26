@@ -54,11 +54,11 @@ uses the same restricted agent account and private copy as an unattended job.
   Custom workers must opt in with `--chats` and run their interactive program
   when `ORC_CHAT=1`. Ordinary jobs still use their configured mode.
 * In a terminal, Orc attaches after submission. `orc chat --json` queues only
-  and returns the job ID. If all slots are busy, use `orc log` and `orc attach ID`
+  and returns the job ID. If the machine is short of memory, use `orc log` and `orc attach ID`
   later. Plugins identify chats by `policy=chat`.
 * `orc watch ID` is read-only. Detach with Ctrl-b then d. A chat stays alive between
   turns and across client disconnects, but ends if its worker or host shuts down.
-  It holds a slot, ignores the job timeout and never auto-merges. Orc does not
+  It uses no slot, ignores the job timeout and never auto-merges. Orc does not
   record chat terminal output. The provider may retain its own history.
 * Oracle attachment uses your existing server login. To return from another
   computer, configure the same server and project there. For a laptop chat, use
