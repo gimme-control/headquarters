@@ -103,6 +103,10 @@ Result exec(const Args &, const string &input = {});
 string checked(const Args &);
 string git(const fs::path &, Args);
 int terminal(const Args &);
+// ssh without a password prompt. Short commands share one connection, which stays open for
+// half a minute. A worker has its own, so that one lost connection ends nothing else.
+extern bool share_ssh;
+Args ssh();
 Rows exchange_ssh(const string &host, const string &project, const string &op, const string &request);
 using Environment = std::map<string, string>;
 class Process {

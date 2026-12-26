@@ -45,17 +45,8 @@ public:
       fail(strerror(errno));
     local.fd = pair[0];
     Socket remote{pair[1]};
-    Args args{"ssh",
-              "-T",
-              "-oBatchMode=yes",
-              "-oConnectTimeout=5",
-              "-oServerAliveInterval=5",
-              "-oServerAliveCountMax=2",
-              host,
-              ".local/bin/orc",
-              "serve",
-              "--project",
-              project};
+    auto args = ssh();
+    args.insert(args.end(), {"-T", host, ".local/bin/orc", "serve", "--project", project});
     child = std::make_unique<Process>(args, fs::current_path(), Environment{}, fs::path{},
                                       fs::path{}, false, false, remote.fd);
   }
@@ -94,6 +85,16 @@ public:
   }
 };
 } // namespace
+
+bool share_ssh = true;
+Args ssh() {
+  Args args{"ssh", "-oBatchMode=yes", "-oConnectTimeout=5", "-oServerAliveInterval=5", "-oServerAliveCountMax=2"};
+  // ssh needs a short path for its socket. What a job starts ends with that job.
+  const auto path = home.string() + "/ssh-%C";
+  if (share_ssh && path.size() <= 50 && path.find(' ') == string::npos && env("ORC_MAIL").empty())
+    args.insert(args.end(), {"-oControlMaster=auto", "-oControlPersist=30", "-oControlPath=" + path});
+  return args;
+}
 
 Rows exchange_ssh(const string &host, const string &project, const string &op, const string &request) {
   thread_local std::unique_ptr<Channel> channel;

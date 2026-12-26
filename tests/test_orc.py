@@ -96,6 +96,23 @@ class OrcTest(unittest.TestCase):
         self.until(lambda: all(j["status"] == "running" for j in self.orc("list")))
         self.assertLess(time.monotonic() - start, 3)
 
+    def test_short_commands_share_a_connection(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:  # a short path, as in a real home
+            d = Path(folder)
+            (d / "ssh").write_text(f'#!/bin/bash\necho "$*" >> {d}/calls\nwhile [[ $1 != serve ]]; do shift; done\n'
+                                   f'ORC_HOME="{self.home}" exec {Orc} "$@"\n')
+            (d / "ssh").chmod(0o755)
+            env = dict(self.env, PATH=f"{d}:{self.env['PATH']}", ORC_HOME=str(d / "h"))
+            def shared(*args, **more):
+                (d / "calls").unlink(missing_ok=True)
+                r = subprocess.run([Orc, *args], env=env | more, cwd=self.repo, capture_output=True)
+                self.assertEqual((r.returncode, r.stderr), (0, b""))
+                return [f"-oControlPath={d}/h/ssh-%C" in call for call in (d / "calls").read_text().splitlines()]
+            there = ("--connect", "host", "--project", "demo")
+            self.assertEqual(shared("list", *there), [True])
+            self.assertEqual(shared("list", *there, ORC_HOME=str(d / ("long" * 20))), [False])  # too long for a socket
+            self.assertEqual(shared("worker", *there, "--once", "--", "true"), [False])
+
     def test_projects_can_have_workers_with_the_same_name(self):
         import sqlite3
         node = dict(worker="laptop", agent="claude", tags="", slots="1", interactive="0")

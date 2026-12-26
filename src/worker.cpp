@@ -755,6 +755,7 @@ int pane(Args input) {
   return rc;
 }
 void worker(Client c, Options o) {
+  share_ssh = false;
   bool once = o.flag("--once");
   // Keep going until nothing is queued, then exit.
   bool drain = o.flag("--drain");

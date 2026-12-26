@@ -5,7 +5,6 @@
 
 namespace orc {
 namespace {
-const Args ssh{"ssh", "-oBatchMode=yes", "-oConnectTimeout=10"};
 fs::path script(const string &file) {
   auto path = exe.parent_path().parent_path() / "share/orc/scripts" / file;
   require(fs::exists(path), "orc is not fully installed, missing " + path.string());
@@ -25,8 +24,10 @@ string repository(const string &project) {
 }
 // Never ask for a password, whatever the repository's own SSH settings are.
 Result git_ssh(Args args) {
-  args.insert(args.begin(), {"env", "-u", "GIT_SSH", "-u", "GIT_SSH_COMMAND", "git", "-c",
-                             "core.sshCommand=ssh -oBatchMode=yes -oConnectTimeout=10"});
+  string command;
+  for (const auto &word : ssh())
+    command += (command.empty() ? "" : " ") + word;
+  args.insert(args.begin(), {"env", "-u", "GIT_SSH", "-u", "GIT_SSH_COMMAND", "git", "-c", "core.sshCommand=" + command});
   return exec(args);
 }
 } // namespace
@@ -75,7 +76,7 @@ string first_commit() {
 void host_project(const string &project) {
   if (isatty(STDERR_FILENO))
     std::cerr << "Setting up " << project << " on " << server() << "...\n";
-  Args cmd = ssh;
+  auto cmd = ssh();
   cmd.insert(cmd.end(), {server(), "bash", ".local/share/orc/scripts/project.sh", project, first_commit()});
   auto done = exec(cmd);
   if (done.code == 3)
